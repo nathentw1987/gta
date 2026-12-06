@@ -385,16 +385,31 @@ pub fn __message(text: &str) {
     }
 }
 
-/// Names this thread in the profiler (and, as Tracy does on Windows, in its
-/// description). For threads the layer starts.
+/// Names this thread in the profiler and in its Windows description, which
+/// Nsight Systems, PIX's timing captures and debuggers show (Tracy sets the
+/// description itself; without it the layer does). For threads the layer
+/// starts.
 #[inline(always)]
 pub fn thread_name(name: &str) {
     #[cfg(feature = "tracy")]
     if let Some(client) = tracy_client::Client::running() {
         client.set_thread_name(name);
+        return;
     }
-    #[cfg(not(feature = "tracy"))]
-    let _ = name;
+    describe_thread(name);
+}
+
+/// Sets this thread's Windows description to `name`.
+fn describe_thread(name: &str) {
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: the current thread's pseudo-handle and a null-terminated
+    // string, which the call copies.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadDescription(
+            windows_sys::Win32::System::Threading::GetCurrentThread(),
+            wide.as_ptr(),
+        );
+    }
 }
 
 /// Names this thread in the profiler as [`thread_name`] does, but only the

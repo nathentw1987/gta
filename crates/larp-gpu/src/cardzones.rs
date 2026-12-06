@@ -218,6 +218,8 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// The named range open on the list (`LARP_GPU_MARKERS`).
+    event: crate::gpumarks::Open,
 }
 
 impl OnList {
@@ -227,6 +229,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        self.event.reset();
         if !on() {
             return;
         }
@@ -281,16 +284,27 @@ fn stamps(count: u32) -> Option<Stamps> {
 
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
-/// phase of the title's.
+/// phase of the title's. With the GPU markers on, a named range there too
+/// ([`crate::gpumarks`]).
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let (zones, events) = (on(), crate::gpumarks::on());
+    if !zones && !events {
         return;
     }
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+    let zone = zones && list.zones.key.load(Ordering::Relaxed) != key;
+    let event = events && !list.zones.event.is(key);
+    if !zone && !event {
+        return;
+    }
+    let name = name();
+    if event {
+        crate::gpumarks::mark(&list.list, &list.zones.event, key, scope, &name);
+    }
+    if zone {
+        marked(&list.list, &list.zones, key, scope, name);
     }
 }
 
@@ -335,6 +349,9 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
+    if crate::gpumarks::on() {
+        crate::gpumarks::close(&list.list, &list.zones.event);
+    }
     if !on() {
         return;
     }
@@ -416,6 +433,9 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    if crate::gpumarks::on() {
+        crate::gpumarks::layer(list, name);
+    }
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -442,6 +462,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    if crate::gpumarks::on() {
+        crate::gpumarks::layer_close(list);
+    }
     if !on() {
         return;
     }

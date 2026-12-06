@@ -30,6 +30,7 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **[GPU Debugging & Profiling Tools](docs/gpu-tools.md)** | PIX, D3D12 debug layer & DRED, Nsight Graphics/Systems/Aftermath, Streamline, RenderDoc, Vulkan validation under Proton |
 
 ---
 

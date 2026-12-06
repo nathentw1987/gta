@@ -112,6 +112,8 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
+    /// Streamline's PCL `eInputSample` has the same number.
+    InputSample = 6,
 }
 
 struct Api {
@@ -419,6 +421,23 @@ pub fn tick_end() {
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
+    }
+}
+
+/// The frame whose input was last marked as read ([`input_sampled`]).
+static SAMPLED: AtomicU64 = AtomicU64::new(0);
+
+/// The title reads its pads: the first read inside a tick marks where the
+/// frame's input was sampled, which the driver's latency report (and
+/// Nsight Systems' Reflex row) measures from. Outside a tick, and at a
+/// tick's later reads, nothing.
+pub fn input_sampled() {
+    let frame = TICK.load(Relaxed);
+    if frame != 0
+        && SAMPLED.swap(frame, Relaxed) != frame
+        && let Some(api) = api()
+    {
+        mark(api, frame, Kind::InputSample);
     }
 }
 
