@@ -44,15 +44,32 @@ struct Asked {
     switches: Vec<String>,
 }
 
+/// Longest phase taken, in seconds: past it a run would never flip.
+const SECONDS_MOST: f64 = 3600.0;
+
 fn parse(text: &str) -> Option<Asked> {
     let mut parts = text.split(',').map(str::trim);
-    let seconds = parts.next()?.parse::<f64>().ok().filter(|s| *s > 1.0)?;
+    // `inf` and `NaN` parse as numbers; a finite value is needed, or the phase
+    // number would stay 0 and nothing would ever flip.
+    let seconds = parts
+        .next()?
+        .parse::<f64>()
+        .ok()
+        .filter(|s| s.is_finite() && *s > 1.0 && *s <= SECONDS_MOST)?;
     let switches: Vec<String> = parts
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect();
-    (!switches.is_empty() && switches.iter().all(|s| FLIPPABLE.contains(&s.as_str())))
-        .then_some(Asked { seconds, switches })
+    // A name twice would be one bit read by `pick` (the first) and one never
+    // read, so the phases would repeat for nothing: refused.
+    let distinct = switches
+        .iter()
+        .enumerate()
+        .all(|(at, s)| !switches[..at].contains(s));
+    (!switches.is_empty()
+        && distinct
+        && switches.iter().all(|s| FLIPPABLE.contains(&s.as_str())))
+    .then_some(Asked { seconds, switches })
 }
 
 fn asked() -> Option<&'static Asked> {
@@ -63,7 +80,7 @@ fn asked() -> Option<&'static Asked> {
             let asked = parse(&text);
             if asked.is_none() {
                 tracing::warn!(
-                    "LARP_AB={text:?} ignored: it is <seconds above 1>,<flag>[,<flag>] with flags among {FLIPPABLE:?}"
+                    "LARP_AB={text:?} ignored: it is <seconds above 1, up to 3600>,<flag>[,<flag>] with flags among {FLIPPABLE:?}, each named once"
                 );
             }
             asked
@@ -225,6 +242,16 @@ mod tests {
         assert!(parse("10").is_none());
         assert!(parse("x,LARP_FAST_HEAP_TABLES").is_none());
         assert!(parse("0,LARP_FAST_HEAP_TABLES").is_none());
+        // `inf`, `NaN` and a phase too long to ever end parse as f64 but would
+        // never flip; a flag named twice would leave a bit unread.
+        assert!(parse("inf,LARP_FAST_HEAP_TABLES").is_none());
+        assert!(parse("NaN,LARP_FAST_HEAP_TABLES").is_none());
+        assert!(parse("1e300,LARP_FAST_HEAP_TABLES").is_none());
+        assert!(parse("3601,LARP_FAST_HEAP_TABLES").is_none());
+        assert!(parse("3600,LARP_FAST_HEAP_TABLES").is_some());
+        assert!(parse("6,LARP_FAST_HEAP_TABLES,LARP_FAST_HEAP_TABLES").is_none());
+        assert!(parse("6,LARP_FAST_HEAP_TABLES,LARP_OPT_RELEASE_HELD,LARP_FAST_HEAP_TABLES")
+            .is_none());
         // Read twice in one submission, or held in a structure: refused.
         assert!(parse("6,LARP_OPT_COPY_BATCH").is_none());
         assert!(parse("6,LARP_FAST_HEAP_TABLES,LARP_OPT_LIST_REUSE").is_none());
