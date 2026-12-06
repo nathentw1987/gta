@@ -1,4 +1,6 @@
 @echo off
+set "LARP_PAUSE=pause"
+if defined LARP_NOPAUSE set "LARP_PAUSE=rem"
 setlocal
 title Larp - Optional: exclude the pipeline cache from Windows Defender (Run as Administrator)
 set "LARP_ROOT=%~dp0"
@@ -6,14 +8,14 @@ if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 set "PIPELINES=%LARP_ROOT%\cache\pipelines"
 if not "%LARP_PIPELINE_CACHE_DIR%"=="" set "PIPELINES=%LARP_PIPELINE_CACHE_DIR%"
 
-net session >nul 2>&1
+fltmc >nul 2>&1
 if errorlevel 1 (
     echo ====================================================================
     echo  ERROR: Please right-click this file and choose:
     echo         "Run as administrator"
     echo ====================================================================
     echo.
-    pause
+    %LARP_PAUSE%
     exit /b 1
 )
 
@@ -36,12 +38,22 @@ echo    [3] Cancel
 echo.
 choice /c 123 /n /m "Press 1, 2 or 3: "
 if errorlevel 3 exit /b 0
-if errorlevel 2 (
-    powershell -NoProfile -Command "Remove-MpPreference -ExclusionPath '%PIPELINES%'"
-    echo Removed.
-) else (
-    powershell -NoProfile -Command "Add-MpPreference -ExclusionPath '%PIPELINES%'"
-    echo Added.
+if errorlevel 2 goto :remove
+set "LARP_DEFENDER_OP=Add"
+goto :apply
+:remove
+set "LARP_DEFENDER_OP=Remove"
+:apply
+rem The path travels through the environment so quotes and apostrophes in it are safe.
+set "LARP_DEFENDER_PATH=%PIPELINES%"
+powershell -NoProfile -Command "& ($env:LARP_DEFENDER_OP + '-MpPreference') -ExclusionPath $env:LARP_DEFENDER_PATH -ErrorAction Stop"
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo ERROR: Windows Defender refused the change ^(code %RC%^). Is another antivirus managing it?
+    %LARP_PAUSE%
+    exit /b %RC%
 )
+echo Done: %LARP_DEFENDER_OP% exclusion applied.
 echo.
-pause
+%LARP_PAUSE%

@@ -6,7 +6,7 @@ Each launcher pairs the right input mode (`LARP_CONTROLS`) with matching on-scre
 
 ## Quick Usage
 
-Copy the `.bat` files from this folder into the root of your `Larp\` folder, then:
+Copy **all** the `.bat` files from this folder (including `_larp-launch.bat`, the shared helper the `3-`/`4-`/`5-` files call) into the root of your `Larp\` folder, then:
 
 1. **`1-Select-Game-Folder.bat`** — opens a folder picker for the directory containing `game_scarlett_master.exe` and writes `game-dir.txt`.
    - *Creating `game-dir.txt` by hand:* put the full path of the game folder on the first line and save the file as UTF-8 without a BOM (Notepad: **UTF-8**, not *UTF-8 with BOM* or *ANSI*), the same way the folder picker writes it. With another encoding, letters outside English (e.g. Cyrillic) can be misread, and older copies of these launchers reject any path saved with a BOM.
@@ -33,11 +33,27 @@ If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20
      $env:LARP_MFG_UNLOCKER = '1'
      $env:LARP_MFG_UNLOCKER_DLL = Join-Path $bin 'mfg-unlocker\MFGUnlocker.dll'
      ```
-   - In any `.bat` launcher from this folder (before `pushd "%LARP_ROOT%"`):
+   - In the `3-`/`4-`/`5-Play-*.bat` file you start, before its `call "%~dp0_larp-launch.bat" ...` line (`%~dp0` is the Larp folder; the shared helper keeps every variable it does not set itself):
      ```bat
      set "LARP_MFG_UNLOCKER=1"
-     set "LARP_MFG_UNLOCKER_DLL=%LARP_ROOT%\bin\mfg-unlocker\MFGUnlocker.dll"
+     set "LARP_MFG_UNLOCKER_DLL=%~dp0bin\mfg-unlocker\MFGUnlocker.dll"
      ```
 
 > [!NOTE]
 > On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline Frame Generation continues to work; see [docs/environment-variables.md](../environment-variables.md) for details.
+
+## Exit codes and automation
+
+The launchers return meaningful exit codes, so they can be scripted:
+
+| Code | Meaning |
+|---|---|
+| `0` | Game exited normally (otherwise `larp.exe`'s own exit code is passed through) |
+| `2` | Bad arguments to `_larp-launch.bat` (usage: `_larp-launch.bat <series-s\|series-x> <kbm\|xbox\|ps>`) |
+| `10` | `game-dir.txt` missing or empty - run `1-Select-Game-Folder.bat` |
+| `11` | `game_scarlett_master.exe` not found in the saved folder |
+| `12` | `bin\larp.exe` not found |
+| `13` | `cache\`, `data\`, `logs\` or `mods\` could not be created |
+| `14` | A `Play` wrapper cannot find `_larp-launch.bat` next to it |
+
+`1-Select-Game-Folder.bat` returns `0` saved / `1` exe not found / `2` cancelled; `2-Fix-NVIDIA-ShaderHeap-RunAsAdmin.bat` returns `0` done / `1` not run as Administrator / `12` `bin\larp.exe` not found, or `larp.exe nv-profile`'s own code if it fails (the shader heap is then left unchanged). Set `LARP_NOPAUSE=1` to skip every `pause` prompt (for scripts and CI). Logs are kept per console+mode; the newest 30 are retained.
