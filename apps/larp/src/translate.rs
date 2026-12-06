@@ -167,6 +167,30 @@ struct Checks {
     host: Option<(Host, emit::HostShader)>,
 }
 
+/// `LARP_HOST_MAX_WAVE`'s value (the most lanes a host wave has), `None`
+/// when unset or not a number. Trimmed like the other env numbers: `set
+/// LARP_HOST_MAX_WAVE=32 ` in cmd keeps the space, and a padded number must
+/// still be read.
+fn parse_host_max_wave(value: Option<&str>) -> Option<u32> {
+    value.and_then(|v| v.trim().parse().ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_host_max_wave;
+
+    #[test]
+    fn parse_host_max_wave_reads_a_padded_number_and_defaults_to_none() {
+        assert_eq!(parse_host_max_wave(None), None);
+        assert_eq!(parse_host_max_wave(Some("32")), Some(32));
+        assert_eq!(parse_host_max_wave(Some(" 32 ")), Some(32));
+        assert_eq!(parse_host_max_wave(Some("32 ")), Some(32));
+        assert_eq!(parse_host_max_wave(Some("wide")), None);
+        assert_eq!(parse_host_max_wave(Some("")), None);
+        assert_eq!(parse_host_max_wave(Some("-1")), None);
+    }
+}
+
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
@@ -179,7 +203,7 @@ pub fn run(
     shader_replace::open().map_err(anyhow::Error::msg)?;
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
-    if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
+    if let Some(n) = parse_host_max_wave(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
     let dll = validate.then(Validator::default_path).flatten();
