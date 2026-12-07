@@ -8,9 +8,9 @@ A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from
 files the user supplies.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+**This repository contains only the open-source compatibility layer. It does not contain, host, mirror, link to, or distribute game files, code, assets, keys, dumps, or proprietary SDK packages. Users must independently provide their own lawfully acquired game files.**
+
+**No affiliation:** This independent project is not affiliated with, endorsed by, sponsored by, or associated with Rockstar Games, Take-Two Interactive, or their subsidiaries. Product names are used only to identify compatibility targets. See [COMMUNITY-POLICY.md](COMMUNITY-POLICY.md) for the full rights and contribution policy.
 
 > **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
 >
@@ -153,4 +153,3 @@ Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware te
 - **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
-

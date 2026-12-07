@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository contains **only** the independent open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It does **not** contain, host, mirror, link to, or distribute game files, assets, keys, dumps, or proprietary SDK packages. Users must independently provide their own lawfully acquired game files. This project is not affiliated with, endorsed by, sponsored by, or associated with Rockstar Games or Take-Two Interactive. See [COMMUNITY-POLICY.md](../COMMUNITY-POLICY.md).
 
 ---
 
