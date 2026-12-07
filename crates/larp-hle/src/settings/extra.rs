@@ -709,6 +709,7 @@ mod tests {
             manager: None,
             live: false,
             applied: false,
+            targeting: Default::default(),
         };
         let kept = |s: &State| menu::value(s, "display_mode");
         alt_enter_switched(&mut s, true);

@@ -517,13 +517,6 @@ unsafe fn ped_comp_with_size(base: usize, ped_handle: u32, comp_id: usize) -> Op
 
 /// # Safety
 /// `base` is the 1.0.2.1 image.
-unsafe fn ped_comp(base: usize, ped_handle: u32, comp_id: usize) -> Option<u64> {
-    // SAFETY: forwarded to `ped_comp_with_size`.
-    unsafe { ped_comp_with_size(base, ped_handle, comp_id).map(|(ptr, _)| ptr) }
-}
-
-/// # Safety
-/// `base` is the 1.0.2.1 image.
 unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
     let idx = ped_ref & INVALID_HANDLE_IDX;
     if idx == INVALID_HANDLE_IDX {
@@ -561,12 +554,14 @@ unsafe fn ped_from_pool_ref(base: usize, ped_ref: u32) -> Option<u64> {
 /// # Safety
 /// `base` is the 1.0.2.1 image; `player` a checked pointer.
 unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option<u64> {
-    // SAFETY: the player checked a ped, then its vehicle components.
+    // SAFETY: the player checked a ped, then its vehicle components with `elem_size` bounds.
     unsafe {
         if ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
             return None;
         }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEHICLE) {
+        if let Some((comp, elem_size)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEHICLE)
+            && elem_size >= 0x8a0
+        {
             let flags = ((comp + 0x10) as *const u32).read_unaligned();
             let veh = ((comp + 0x898) as *const u64).read_unaligned();
             if flags & PED_IN_VEHICLE_BIT != 0
@@ -576,7 +571,8 @@ unsafe fn vehicle_ped_is_in(base: usize, player: u64, ped_handle: u32) -> Option
                 return Some(veh);
             }
         }
-        if let Some(comp) = ped_comp(base, ped_handle, PED_COMP_VEH_ALT)
+        if let Some((comp, elem_size)) = ped_comp_with_size(base, ped_handle, PED_COMP_VEH_ALT)
+            && elem_size >= 0xdb3
             && ((comp + 0xdb2) as *const u8).read() & 1 != 0
         {
             let veh = ((comp + 0xda0) as *const u64).read_unaligned();
@@ -651,6 +647,21 @@ unsafe fn is_aircraft(veh: u64) -> bool {
 
 /// # Safety
 /// `base` must point to a validated build 1.0.2.1 image (or synthetic test arena
+/// covering `.data` slots `PED_COMP_*`).
+unsafe fn equipped_weapon_hash_for_ped(base: usize, ped_handle: u32) -> Option<u32> {
+    // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
+    // pointers pass `ptr_ok` and `elem_size` bounds checks.
+    unsafe {
+        let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
+        if elem_size < PED_WEAPON_HASH_OFF + 4 {
+            return None;
+        }
+        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+    }
+}
+
+/// # Safety
+/// `base` must point to a validated build 1.0.2.1 image (or synthetic test arena
 /// covering `.data` slots `LOCAL_PLAYER` and `PED_COMP_*`).
 unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
     // SAFETY: caller guarantees `base` has valid `.data` slots; all dereferenced
@@ -661,11 +672,7 @@ unsafe fn equipped_weapon_hash_in(base: usize) -> Option<u32> {
             return None;
         }
         let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
-        let (comp, elem_size) = ped_comp_with_size(base, ped_handle, PED_COMP_WEAPON)?;
-        if elem_size < PED_WEAPON_HASH_OFF + 4 {
-            return None;
-        }
-        Some(((comp + PED_WEAPON_HASH_OFF) as *const u32).read_unaligned())
+        equipped_weapon_hash_for_ped(base, ped_handle)
     }
 }
 
@@ -678,6 +685,41 @@ pub fn equipped_weapon_hash() -> Option<u32> {
     }
     // SAFETY: `BASE` is set only for build 1.0.2.1 and `in_play` verified active gameplay.
     unsafe { equipped_weapon_hash_in(base) }
+}
+
+/// Returns whether the local player is currently seated in a vehicle with a
+/// drive-by weapon drawn under the gameplay camera (build 1.0.2.1).
+///
+/// In a vehicle, tapping L1 draws a drive-by weapon (`comp 0x4b + 0x1714 !=
+/// WEAPON_UNARMED`) and displays the vehicle reticle (`ReticleDataModel+0x38`),
+/// while `ReticleDataModel+0x71` (`sfIsAiming`) stays 0 unless actively firing.
+/// Once the drive-by timeout expires or the player stows/exits, the equipped
+/// weapon reverts to `WEAPON_UNARMED` (`0xa271_9263`). Cinematic / non-gameplay
+/// camera directors are excluded immediately via [`cinematic_camera_active_in`].
+///
+/// # Safety
+/// `base` must point to a validated build 1.0.2.1 image (or synthetic test
+/// arena covering `.data` slots `LOCAL_PLAYER`, `CAM_*`, and `PED_COMP_*`).
+pub(crate) unsafe fn ped_vehicle_driveby_aiming_in(base: usize) -> bool {
+    // SAFETY: caller guarantees `base` has valid `.data` slots; every
+    // dereferenced pointer is checked with `ptr_ok`, entity type, and `elem_size` bounds.
+    unsafe {
+        if cinematic_camera_active_in(base).0 {
+            return false;
+        }
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return false;
+        }
+        let ped_handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if vehicle_ped_is_in(base, player, ped_handle).is_none() {
+            return false;
+        }
+        !matches!(
+            equipped_weapon_hash_for_ped(base, ped_handle),
+            None | Some(0) | Some(WEAPON_UNARMED_HASH)
+        )
+    }
 }
 
 /// Returns `Some(true)` when the local player is unarmed (`WEAPON_UNARMED`),
@@ -810,6 +852,86 @@ mod tests {
             assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
+        }
+    }
+
+    #[test]
+    fn vehicle_driveby_aiming_tracks_armed_vehicle_state_and_excludes_cinematic_or_unarmed() {
+        let mut arena = vec![0u8; PED_COMP_POOLS + 16];
+        let mut player = vec![0u8; 0x100];
+        player[0x30] = ENTITY_TYPE_PED;
+        let ped_idx = 1usize;
+        let ped_handle = 0x0046_0000 | ped_idx as u32;
+        write_u32(&mut player, 0x9c, ped_handle);
+
+        let mut veh = vec![0u8; 0x100];
+        veh[0x30] = ENTITY_TYPE_VEHICLE;
+
+        let stride = PED_COMP_WEAPON + 2;
+        let mut comp_map = vec![0xffffu16; (ped_idx + 1) * stride];
+        comp_map[ped_idx * stride + PED_COMP_VEH_ALT] = 0;
+        comp_map[ped_idx * stride + PED_COMP_VEHICLE] = 0;
+        comp_map[ped_idx * stride + PED_COMP_WEAPON] = 0;
+
+        let mut comp_veh = vec![0u8; 0xb30];
+        write_u32(&mut comp_veh, 0x10, PED_IN_VEHICLE_BIT);
+        write_u64(&mut comp_veh, 0x898, veh.as_ptr() as u64);
+
+        let mut comp_intel = vec![0u8; 0xdc0];
+        let mut comp_wep = vec![0u8; 0x1930];
+        write_u32(&mut comp_wep, PED_WEAPON_HASH_OFF as usize, 0x6357_3cfa);
+
+        let mut dir_gameplay = vec![0u8; 0x260];
+        let mut dir_cinematic = vec![0u8; 0x260];
+        write_u32(&mut dir_gameplay, CAM_DIR_RENDER_STATE_OFF as usize, 0);
+        write_u32(&mut dir_cinematic, CAM_DIR_RENDER_STATE_OFF as usize, 3);
+
+        let mut pools = vec![0u64; stride * 2];
+        pools[PED_COMP_VEH_ALT * 2] = comp_intel.as_ptr() as u64;
+        pools[PED_COMP_VEH_ALT * 2 + 1] = comp_intel.len() as u64;
+        pools[PED_COMP_VEHICLE * 2] = comp_veh.as_ptr() as u64;
+        pools[PED_COMP_VEHICLE * 2 + 1] = comp_veh.len() as u64;
+        pools[PED_COMP_WEAPON * 2] = comp_wep.as_ptr() as u64;
+        pools[PED_COMP_WEAPON * 2 + 1] = comp_wep.len() as u64;
+
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        write_u64(&mut arena, CAM_GAMEPLAY_DIRECTOR, dir_gameplay.as_ptr() as u64);
+        write_u64(&mut arena, CAM_CINEMATIC_DIRECTOR, dir_cinematic.as_ptr() as u64);
+        write_u64(&mut arena, CAM_DOMINANT_DIRECTOR, dir_gameplay.as_ptr() as u64);
+        write_u32(&mut arena, PED_COMP_STRIDE, stride as u32);
+        write_u64(&mut arena, PED_COMP_MAP, comp_map.as_ptr() as u64);
+        write_u64(&mut arena, PED_COMP_POOLS, pools.as_ptr() as u64);
+
+        let base = arena.as_ptr() as usize;
+        // SAFETY: synthetic arena and buffers stay live across all assertions.
+        unsafe {
+            // Armed in vehicle under gameplay camera -> true.
+            assert!(ped_vehicle_driveby_aiming_in(base));
+
+            // Cinematic vehicle camera -> false immediately.
+            write_u32(&mut dir_cinematic, CAM_DIR_RENDER_STATE_OFF as usize, 0);
+            assert!(!ped_vehicle_driveby_aiming_in(base));
+            write_u32(&mut dir_cinematic, CAM_DIR_RENDER_STATE_OFF as usize, 3);
+            assert!(ped_vehicle_driveby_aiming_in(base));
+
+            // Unarmed (normal driving / after timeout) or zero weapon hash -> false.
+            write_u32(&mut comp_wep, PED_WEAPON_HASH_OFF as usize, WEAPON_UNARMED_HASH);
+            assert!(!ped_vehicle_driveby_aiming_in(base));
+            write_u32(&mut comp_wep, PED_WEAPON_HASH_OFF as usize, 0);
+            assert!(!ped_vehicle_driveby_aiming_in(base));
+            write_u32(&mut comp_wep, PED_WEAPON_HASH_OFF as usize, 0x6357_3cfa);
+            assert!(ped_vehicle_driveby_aiming_in(base));
+
+            // On foot with gun equipped -> false (`vehicle_ped_is_in` is None).
+            write_u32(&mut comp_veh, 0x10, 0);
+            assert!(!ped_vehicle_driveby_aiming_in(base));
+
+            // Alternate seat via PED_COMP_VEH_ALT -> true; truncated elem_size -> false.
+            comp_intel[0xdb2] = 1;
+            write_u64(&mut comp_intel, 0xda0, veh.as_ptr() as u64);
+            assert!(ped_vehicle_driveby_aiming_in(base));
+            pools[PED_COMP_VEH_ALT * 2 + 1] = 0x100;
+            assert!(!ped_vehicle_driveby_aiming_in(base));
         }
     }
 }

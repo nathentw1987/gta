@@ -56,6 +56,9 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 const TRIGGER_DOWN: i16 = 16384;
 
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
+/// `SDL_SensorType` (`SDL_sensor.h`).
+const SDL_SENSOR_ACCEL: c_int = 1;
+const SDL_SENSOR_GYRO: c_int = 2;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
 /// our bit for it. Touchpad click (20) maps to `VIEW` alongside Back (4),
@@ -99,10 +102,16 @@ type Gamepad = *mut c_void;
 type Export = unsafe extern "system" fn() -> isize;
 
 /// The SDL functions used, with their signatures from SDL 3.4's headers.
+/// Required symbols fail SDL load if absent; `@optional:` symbols fall back to `None`.
 macro_rules! api {
-    ($($field:ident: $name:literal => $ty:ty,)*) => {
+    (
+        $($field:ident: $name:literal => $ty:ty,)*
+        @optional:
+        $($opt_field:ident: $opt_name:literal => $opt_ty:ty,)*
+    ) => {
         struct Api {
             $($field: $ty,)*
+            $($opt_field: Option<$opt_ty>,)*
         }
 
         impl Api {
@@ -113,6 +122,10 @@ macro_rules! api {
                         // SAFETY: SDL's export of that name, of that signature.
                         unsafe { std::mem::transmute::<Export, $ty>(f) }
                     },)*
+                    $($opt_field: find($opt_name).ok().map(|f| {
+                        // SAFETY: SDL's optional export of that name, of that signature.
+                        unsafe { std::mem::transmute::<Export, $opt_ty>(f) }
+                    }),)*
                 })
             }
         }
@@ -138,6 +151,10 @@ api! {
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
+    @optional:
+    gamepad_has_sensor: c"SDL_GamepadHasSensor" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
+    set_gamepad_sensor_enabled: c"SDL_SetGamepadSensorEnabled" => unsafe extern "C" fn(Gamepad, c_int, bool) -> bool,
+    get_gamepad_sensor_data: c"SDL_GetGamepadSensorData" => unsafe extern "C" fn(Gamepad, c_int, *mut f32, c_int) -> bool,
 }
 
 impl Api {
@@ -191,6 +208,40 @@ impl Api {
         // SAFETY: as above.
         unsafe { (self.free)(list.cast()) };
         Some(ids)
+    }
+
+    /// Whether all three SDL3 gamepad sensor functions are present in `SDL3.dll`.
+    fn has_sensor_api(&self) -> bool {
+        self.gamepad_has_sensor.is_some()
+            && self.set_gamepad_sensor_enabled.is_some()
+            && self.get_gamepad_sensor_data.is_some()
+    }
+
+    fn has_sensor(&self, gamepad: Gamepad, sensor: c_int) -> bool {
+        let Some(f) = self.gamepad_has_sensor else {
+            return false;
+        };
+        // SAFETY: an open gamepad and a valid `SDL_SensorType`.
+        unsafe { f(gamepad, sensor) }
+    }
+
+    fn set_sensor_enabled(&self, gamepad: Gamepad, sensor: c_int, enabled: bool) -> bool {
+        let Some(f) = self.set_gamepad_sensor_enabled else {
+            return false;
+        };
+        // SAFETY: an open gamepad and a valid `SDL_SensorType`.
+        unsafe { f(gamepad, sensor, enabled) }
+    }
+
+    fn sensor_data(&self, gamepad: Gamepad, sensor: c_int) -> Option<[f32; 3]> {
+        let f = self.get_gamepad_sensor_data?;
+        let mut data = [0.0f32; 3];
+        // SAFETY: an open gamepad, valid sensor type, and 3-float output buffer.
+        if unsafe { f(gamepad, sensor, data.as_mut_ptr(), 3) } {
+            Some(data)
+        } else {
+            None
+        }
     }
 }
 
@@ -324,6 +375,14 @@ struct Pad {
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
+    has_gyro: bool,
+    has_accel: bool,
+    sensors_enabled: bool,
+    /// SDL refused to turn this pad's gyro on: not asked again (nor warned)
+    /// until gyro aiming is switched off and on, or the pad reconnects.
+    sensor_refused: bool,
+    gyro: crate::gyro::GyroProcessor,
+    last_gyro: Instant,
 }
 
 /// A pad's state as SDL gives it: our button bits, the axes.
@@ -404,10 +463,21 @@ fn run(ready: SyncSender<Result<String, String>>, shared: &Shared) {
     let (api, what) = match sdl() {
         Ok(started) => started,
         Err(why) => {
+            crate::gyro::set_backend_available(
+                crate::gyro::SensorBackend::Sdl3,
+                false,
+                Some("no SDL3 gamepad backend active (SDL3.dll required for gyro)"),
+            );
             let _ = ready.send(Err(why));
             return;
         }
     };
+    let has_sensor_api = api.has_sensor_api();
+    crate::gyro::set_backend_available(
+        crate::gyro::SensorBackend::Sdl3,
+        has_sensor_api,
+        (!has_sensor_api).then_some("SDL3.dll does not export gamepad sensor functions"),
+    );
     let mut thread = Thread {
         api,
         shared,
@@ -435,7 +505,29 @@ impl Thread<'_> {
         unsafe { (self.api.update_gamepads)() };
         self.plug();
         self.read();
+        self.poll_gyro();
         self.rumble();
+    }
+
+    /// Publishes the primary gyro-capable pad's status for the F10 settings menu.
+    fn publish_gyro_status(&self) {
+        let primary = self.pads.iter().flatten().find(|p| p.has_gyro);
+        match primary {
+            Some(pad) => crate::gyro::set_backend_sensor_state(
+                crate::gyro::SensorBackend::Sdl3,
+                Some(pad.name.clone()),
+                pad.has_accel,
+                pad.sensors_enabled,
+                pad.sensor_refused,
+            ),
+            None => crate::gyro::set_backend_sensor_state(
+                crate::gyro::SensorBackend::Sdl3,
+                None,
+                false,
+                false,
+                false,
+            ),
+        }
     }
 
     /// Closes the pads that went, opens those that came.
@@ -443,6 +535,7 @@ impl Thread<'_> {
         let Some(listed) = self.api.gamepads() else {
             return;
         };
+        let mut topology_changed = false;
         for slot in 0..PADS {
             let Some(pad) = &self.pads[slot] else {
                 continue;
@@ -452,10 +545,14 @@ impl Thread<'_> {
                 continue;
             }
             tracing::info!(slot, "host pads: disconnected: {}", pad.name);
+            if pad.sensors_enabled {
+                crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
             self.pads[slot] = None;
             lock(&self.shared.pads)[slot] = None;
+            topology_changed = true;
         }
         self.refused.retain(|id| listed.contains(id));
         for id in listed {
@@ -463,7 +560,8 @@ impl Thread<'_> {
                 continue;
             }
             let Some(slot) = self.pads.iter().position(Option::is_none) else {
-                return;
+                // No free slot: open no more, but still publish the gyro status below.
+                break;
             };
             // SAFETY: an id SDL listed.
             let gamepad = unsafe { (self.api.open_gamepad)(id) };
@@ -478,7 +576,14 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
-            tracing::info!(slot, "host pads: connected: {name}");
+            let has_gyro = self.api.has_sensor(gamepad, SDL_SENSOR_GYRO);
+            let has_accel = self.api.has_sensor(gamepad, SDL_SENSOR_ACCEL);
+            tracing::info!(
+                slot,
+                has_gyro,
+                has_accel,
+                "host pads: connected: {name}"
+            );
             let raw = Raw::read(&self.api, gamepad);
             self.pads[slot] = Some(Pad {
                 id,
@@ -486,6 +591,12 @@ impl Thread<'_> {
                 name,
                 raw,
                 rumble: None,
+                has_gyro,
+                has_accel,
+                sensors_enabled: false,
+                sensor_refused: false,
+                gyro: crate::gyro::GyroProcessor::new(),
+                last_gyro: Instant::now(),
             });
             self.changes[slot] = self.changes[slot].wrapping_add(1);
             lock(&self.shared.pads)[slot] = Some(Snapshot {
@@ -493,6 +604,107 @@ impl Thread<'_> {
                 down: raw.down(),
                 changes: self.changes[slot],
             });
+            topology_changed = true;
+        }
+        if topology_changed {
+            self.publish_gyro_status();
+        }
+    }
+
+    /// Synchronizes SDL3 gyro/accel sensor enablement with `crate::gyro::enabled()`
+    /// and feeds integrated radians from the primary gyro-capable pad.
+    fn poll_gyro(&mut self) {
+        if !self.api.has_sensor_api() {
+            return;
+        }
+        // Sensors only where gyro can turn the camera (the look hook is in:
+        // build 1.0.2.1) and no higher-priority native HID backend owns them.
+        let want = crate::gyro::enabled()
+            && crate::mousehook::look_hook_installed()
+            && !crate::gyro::is_backend_superseded(crate::gyro::SensorBackend::Sdl3);
+        // Off and nothing to turn off: no per-poll work.
+        if !want && self.pads.iter().flatten().all(|p| !p.sensors_enabled) {
+            for pad in self.pads.iter_mut().flatten() {
+                pad.sensor_refused = false;
+            }
+            return;
+        }
+        let primary_slot = self
+            .pads
+            .iter()
+            .position(|p| p.as_ref().is_some_and(|pad| pad.has_gyro));
+        let mut status_changed = false;
+        let blocked = crate::settings::is_open() || larp_gpu::pipeline::holding_input();
+        let invert_y = crate::gyro::invert_y();
+
+        for (slot, pad) in self.pads.iter_mut().enumerate() {
+            let Some(pad) = pad else {
+                continue;
+            };
+            if !pad.has_gyro {
+                continue;
+            }
+            let should_enable = want && primary_slot == Some(slot);
+            if !should_enable {
+                // Turned off (or no longer the aiming pad): try again next time.
+                pad.sensor_refused = false;
+            }
+            if should_enable != pad.sensors_enabled && !(should_enable && pad.sensor_refused) {
+                let gyro_ok = self
+                    .api
+                    .set_sensor_enabled(pad.gamepad, SDL_SENSOR_GYRO, should_enable);
+                if pad.has_accel {
+                    let _ = self
+                        .api
+                        .set_sensor_enabled(pad.gamepad, SDL_SENSOR_ACCEL, should_enable);
+                }
+                if should_enable && !gyro_ok {
+                    // Once per pad until gyro is turned off and on again or the
+                    // pad reconnects, not every poll.
+                    pad.sensor_refused = true;
+                    status_changed = true;
+                    if pad.has_accel {
+                        let _ = self.api.set_sensor_enabled(pad.gamepad, SDL_SENSOR_ACCEL, false);
+                    }
+                    tracing::warn!(
+                        slot,
+                        "gyro: SDL refused to enable gyro sensor on {}: {}",
+                        pad.name,
+                        self.api.error()
+                    );
+                } else {
+                    pad.sensors_enabled = should_enable;
+                    pad.gyro.reset();
+                    pad.last_gyro = Instant::now();
+                    if !should_enable {
+                        crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+                    }
+                    status_changed = true;
+                }
+            }
+            if !pad.sensors_enabled {
+                continue;
+            }
+            let now = Instant::now();
+            let dt = now.duration_since(pad.last_gyro).as_secs_f32();
+            pad.last_gyro = now;
+
+            let accel = pad
+                .has_accel
+                .then(|| self.api.sensor_data(pad.gamepad, SDL_SENSOR_ACCEL))
+                .flatten();
+            let Some(gyro) = self.api.sensor_data(pad.gamepad, SDL_SENSOR_GYRO) else {
+                continue;
+            };
+            let (dh, dp) = pad.gyro.process(gyro, accel, dt, invert_y);
+            if blocked {
+                crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+            } else if crate::gyro::aiming_active() && (dh != 0.0 || dp != 0.0) {
+                crate::gyro::add_radians_from(crate::gyro::SensorBackend::Sdl3, dh, dp);
+            }
+        }
+        if status_changed {
+            self.publish_gyro_status();
         }
     }
 
@@ -564,9 +776,17 @@ impl Thread<'_> {
     /// Closes the pads and stops SDL.
     fn stop(&mut self) {
         for pad in self.pads.iter_mut().filter_map(Option::take) {
+            if pad.sensors_enabled {
+                let _ = self.api.set_sensor_enabled(pad.gamepad, SDL_SENSOR_GYRO, false);
+                if pad.has_accel {
+                    let _ = self.api.set_sensor_enabled(pad.gamepad, SDL_SENSOR_ACCEL, false);
+                }
+            }
             // SAFETY: an open gamepad, closed once.
             unsafe { (self.api.close_gamepad)(pad.gamepad) };
         }
+        crate::gyro::clear_motion_from(crate::gyro::SensorBackend::Sdl3);
+        crate::gyro::set_backend_available(crate::gyro::SensorBackend::Sdl3, false, None);
         // SAFETY: SDL's call, on the thread that started it.
         unsafe { (self.api.quit)() };
     }

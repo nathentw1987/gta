@@ -115,11 +115,20 @@ enum ControlRow {
     WheelInvert,
     VehicleAutoCenter,
     KeyboardDriving,
+    /// One of the layer's settings that is a control (gyro aiming), shown
+    /// here rather than on the picture page: the option's index.
+    Setting(usize),
     Bind(usize),
     ResetDefaults,
 }
 
-fn control_rows() -> Vec<ControlRow> {
+/// Settings that belong with the controls in the classic menu (the new menu
+/// lists them under Controls -> Pad): not shown on the picture page.
+fn is_control_setting(target: Target) -> bool {
+    matches!(target, Target::GyroAim | Target::GyroSensitivity | Target::GyroFreeAim)
+}
+
+fn control_rows(s: &State) -> Vec<ControlRow> {
     let mut rows = vec![
         ControlRow::Profile,
         ControlRow::Enabled,
@@ -129,6 +138,11 @@ fn control_rows() -> Vec<ControlRow> {
         ControlRow::VehicleAutoCenter,
         ControlRow::KeyboardDriving,
     ];
+    rows.extend(
+        (0..s.opts.len())
+            .filter(|&o| is_control_setting(s.opts[o].def.target))
+            .map(ControlRow::Setting),
+    );
     for i in 0..mouse::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
@@ -262,7 +276,7 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
         _ => return Vec::new(),
     };
     let mut list: Vec<usize> = (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == target)
+        .filter(|&i| s.opts[i].def.page == target && !is_control_setting(s.opts[i].def.target))
         .collect();
     // The first page ends with the menu's style (the way to the new look) and
     // the export and import of the settings.
@@ -629,7 +643,7 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-fn control_choice_count(row: ControlRow) -> usize {
+fn control_choice_count(s: &State, row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled
         | ControlRow::InvertY
@@ -638,12 +652,15 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::ResetDefaults => 2,
         ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
         ControlRow::Sensitivity => SENS_STEPS.len(),
+        // The default, then the option's choices.
+        ControlRow::Setting(o) => s.opts[o].def.choices.len() + 1,
         ControlRow::Bind(_) => 0,
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+fn control_current_edit_idx(s: &State, row: ControlRow) -> usize {
     match row {
+        ControlRow::Setting(o) => index(s.opts[o].wanted),
         ControlRow::Profile => mouse::Profile::ALL
             .iter()
             .position(|&p| p == mouse::profile())
@@ -663,8 +680,9 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
-fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
+fn control_edit_choice_text(s: &State, row: ControlRow, idx: usize) -> String {
     match row {
+        ControlRow::Setting(o) => s.opts[o].display_text(pick(idx)),
         ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
             .label()
             .to_owned(),
@@ -699,6 +717,11 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
+        // Saved to the settings file and applied as on the picture page.
+        ControlRow::Setting(o) => {
+            change(s, o, pick(idx));
+            return;
+        }
         ControlRow::Profile => {
             let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
             if p == mouse::profile() {
@@ -812,13 +835,13 @@ pub(super) fn set_keyboard_driving(s: &mut State, on: bool) {
 }
 
 fn act_on_controls(s: &mut State, act: u32) {
-    let rows = control_rows();
+    let rows = control_rows(s);
     let at = s.menu.cursor[TAB_CONTROLS].min(rows.len().saturating_sub(1));
     let Some(&cur) = rows.get(at) else { return };
     s.menu.note = None;
 
     if let Some(e) = s.menu.edit {
-        let n = control_choice_count(cur);
+        let n = control_choice_count(s, cur);
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
         } else if act & (DOWN | RIGHT) != 0 {
@@ -847,6 +870,10 @@ fn act_on_controls(s: &mut State, act: u32) {
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
+            ControlRow::Setting(o) if s.opts[o].env.is_some() && s.opts[o].def.env.is_some() => {
+                let var = s.opts[o].def.env.unwrap_or_default();
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&var]));
+            }
             ControlRow::Bind(control_idx) => {
                 mouse::set_capturing_rebind(true);
                 s.menu.rebind = Some(Rebind {
@@ -858,7 +885,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 );
             }
             _ => {
-                s.menu.edit = Some(control_current_edit_idx(cur));
+                s.menu.edit = Some(control_current_edit_idx(s, cur));
             }
         }
     } else if act & BACK != 0 {
@@ -1025,9 +1052,20 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+fn control_row_info(s: &State, item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
+        ControlRow::Setting(o) => {
+            let opt = &s.opts[o];
+            let tag = if opt.env.is_some() {
+                "env"
+            } else if matches!(opt.when(s.live), When::Now | When::Reset) {
+                "now"
+            } else {
+                "restart"
+            };
+            (setting_label(opt.def), opt.display_text(opt.wanted), tag, setting_about(opt.def))
+        }
         ControlRow::Profile => (
             "Controls profile",
             mouse::profile().label().to_owned(),
@@ -1100,7 +1138,7 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
 }
 
 fn show_controls(s: &State) {
-    let list = control_rows();
+    let list = control_rows(s);
     let at = s.menu.cursor[TAB_CONTROLS].min(list.len().saturating_sub(1));
     let top = s.menu.top[TAB_CONTROLS];
     let mut rows = Vec::new();
@@ -1124,7 +1162,7 @@ fn show_controls(s: &State) {
             continue;
         };
         let selected = top + slot == at;
-        let (label, value, tag, _) = control_row_info(item);
+        let (label, value, tag, _) = control_row_info(s, item);
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, label, label_tone)];
         let tag_tone = match tag {
@@ -1138,7 +1176,7 @@ fn show_controls(s: &State) {
         } else if selected && let Some(e) = s.menu.edit {
             spans.push(span(
                 VALUE_AT,
-                format!("< {} >", control_edit_choice_text(item, e)),
+                format!("< {} >", control_edit_choice_text(s, item, e)),
                 Tone::Value,
             ));
             spans.push(span(WHEN_AT, tag, tag_tone));
@@ -1159,7 +1197,7 @@ fn show_controls(s: &State) {
     rows.push(rule());
     let selected_about = list
         .get(at)
-        .map(|&item| control_row_info(item).3)
+        .map(|&item| control_row_info(s, item).3)
         .unwrap_or("");
     let mut about = wrap(selected_about, (COLUMNS - 2) as usize);
     about.resize(ABOUT_ROWS, String::new());
@@ -1174,6 +1212,9 @@ fn show_controls(s: &State) {
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
             mouse::CONTROLS[i].default_text
         )
+    } else if let Some(ControlRow::Setting(o)) = list.get(at).copied() {
+        // Saved to the settings file, not controls.ini; the line says how it runs.
+        super::ours_status(s.opts[o].def.target)
     } else {
         "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
             .to_owned()
@@ -1511,6 +1552,7 @@ mod dialog_cap_tests {
             manager: None,
             live: false,
             applied: false,
+            targeting: Default::default(),
         });
     }
 
@@ -1540,5 +1582,42 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod control_settings_tests {
+    use super::*;
+
+    /// The gyro settings sit with the controls in the classic menu (as under
+    /// Controls -> Pad in the new one), not among the picture options.
+    #[test]
+    fn gyro_settings_are_controls_not_picture_options() {
+        let s = super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: larp_game::settings::SETTINGS
+                .iter()
+                .map(|def| super::super::Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+                .collect(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+            targeting: Default::default(),
+        };
+        let picture = on_page(&s, TAB_PICTURE);
+        let controls = control_rows(&s);
+        for target in [Target::GyroAim, Target::GyroSensitivity, Target::GyroFreeAim] {
+            let o = s.opts.iter().position(|o| o.def.target == target).expect("a gyro setting");
+            assert!(!picture.contains(&o), "{target:?} on the picture page");
+            assert!(
+                controls.iter().any(|r| matches!(r, ControlRow::Setting(i) if *i == o)),
+                "{target:?} missing from the controls page"
+            );
+            assert_eq!(control_choice_count(&s, ControlRow::Setting(o)), s.opts[o].def.choices.len() + 1);
+        }
+        // The other picture options stay where they were.
+        assert!(picture.iter().any(|&o| !special(o) && !is_control_setting(s.opts[o].def.target)));
     }
 }
