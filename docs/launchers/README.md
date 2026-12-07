@@ -41,3 +41,17 @@ If you use a third-party `MFGUnlocker.dll` or `winmm.dll` (for example on RTX 20
 
 > [!NOTE]
 > On RTX 20/30, an external unlocker's NGX detours can break DLSS SuperSampling (`0xBAD00004`, `#818`/`#1080`) while Streamline Frame Generation continues to work; see [docs/environment-variables.md](../environment-variables.md) for details.
+
+## One-click D3D12 DRED capture
+
+For a device-removal report, install the matching launcher files in the root of `Larp\`:
+
+- `series-s-dred.cmd` for the Series S profile
+- `series-x-dred.cmd` for the Series X profile
+- Copy `bin\launch.ps1` from this directory to `Larp\bin\launch.ps1` (replacing the package copy)
+
+Double-click the matching `*-dred.cmd` file. It uses the same game path, options, cache, data, and log handling as the normal launcher, but sets `LARP_D3D12_DRED=1` **after** the launcher's `LARP_*` cleanup. The normal `series-s.cmd` and `series-x.cmd` launchers remain unchanged and keep DRED off by default.
+
+After reproducing the issue, attach `Larp\logs\play.log` or the `bin\larp.exe zip-logs` archive. Look for `device-removed data on (LARP_D3D12_DRED)`; the runtime may instead report that it supplied no DRED settings. Breadcrumbs, page-fault data, and a faulting address are not guaranteed for every runtime or device removal.
+
+The end-to-end Windows check is `powershell -NoProfile -ExecutionPolicy Bypass -File docs\launchers\tests\verify-dred-launcher.ps1`.

@@ -19,11 +19,11 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | File | Use it when |
 |---|---|
 | `larp-vX.Y.Z-windows-nvidia-FULL.zip` | NVIDIA, first install — complete ready-to-run `Larp\` folder |
-| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe`) |
+| `larp-vX.Y.Z-windows-nvidia-UPDATE.zip` | NVIDIA, updating an existing `Larp\` folder (replaces `bin\larp.exe` and refreshes the DRED launchers) |
 | `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `series-x-dred.cmd`, `series-s-dred.cmd`, `bin\larp.exe`, `bin\launch.ps1`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included**. You supply your own game folder. The Windows UPDATE zip must also carry the two DRED wrappers and the updated `bin\launch.ps1` alongside `bin\larp.exe`.
 
 ## Updating without recompiling shaders
 
@@ -48,3 +48,5 @@ The label is per file when a release ships different builds (e.g. the NVIDIA zip
 ## Verifying a download
 
 Every release lists the SHA-256 of its zips and of `bin\larp.exe` in its notes. In PowerShell: `Get-FileHash .\the-file.zip -Algorithm SHA256`.
+
+**Windows DRED launcher packaging:** For every Windows FULL and UPDATE asset, include `docs/launchers/series-s-dred.cmd` and `docs/launchers/series-x-dred.cmd` at the `Larp\` root, and use `docs/launchers/bin/launch.ps1` as `Larp\bin\launch.ps1`. The updated script retains the normal launcher parameters and only enables DRED when called with `-Dred`. Run `docs/launchers/tests/verify-dred-launcher.ps1` before publishing the package.
