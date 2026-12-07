@@ -105,7 +105,7 @@ The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over
 cp linux/launch.ini ~/.config/larp/launch.ini
 ```
 
-A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. `linux/run.sh --print-env` prints what a run will actually use.
+A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use.
 
 ---
 

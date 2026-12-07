@@ -141,6 +141,36 @@ case "$warnings" in
   *) fail "a line without = warns"; printf '  stderr: %s\n' "$warnings" >&2 ;;
 esac
 
+# A key that is a LARP_* switch but not one launch.ini sets -- a loader or path
+# variable -- is refused: it says what larp opens rather than how it behaves, so
+# it belongs in linux.env, the file a user writes themselves.
+cat > "$WORK/loader.ini" <<'EOF'
+LARP_SDL_PATH = /tmp/not-yours
+LARP_DLSS_PATH = /tmp/not-yours
+LARP_GAME_EXE = /tmp/not-yours.exe
+LARP_TEXTURE_DETAIL = 1 level down
+EOF
+warnings="$(larp_load_launch_ini "$WORK/loader.ini" 2>&1 >/dev/null)"
+assert_eq "a library path is not set from launch.ini" "<unset>" \
+  "$(value_of LARP_SDL_PATH "$WORK/loader.ini")"
+assert_eq "the DLSS model folder is not set from launch.ini" "<unset>" \
+  "$(value_of LARP_DLSS_PATH "$WORK/loader.ini")"
+assert_eq "the game path is not set from launch.ini" "<unset>" \
+  "$(value_of LARP_GAME_EXE "$WORK/loader.ini")"
+assert_eq "a switch after a refused key is still read" "1 level down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/loader.ini")"
+case "$warnings" in
+  *'not a switch launch.ini sets'*'linux.env'*) printf 'ok: a path variable warns and names linux.env\n' ;;
+  *) fail "a path variable warns and names linux.env"; printf '  stderr: %s\n' "$warnings" >&2 ;;
+esac
+
+# The allowlist in common.sh and the shipped launch.ini must name the same
+# switches, so a switch explained in the file is never silently refused.
+file_keys="$(grep -oE '^;? ?LARP_[A-Z0-9_]+ *= *[^;]*$' "$TESTS_DIR/../launch.ini" \
+  | sed -E 's/^;? ?//; s/ *=.*$//' | sort -u)"
+allow_keys="$(printf '%s\n' "${LARP_LAUNCH_INI_KEYS[@]}" | sort -u)"
+assert_eq "launch.ini names exactly the switches the allowlist sets" "$allow_keys" "$file_keys"
+
 # The package's launch.ini must stay a file of commented-out defaults: an
 # untouched copy changes nothing.
 package_ini="$TESTS_DIR/../launch.ini"
