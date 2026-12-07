@@ -307,11 +307,7 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
-        tracing::info!(
-            mb = size >> 20,
-            at = ?ptr,
-            "audio memory for the title from our allocator"
-        );
+        tracing::info!(mb = size >> 20, at = ?ptr, "audio memory for the title from our allocator");
     }
     Ok((ptr, apu))
 }
@@ -2659,22 +2655,31 @@ mod tests {
         assert_eq!(AcpHalCreate(&mut acp), S_OK);
         // SAFETY: made by `AcpHalCreate` just above.
         let m = unsafe { (*acp).vtable };
-        assert_eq!(
-            (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + 1),
-            S_OK
-        );
-        assert_eq!(
-            (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + 14),
-            S_OK
-        );
+        // Words starting in the last 3 bytes run past the block: refused.
+        for tail in 13..16 {
+            assert_eq!(
+                (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + tail),
+                S_OK
+            );
+        }
         // SAFETY: `word` points to 16 live bytes from `ApuAlloc`.
         let bytes = unsafe { std::slice::from_raw_parts(word.cast::<u8>(), 16) };
-        assert_eq!(bytes[1..5], 1u32.to_le_bytes());
         assert_eq!(
-            bytes[14..16],
-            [0, 0],
+            bytes[13..16],
+            [0, 0, 0],
             "a word running past the block is not written"
         );
+        // The last whole word of the block, and an unaligned one inside it.
+        for at in [12, 1] {
+            assert_eq!(
+                (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + at),
+                S_OK
+            );
+        }
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(word.cast::<u8>(), 16) };
+        assert_eq!(bytes[12..16], 1u32.to_le_bytes());
+        assert_eq!(bytes[1..5], 1u32.to_le_bytes());
         (m.release)(acp);
         ApuFree(word);
     }
@@ -2800,26 +2805,6 @@ mod tests {
     }
 
     #[test]
-    fn heap_view_pins_block_across_concurrent_free() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
-        let mut view = heap_view(apu, 256).expect("live view");
-        view.as_mut_slice().fill(0x5A);
-        assert_eq!(Arc::strong_count(view._block.arc()), 2);
-
-        // Free removes the block from the heap tables immediately, but the
-        // pinned `HeapView` keeps the host allocation alive until drop.
-        ApuFree(ptr);
-        assert!(heap_view(apu, 256).is_none());
-        assert_eq!(Arc::strong_count(view._block.arc()), 1);
-        assert!(view.as_slice().iter().all(|&b| b == 0x5A));
-        view.as_mut_slice()[0] = 0xA5;
-        assert_eq!(view.as_slice()[0], 0xA5);
-        drop(view);
-    }
-
-    #[test]
     fn narrowed_view_covers_only_its_range_and_keeps_the_pin() {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
@@ -2830,6 +2815,7 @@ mod tests {
         assert_eq!(block.ptr as usize, ptr as usize + 512);
         block.as_mut_slice().fill(0x3C);
         ApuFree(ptr);
+        assert!(heap_view(apu, 1024).is_none(), "the free unmaps the block");
         // The narrowed view still holds the block after the free.
         assert_eq!(Arc::strong_count(block._block.arc()), 1);
         assert!(block.as_slice().iter().all(|&b| b == 0x3C));
@@ -2865,29 +2851,6 @@ mod tests {
         assert!(lock(&RETIRED).is_empty());
         ApuFree(other);
         assert!(lock(&RETIRED).is_empty());
-    }
-
-    #[test]
-    fn write_notification_rejects_tail_oob_and_handles_unaligned_writes() {
-        let _serial = lock(&CONTEXT_TESTS);
-        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
-        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 16, 16, 1), S_OK);
-
-        // Last 1..3 bytes of the block cannot fit a 4-byte notification word.
-        assert!(!write_notification(apu + 13));
-        assert!(!write_notification(apu + 14));
-        assert!(!write_notification(apu + 15));
-
-        // Aligned write at the final valid 4-byte slot succeeds.
-        assert!(write_notification(apu + 12));
-        // Unaligned write inside the block succeeds without misaligned volatile UB.
-        assert!(write_notification(apu + 1));
-
-        // SAFETY: `ptr` points to 16 live bytes from `ApuAlloc`.
-        let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 16) };
-        assert_eq!(&bytes[12..16], &1u32.to_le_bytes());
-        assert_eq!(&bytes[1..5], &1u32.to_le_bytes());
-        ApuFree(ptr);
     }
 }
 
