@@ -73,7 +73,11 @@ fn heap_size() -> u64 {
         let asked = std::env::var("LARP_HEAP_MB").ok();
         let size = heap_size_of(asked.as_deref());
         if let Some(asked) = asked {
-            tracing::info!(asked, mb = size >> 20, "heaps of placed buffers: their size (LARP_HEAP_MB: 32, 64 or 128)");
+            tracing::info!(
+                asked,
+                mb = size >> 20,
+                "heaps of placed buffers: their size (LARP_HEAP_MB: 32, 64 or 128)"
+            );
         }
         size
     })
@@ -146,12 +150,18 @@ impl Free {
         if size > len {
             pieces.insert(len, size - len);
         }
-        Free { pieces, bytes: size - len }
+        Free {
+            pieces,
+            bytes: size - len,
+        }
     }
 
     /// The first free piece at least `len` long: its offset and length.
     fn fit(&self, len: u64) -> Option<(u64, u64)> {
-        self.pieces.iter().find(|&(_, &n)| n >= len).map(|(&at, &n)| (at, n))
+        self.pieces
+            .iter()
+            .find(|&(_, &n)| n >= len)
+            .map(|(&at, &n)| (at, n))
     }
 
     /// `len` bytes taken from the front of the free piece of `n` at `at` ([`Free::fit`]'s).
@@ -285,7 +295,10 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
     );
     crate::host::name(&heap, || "a heap of placed buffers".into());
-    let made = Heap { heap: heap.clone(), free: Free::first_taken(heap_size(), len) };
+    let made = Heap {
+        heap: heap.clone(),
+        free: Free::first_taken(heap_size(), len),
+    };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
     let number = match pool.heaps.iter().position(Option::is_none) {
@@ -543,7 +556,15 @@ mod tests {
 
     #[test]
     fn heap_size_is_128_mib_unset_or_invalid() {
-        let invalid = [Some(""), Some("abc"), Some("64MB"), Some("-64"), Some("0"), Some("16"), Some("256")];
+        let invalid = [
+            Some(""),
+            Some("abc"),
+            Some("64MB"),
+            Some("-64"),
+            Some("0"),
+            Some("16"),
+            Some("256"),
+        ];
         for asked in [None].into_iter().chain(invalid) {
             assert_eq!(heap_size_of(asked), 128 << 20, "LARP_HEAP_MB={asked:?}");
         }
