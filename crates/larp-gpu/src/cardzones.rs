@@ -282,16 +282,36 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+/// [`marking`]: lists take timestamps ([`on`]).
+const ZONES: u8 = 1;
+/// [`marking`]: lists take named ranges ([`crate::gpumarks::on`]).
+const EVENTS: u8 = 2;
+
+/// What [`mark`] does in this run, [`ZONES`] and [`EVENTS`], read once
+/// into one cached byte: with both off (every run without a profiler or
+/// `LARP_GPU_MARKERS`) a mark is one load and a compare.
+#[inline(always)]
+fn marking() -> u8 {
+    static MARKING: OnceLock<u8> = OnceLock::new();
+    *MARKING.get_or_init(|| marking_of(on(), crate::gpumarks::on()))
+}
+
+/// [`marking`] from the two switches.
+fn marking_of(zones: bool, events: bool) -> u8 {
+    (if zones { ZONES } else { 0 }) | (if events { EVENTS } else { 0 })
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's. With the GPU markers on, a named range there too
 /// ([`crate::gpumarks`]).
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    let (zones, events) = (on(), crate::gpumarks::on());
-    if !zones && !events {
+    let marking = marking();
+    if marking == 0 {
         return;
     }
+    let (zones, events) = (marking & ZONES != 0, marking & EVENTS != 0);
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
     let zone = zones && list.zones.key.load(Ordering::Relaxed) != key;
@@ -1323,5 +1343,18 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod marking_tests {
+    use super::{EVENTS, ZONES, marking_of};
+
+    #[test]
+    fn marking_is_zero_only_with_both_off() {
+        assert_eq!(marking_of(false, false), 0);
+        assert_eq!(marking_of(true, false), ZONES);
+        assert_eq!(marking_of(false, true), EVENTS);
+        assert_eq!(marking_of(true, true), ZONES | EVENTS);
     }
 }
