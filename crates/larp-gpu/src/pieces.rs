@@ -24,9 +24,9 @@
 //!   piece's address is a number under the title's 40 bits, held wherever
 //!   the title and the layer hold a title address (views, records, the
 //!   raw-view directory), told apart by a range test ([`holds`]), and a CPU
-//!   access through one faults at once. Each [`LARGE`] bytes of the range
-//!   is a slot: a large buffer's, or one of an own buffer's.
-//! - **The buffers.** Large buffers: buffers on the card of [`LARGE`]
+//!   access through one faults at once. Each slot spans [`slot_bytes`]
+//!   bytes. A buffer occupies one or more adjacent slots.
+//! - **The buffers.** Large buffers: buffers on the card, up to [`LARGE`]
 //!   bytes (one raw-view section, `crate::memory`), which shaders may write
 //!   (the compute graph's constants are written by programs), made as they
 //!   are needed; pieces take their first [`LARGE`] - [`TAIL`] bytes, so a
@@ -43,7 +43,8 @@
 //!   Series S had 611 MB of pieces in four large buffers, 1,024 MB. Pieces
 //!   are placed first fit, which keeps them low and the chunks few. Where
 //!   the host cannot do it (`crate::sparse` has from which tier and why)
-//!   the buffer is committed whole.
+//!   the buffer is committed whole. With `LARP_COMMITTED_GEOMETRY_POOL_MB` set, its size can be
+//!   rounded up from the first request plus [`TAIL`]. Further requests share the free space.
 //! - **A piece** is a range of one: on 256 bytes (a constant view's
 //!   alignment), its length the buffer's count times stride rounded up to
 //!   256. Free space per large buffer: a first-fit list in 256-byte units.
@@ -118,14 +119,64 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::shadow::Shadow;
 
-/// A large buffer's bytes, and a slot of the address range.
+/// A sparse geometry pool and the maximum raw-view section size.
 pub(crate) const LARGE: u64 = 256 << 20;
 /// The bytes at the end of every buffer no piece takes.
 const TAIL: u64 = 1 << 20;
+/// Committed pools default to 256 MiB. Smaller steps target devices where tile mappings
+/// are unavailable, so unused space in every pool consumes local memory.
+fn slot_bytes() -> u64 {
+    static STEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *STEP.get_or_init(|| {
+        if !crate::host::on_wine() {
+            return LARGE;
+        }
+        match std::env::var("LARP_COMMITTED_GEOMETRY_POOL_MB").as_deref() {
+            Ok("64") => 64 << 20,
+            Ok("128") => 128 << 20,
+            _ => LARGE,
+        }
+    })
+}
+
+/// Sparse pools keep a full reserved range. An own buffer uses the normal
+/// resource alignment. A smaller committed pool fits its first piece and tail.
+fn buffer_bytes(len: u64, pooled: bool, sparse: bool, step: u64) -> u64 {
+    if !pooled {
+        (len + TAIL).next_multiple_of(1 << 16)
+    } else if sparse {
+        LARGE
+    } else {
+        (len + TAIL).next_multiple_of(step)
+    }
+}
+
+#[cfg(test)]
+mod pool_size_tests {
+    use super::*;
+
+    #[test]
+    fn committed_pool_size_includes_the_guard_tail() {
+        let step = 64 << 20;
+        assert_eq!(buffer_bytes(UNIT, true, false, step), step);
+        assert_eq!(buffer_bytes(step - TAIL, true, false, step), step);
+        assert_eq!(buffer_bytes(step - TAIL + UNIT, true, false, step), 2 * step);
+        assert_eq!(buffer_bytes(OWN, true, false, step), 3 * step);
+        assert_eq!(buffer_bytes(OWN, true, false, 128 << 20), LARGE);
+    }
+
+    #[test]
+    fn default_sparse_and_own_buffer_sizes_are_preserved() {
+        assert_eq!(buffer_bytes(OWN, true, false, LARGE), LARGE);
+        assert_eq!(buffer_bytes(UNIT, true, true, 64 << 20), LARGE);
+        let size = (OWN + UNIT + TAIL).next_multiple_of(1 << 16);
+        assert_eq!(buffer_bytes(OWN + UNIT, false, false, LARGE), size);
+        assert_eq!(buffer_bytes(OWN + UNIT, false, false, 64 << 20), size);
+    }
+}
+
 /// A piece's alignment and unit.
 const UNIT: u64 = 256;
-/// The units of a large buffer pieces may take.
-const UNITS: u32 = ((LARGE - TAIL) / UNIT) as u32;
 /// A piece over this many bytes gets a buffer of its own.
 const OWN: u64 = LARGE / 2;
 /// The bytes of a large buffer that get their memory together: large enough
@@ -149,13 +200,14 @@ static RANGE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 /// The address range `[base, base + len)` was reserved for pieces (by the
 /// front end, beside the arena, before the title runs).
 pub fn open(base: usize, len: usize) {
-    let slots = len as u64 / LARGE;
+    let slot_size = slot_bytes();
+    let slots = len as u64 / slot_size;
     RANGE[0].store(base as u64, Relaxed);
-    RANGE[1].store(slots * LARGE, Relaxed);
+    RANGE[1].store(slots * slot_size, Relaxed);
     *SHADOWS.write().unwrap_or_else(|e| e.into_inner()) = vec![None; slots as usize];
     tracing::debug!(
         base = format_args!("{base:#x}"),
-        len = format_args!("{:#x}", slots * LARGE),
+        len = format_args!("{:#x}", slots * slot_size),
         slots,
         "pieces: buffers of streamed memory are named by addresses in this range"
     );
@@ -323,11 +375,11 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
 
 fn slot_of(address: u64) -> u32 {
-    ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
+    ((address - RANGE[0].load(Relaxed)) >> slot_bytes().trailing_zeros()) as u32
 }
 
 fn slot_address(slot: u32) -> u64 {
-    RANGE[0].load(Relaxed) + u64::from(slot) * LARGE
+    RANGE[0].load(Relaxed) + u64::from(slot) * slot_bytes()
 }
 
 impl State {
@@ -376,7 +428,7 @@ impl State {
                         }
                         // Views staged there answer no more.
                         let start = slot_address(slot);
-                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * LARGE);
+                        crate::descriptor::stage::changed(start, start + u64::from(b.slots) * slot_bytes());
                         // Lists not yet run that still hold the host copy
                         // keep the buffer; drop outside `STATE`.
                         dropped.push(SettledDrop::Buffer(b));
@@ -400,23 +452,14 @@ impl State {
         None
     }
 
-    /// A buffer of `slots` slots, `size` bytes, its host copy over its
-    /// slots' addresses; `large` with all its units free.
-    fn new_buffer(&mut self, slots: u32, size: u64, large: bool) -> Option<u32> {
-        if self.taken.is_empty() {
-            self.taken = vec![false; (RANGE[1].load(Relaxed) / LARGE) as usize];
-        }
-        let Some(slot) = self.free_slots(slots) else {
-            add(NO_SLOT, 1);
-            said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
-            return None;
-        };
+    /// Pool at least one piece plus its guard tail, or create a buffer solely for a large piece.
+    fn new_buffer(&mut self, len: u64, large: bool) -> Option<u32> {
         let host = crate::host::host()?;
         // A large buffer is a reserved one where the host can (module
         // comment): in the common state, as a committed one is.
         let sparse = if large {
             let sparse = crate::sparse::Sparse::new(
-                size,
+                LARGE,
                 CHUNK,
                 windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COMMON,
                 crate::sparse::Class::Geometry,
@@ -427,6 +470,17 @@ impl State {
             sparse
         } else {
             None
+        };
+        let slot_size = slot_bytes();
+        let size = buffer_bytes(len, large, sparse.is_some(), slot_size);
+        let slots = size.div_ceil(slot_size) as u32;
+        if self.taken.is_empty() {
+            self.taken = vec![false; (RANGE[1].load(Relaxed) / slot_size) as usize];
+        }
+        let Some(slot) = self.free_slots(slots) else {
+            add(NO_SLOT, 1);
+            said_once(&SAID_SLOTS, "pieces: their address range is full; buffers made from now on are served from title memory (said once; counted)");
+            return None;
         };
         let resource = match &sparse {
             Some(s) => {
@@ -453,9 +507,12 @@ impl State {
                     *e = Some(shadow.clone());
                 }
             }
-            crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
+            crate::descriptor::stage::changed(start, start + u64::from(slots) * slot_size);
         }
-        let free = large.then(|| BTreeMap::from([(0, UNITS)]));
+        let free = large.then(|| BTreeMap::from([(0, ((size - TAIL) / UNIT) as u32)]));
+        if large && sparse.is_none() && slot_size < LARGE {
+            tracing::info!(pool_mib = size >> 20, requested_kib = len >> 10, "streamed geometry: allocated committed pool");
+        }
         self.buffers.insert(slot, Buffer { resource, slots, free, sparse });
         if large {
             self.large_made += 1;
@@ -472,8 +529,7 @@ impl State {
     /// where the card has no memory for a chunk it needs.
     fn room(&mut self, len: u64) -> Option<(u32, u64, Option<crate::sparse::Span>)> {
         if len > OWN {
-            let size = (len + TAIL).next_multiple_of(1 << 16);
-            let slot = self.new_buffer(size.div_ceil(LARGE) as u32, size, false)?;
+            let slot = self.new_buffer(len, false)?;
             return Some((slot, 0, None));
         }
         let n = (len / UNIT) as u32;
@@ -488,7 +544,7 @@ impl State {
         let (slot, first) = match found {
             Some(found) => found,
             None => {
-                let slot = self.new_buffer(1, LARGE, true)?;
+                let slot = self.new_buffer(len, true)?;
                 let free = self.buffers.get_mut(&slot)?.free.as_mut()?;
                 (slot, take_units(free, n)?)
             }
