@@ -31,7 +31,64 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
+/// Exports the Git-described build and full source revision for diagnostic bundles.
+fn build_identity() {
+    println!("cargo:rerun-if-env-changed=LARP_BUILD_VERSION");
+    println!("cargo:rerun-if-env-changed=LARP_BUILD_COMMIT");
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo = manifest.join("..").join("..");
+
+    // In a linked worktree, .git is a file. Ask Git for the actual metadata
+    // paths so Cargo reruns this script when HEAD, tags, or the branch ref moves.
+    for name in ["HEAD", "packed-refs", "refs/tags"] {
+        if let Some(path) = git_metadata_path(&repo, name) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+    if let Some(reference) = git_output(&repo, &["symbolic-ref", "--quiet", "HEAD"]) {
+        if let Some(path) = git_metadata_path(&repo, &reference) {
+            println!("cargo:rerun-if-changed={}", path.display());
+        }
+    }
+
+    let commit = std::env::var("LARP_BUILD_COMMIT")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| {
+            matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        })
+        .or_else(|| git_output(&repo, &["rev-parse", "--verify", "HEAD"]))
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    let version = std::env::var("LARP_BUILD_VERSION")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty() && value.chars().all(|ch| !ch.is_control()))
+        .or_else(|| git_output(&repo, &["describe", "--tags", "--always"]))
+        .unwrap_or_else(|| "unknown".to_owned());
+
+    println!("cargo:rustc-env=LARP_BUILD_COMMIT={commit}");
+    println!("cargo:rustc-env=LARP_BUILD_VERSION={version}");
+}
+
+fn git_output(repo: &Path, args: &[&str]) -> Option<String> {
+    let output = Command::new("git").args(args).current_dir(repo).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!value.is_empty()).then_some(value)
+}
+
+fn git_metadata_path(repo: &Path, name: &str) -> Option<PathBuf> {
+    let value = git_output(repo, &["rev-parse", "--git-path", name])?;
+    let path = PathBuf::from(value);
+    Some(if path.is_absolute() { path } else { repo.join(path) })
+}
+
 fn main() {
+    build_identity();
     println!("cargo:rerun-if-changed=build.rs");
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKVersion,DATA");

@@ -8,6 +8,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+/// The path and contents of the build manifest included in diagnostic archives.
+fn build_info_entry(version: &str, commit: &str) -> (String, Vec<u8>) {
+    (
+        "BUILD.txt".to_owned(),
+        format!("LARP version: {version}\nGit commit: {commit}\n").into_bytes(),
+    )
+}
+
+fn add_build_info(entries: &mut Vec<(String, Vec<u8>)>) {
+    entries.push(build_info_entry(
+        env!("LARP_BUILD_VERSION"),
+        env!("LARP_BUILD_COMMIT"),
+    ));
+}
+
 fn sanitize_text(input: &str) -> String {
     let mut out = input.to_owned();
     if let Ok(user) = std::env::var("USERNAME") {
@@ -244,6 +259,7 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries = Vec::new();
+    add_build_info(&mut entries);
     add_logs(&mut entries, root, bin_dir);
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
@@ -301,6 +317,28 @@ pub fn run() -> Result<()> {
         zip_path.display()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod build_info_tests {
+    use super::add_build_info;
+
+    #[test]
+    fn manifest_names_the_git_described_build_and_full_commit() {
+        let version = env!("LARP_BUILD_VERSION");
+        let commit = env!("LARP_BUILD_COMMIT");
+        assert!(!version.trim().is_empty());
+        assert!(commit == "unknown" || (commit.len() >= 40 && commit.bytes().all(|byte| byte.is_ascii_hexdigit())));
+
+        let mut entries = Vec::new();
+        add_build_info(&mut entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0, "BUILD.txt");
+        assert_eq!(
+            std::str::from_utf8(&entries[0].1).unwrap(),
+            format!("LARP version: {version}\nGit commit: {commit}\n")
+        );
+    }
 }
 
 #[cfg(test)]
