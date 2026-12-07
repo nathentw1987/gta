@@ -1402,11 +1402,7 @@ impl HostHeap {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
-        let kept = if self.dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
-            self.kept.as_slice()
-        } else {
-            &[]
-        };
+        let kept = release_kept_slice(&self.dynamic_kept, &self.kept);
         let old = give_back(&self.next, kept, self.dynamic_base, self.dynamic, at, n, |given| {
             self.free.fetch_add(given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
@@ -1491,8 +1487,8 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            if resource.is_some() && index >= self.dynamic_base {
-                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+            if resource.is_some() {
+                note_dynamic_kept(&self.dynamic_kept, index, self.dynamic_base);
             }
             let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
             // A running submission may still read the old resource through
@@ -1513,9 +1509,7 @@ impl HostHeap {
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
-            if index >= self.dynamic_base {
-                self.dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
-            }
+            note_dynamic_kept(&self.dynamic_kept, index, self.dynamic_base);
             let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
             if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
                 return;
@@ -4166,6 +4160,23 @@ fn null_view_desc() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
 /// held: once they read free, another taker may get them and keep its own
 /// resources there, which a later take here would retire from under it.
 /// Only slots that were taken are emptied.
+fn note_dynamic_kept(dynamic_kept: &std::sync::atomic::AtomicBool, index: u32, dynamic_base: u32) {
+    if index >= dynamic_base {
+        dynamic_kept.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn release_kept_slice<'a, T>(
+    dynamic_kept: &std::sync::atomic::AtomicBool,
+    kept: &'a [Mutex<Option<T>>],
+) -> &'a [Mutex<Option<T>>] {
+    if dynamic_kept.load(std::sync::atomic::Ordering::Acquire) {
+        kept
+    } else {
+        &[]
+    }
+}
+
 fn give_back<T>(
     next: &Mutex<(u32, Vec<bool>)>,
     kept: &[Mutex<Option<T>>],
@@ -5116,5 +5127,53 @@ mod tests {
         assert_eq!((count, old), (1, vec![5]));
         let old = give_back(&next, &kept, 2, 4, 9, 1, |_| panic!("nothing to give back"));
         assert!(old.is_empty());
+    }
+
+    #[test]
+    fn dynamic_kept_flag_fast_path_and_false_to_true_transition() {
+        use std::sync::atomic::AtomicBool;
+
+        let dynamic_kept = AtomicBool::new(false);
+        let next = Mutex::new((0u32, vec![true, true, false, false]));
+        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|_| Mutex::new(None)).collect();
+
+        // Static-slot writes (index < dynamic_base) must not flip dynamic_kept.
+        note_dynamic_kept(&dynamic_kept, 0, 2);
+        note_dynamic_kept(&dynamic_kept, 1, 2);
+        assert!(!dynamic_kept.load(std::sync::atomic::Ordering::Acquire));
+        assert!(release_kept_slice(&dynamic_kept, &kept).is_empty());
+
+        // Fast-path release when dynamic_kept is false still frees taken slots.
+        let mut count = 0;
+        let old = give_back(
+            &next,
+            release_kept_slice(&dynamic_kept, &kept),
+            2,
+            4,
+            0,
+            1,
+            |given| count = given,
+        );
+        assert_eq!((count, old), (1, vec![]));
+        assert_eq!(next.lock().unwrap().1[0], false);
+
+        // Dynamic-slot write (index >= dynamic_base) flips dynamic_kept false -> true.
+        *kept[3].lock().unwrap() = Some(42);
+        note_dynamic_kept(&dynamic_kept, 3, 2);
+        assert!(dynamic_kept.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(release_kept_slice(&dynamic_kept, &kept).len(), kept.len());
+
+        // Subsequent release drains and returns the kept dynamic resource.
+        let old = give_back(
+            &next,
+            release_kept_slice(&dynamic_kept, &kept),
+            2,
+            4,
+            1,
+            1,
+            |given| count = given,
+        );
+        assert_eq!((count, old), (1, vec![42]));
+        assert_eq!(*kept[3].lock().unwrap(), None);
     }
 }
