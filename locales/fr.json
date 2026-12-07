@@ -461,6 +461,7 @@
         "status.fg_ditto_active": "DittoSR génère {0} image(s) par frame ({1}x).",
         "status.fg_dlss_active": "DLSS génère {0} image(s) par frame ({1}x).",
         "status.fg_fsr_active": "FSR génère {0} image(s) par frame ({1}x), via {2}.",
+        "status.fg_mako_active": "MAKO génère {0} image(s) par frame ({1}x), hors de la couche, à partir des images finales.",
         "status.fg_most": "Maximum {0}x.",
         "status.fg_mvfg_active": "MVFG génère {0} image(s) par frame ({1}x).",
         "status.fg_needs_upscaler": "Nécessite l'upscaler de la couche (DLSS ou FSR).",

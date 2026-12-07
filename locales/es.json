@@ -459,6 +459,7 @@
         "status.fg_ditto_active": "DittoSR genera {0} por cada frame ({1}×).",
         "status.fg_dlss_active": "DLSS genera {0} por fotograma ({1}x).",
         "status.fg_fsr_active": "FSR genera {0} por fotograma ({1}x), con {2}.",
+        "status.fg_mako_active": "MAKO genera {0} por cada frame ({1}×), fuera de la capa, a partir de los fotogramas terminados.",
         "status.fg_most": "Su máximo es {0}x.",
         "status.fg_mvfg_active": "MVFG genera {0} por cada frame ({1}×).",
         "status.fg_needs_upscaler": "Necesita el escalador de la capa (DLSS o FSR) activado.",

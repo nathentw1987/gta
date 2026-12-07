@@ -461,6 +461,7 @@
         "status.fg_ditto_active": "DittoSR 每帧生成 {0} 帧 ({1}x)。",
         "status.fg_dlss_active": "DLSS 正在为每帧生成 {0} 帧（{1}x）。",
         "status.fg_fsr_active": "FSR 正在为每帧生成 {0} 帧（{1}x），版本 {2}。",
+        "status.fg_mako_active": "MAKO 每帧生成 {0} 帧 ({1}x)，在兼容层之外，基于最终画面。",
         "status.fg_most": "最高支持 {0}x。",
         "status.fg_mvfg_active": "MVFG 正在为每帧生成 {0} 帧（{1}x）。",
         "status.fg_needs_upscaler": "需要开启兼容层超分（DLSS 或 FSR）。",

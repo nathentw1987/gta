@@ -461,6 +461,7 @@
         "status.fg_ditto_active": "DittoSR erzeugt {0} pro Frame ({1}x).",
         "status.fg_dlss_active": "DLSS erzeugt {0} pro Frame ({1}x).",
         "status.fg_fsr_active": "FSR erzeugt {0} pro Frame ({1}x), über {2}.",
+        "status.fg_mako_active": "MAKO erzeugt {0} pro Frame ({1}x), außerhalb der Schicht, aus den fertigen Frames.",
         "status.fg_most": "Maximum ist {0}x.",
         "status.fg_mvfg_active": "MVFG erzeugt {0} pro Frame ({1}x).",
         "status.fg_needs_upscaler": "Benötigt den Layer-Upscaler (DLSS oder FSR).",

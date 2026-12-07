@@ -457,6 +457,7 @@
         "status.fg_ditto_active": "DittoSR gera {0} para cada quadro ({1}x).",
         "status.fg_dlss_active": "DLSS gera {0} para cada quadro ({1}x).",
         "status.fg_fsr_active": "FSR gera {0} para cada quadro ({1}x), por {2}.",
+        "status.fg_mako_active": "MAKO gera {0} para cada quadro ({1}x), fora da camada, a partir dos quadros finalizados.",
         "status.fg_most": "O máximo é {0}x.",
         "status.fg_mvfg_active": "MVFG gera {0} para cada quadro ({1}x).",
         "status.fg_needs_upscaler": "Precisa do upscaler da camada (DLSS ou FSR) ativado.",

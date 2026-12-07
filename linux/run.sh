@@ -254,6 +254,41 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
+# MAKO Renderer (optional; github.com/eugeniosegala/MAKO, issue #3057): frame
+# generation outside larp, in a Vulkan layer that is only in a process started
+# through MAKO's mako-launch. Used when MAKO's settings file for larp is there
+# (MAKO_CONFIG, else ~/.config/larp/mako.toml; see linux/mako.example.toml) and
+# mako-launch is found. larp.exe reads the same file (MAKO_CONFIG) and sets its
+# rate from the F10 menu's "mako" generator. Without the file nothing here
+# changes: remove or rename it to start without MAKO.
+MAKO_LAUNCH=()
+MAKO_NOTE="not used (no MAKO settings file for larp)"
+MAKO_DIR=""
+mako_toml="${MAKO_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/mako.toml}"
+if [[ "${ENABLE_MAKO:-}" == "1" ]]; then
+  # Already started through mako-launch: not started through it twice.
+  MAKO_NOTE="already under mako-launch${MAKO_CONFIG:+; settings in $MAKO_CONFIG}"
+  if [[ -n "${MAKO_CONFIG:-}" ]]; then
+    MAKO_DIR="$(dirname "$(larp_abspath "$MAKO_CONFIG")")"
+  fi
+elif [[ -f "$mako_toml" ]]; then
+  mako_toml="$(larp_abspath "$mako_toml")"
+  mako_launch="$(command -v mako-launch || true)"
+  if [[ -z "$mako_launch" && -x "$HOME/.local/bin/mako-launch" ]]; then
+    mako_launch="$HOME/.local/bin/mako-launch"
+  fi
+  if [[ -n "$mako_launch" ]]; then
+    export MAKO_CONFIG="$mako_toml"
+    export MAKO_PROFILE="${MAKO_PROFILE:-Larp MAKO FG}"
+    MAKO_DIR="$(dirname "$mako_toml")"
+    MAKO_LAUNCH=("$mako_launch")
+    MAKO_NOTE="through $mako_launch; settings in $mako_toml, profile \"$MAKO_PROFILE\""
+  else
+    MAKO_NOTE="not used ($mako_toml is there, but mako-launch is not: install MAKO Renderer)"
+    printf 'warning: %s exists, but mako-launch was not found; starting without MAKO.\n' "$mako_toml" >&2
+  fi
+fi
+
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
@@ -261,6 +296,7 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
+  "$MAKO_DIR" \
   "${dlss_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
@@ -299,6 +335,7 @@ LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
+MAKO:                         $MAKO_NOTE
 EOF
   exit 0
 fi
@@ -343,7 +380,7 @@ if [[ "$NO_TAIL" -eq 0 ]]; then
 fi
 
 set +e
-umu-run cmd /c "$BATCH_WIN"
+${MAKO_LAUNCH[@]+"${MAKO_LAUNCH[@]}"} umu-run cmd /c "$BATCH_WIN"
 UMU_RC=$?
 set -e
 

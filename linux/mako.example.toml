@@ -1,0 +1,15 @@
+# MAKO Renderer's settings for larp: copy to ~/.config/larp/mako.toml.
+# linux/run.sh then starts the game through mako-launch with this file, and
+# larp.exe sets frame_generation_enabled and multiplier (the total output
+# rate, 2 to 5) from its F10 menu. Everything else is yours (or mako-ui's).
+version = 2
+
+[global]
+allow_fp16 = true
+
+[[profile]]
+name = "Larp MAKO FG"
+active_in = ["larp.exe"]
+frame_generation_provisioned = true
+frame_generation_enabled = false
+multiplier = 2
