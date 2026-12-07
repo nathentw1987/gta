@@ -20,12 +20,13 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 3. Opening Pull Requests
 - **Check existing PRs first:** Search open PRs (`gh pr list -R larpcity/larp --search "<keywords>"`) before opening a competing PR; contribute to or reference existing work where possible.
-- **One focused change per PR:** No unrelated refactors, formatting sweeps, or mega-PR bundles.
+- **One focused change per PR:** Follow the [required PR summary](CONTRIBUTING.md#required-pr-summary). Justify the benefit and cost for one active use case. For a bug fix, document the reproduction, actual and expected behavior, and the result after the fix. Leave out unrelated refactors and formatting sweeps.
 - **Before / After evidence required for `perf`, `shader`, and `gpu` PRs:** Include measured numbers (`larp translate --jobs 8 <path>` wall time — note `translate` requires an explicit `<path>`, with no `LARP_GAME_DIR` fallback — DXIL byte delta, FPS / frame-time p99, or VRAM/RAM delta). For `larp-shader/`, confirm both **wave32 (NVIDIA)** and **wave64 (AMD)** impact. For `larp-gpu/` / RT, check D3D12/Vulkan spec validity (Debug Layer / validation / DRED).
 - **Regression test required (code/bugfix PRs):** Add a unit test covering the fixed edge case or invariant (not required for pure `docs/`, `locales/*.json`, or `linux/*.sh` PRs).
 - **Honest verification:** Only check build/test/hardware boxes you actually ran.
 
 ## 4. Reviewing Pull Requests (Humans & Review Agents)
+- Use the [required PR summary](CONTRIBUTING.md#required-pr-summary) to check that the benefit warrants the scope and build cost. Request missing reproduction or verification evidence before recommending a bug fix for merge.
 - **Always read all existing reviews and comments first** so you never repeat already-raised points or miss fixes pushed in later commits.
 - **Verify against the exact PR head SHA** and real source lines — never guess line numbers or spec rules.
 - **Be concrete and concise:** Cite `file:line`, explain the exact bug/spec rule, and use `COMMENT` (not `APPROVE`) if runtime/hardware checks are still needed.

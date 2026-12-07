@@ -7,7 +7,7 @@ body:
     id: problem
     attributes:
       label: Problem or Motivation
-      description: What limitation or annoyance does this solve?
+      description: Describe a concrete scenario where you hit this limitation today. What would the improvement let you do?
     validations:
       required: true
 
