@@ -5653,8 +5653,10 @@ impl State {
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
                 let has_title = title(k).is_some();
+                // Fast raw read for cache-key comparison only; a torn read here safely
+                // misses `carried_entry` and falls back to `read_record_words` below.
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = if has_title {
+                let raw_key = if has_title {
                     unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
                 } else {
                     [0; 4]
@@ -5662,7 +5664,7 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = built.carried_entry(from_before, has_title, i, record);
+                let before = built.carried_entry(from_before, has_title, i, raw_key);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5676,12 +5678,7 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
-                            Lasts::Buffers if buf_emptied => old | OWED,
-                            Lasts::Textures if tex_emptied => old | OWED,
-                            Lasts::Opening if opened => old | OWED,
-                            _ => old,
-                        };
+                        built.entries[i] = Built::reowe_entry(old, buf_emptied, tex_emptied, opened);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5697,6 +5694,14 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
+                // Cache miss: always assemble the 32-byte record through the stripe
+                // seqlock (`read_record::<8>`) so decoding and `built.records[i]` never
+                // observe a torn hybrid of two concurrent slot writes.
+                let record = if has_title {
+                    crate::descriptor::read_record_words(handle(k))
+                } else {
+                    [0; 4]
+                };
                 let decoded = has_title.then(|| crate::descriptor::record_from_words(record)).flatten();
                 let pre_staged = match decoded {
                     Some(crate::descriptor::DecodedRecord::Staged(ref r)) => Some(r),
@@ -5778,28 +5783,13 @@ impl State {
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
-            let buf_emptied = built.counts.buffers != now.buffers;
-            let tex_emptied = built.counts.textures != now.textures;
-            let opened = built.counts.objects != now.objects;
-            if buf_emptied || tex_emptied {
+            let (emptied, opened) = built.invalidate_standing(now);
+            if emptied {
                 tablefill::add(N::Emptied, 1);
             }
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            let dirty_mask = built.counts.dirty_mask(now);
-            if built.lasts_mask & dirty_mask != 0 {
-                for e in &mut built.entries {
-                    match Lasts::of(*e) {
-                        Lasts::Buffers if buf_emptied => *e |= OWED,
-                        Lasts::Textures if tex_emptied => *e |= OWED,
-                        Lasts::Opening if opened => *e |= OWED,
-                        _ => {}
-                    }
-                }
-                built.owe();
-            }
-            built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
@@ -7349,6 +7339,34 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
+    /// Marks `entry` as [`OWED`] when its [`Lasts`] lifetime matches a moved counter.
+    #[inline]
+    fn reowe_entry(entry: u32, buf_emptied: bool, tex_emptied: bool, opened: bool) -> u32 {
+        match Lasts::of(entry) {
+            Lasts::Buffers if buf_emptied => entry | OWED,
+            Lasts::Textures if tex_emptied => entry | OWED,
+            Lasts::Opening if opened => entry | OWED,
+            _ => entry,
+        }
+    }
+
+    /// Applies split `Counts` invalidation to a standing list's entries,
+    /// updating `owed`/`owing`/`lasts_mask` and `self.counts`.
+    fn invalidate_standing(&mut self, now: Counts) -> (bool, bool) {
+        let buf_emptied = self.counts.buffers != now.buffers;
+        let tex_emptied = self.counts.textures != now.textures;
+        let opened = self.counts.objects != now.objects;
+        let dirty_mask = self.counts.dirty_mask(now);
+        if self.lasts_mask & dirty_mask != 0 {
+            for e in &mut self.entries {
+                *e = Self::reowe_entry(*e, buf_emptied, tex_emptied, opened);
+            }
+            self.owe();
+        }
+        self.counts = now;
+        (buf_emptied || tex_emptied, opened)
+    }
+
     /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
@@ -8144,6 +8162,7 @@ mod hud_scissors_reuse_tests {
 mod lasts_tests {
     use super::{
         BUILT_KEEP_BYTES, BUILT_POOL_BUDGET_BYTES, BUILT_POOL_MOST, Built, BuiltPool, Counts, LASTS_SHIFT, Lasts, OWED,
+        Reads, ResourceType,
     };
 
     #[test]
@@ -8169,6 +8188,89 @@ mod lasts_tests {
         assert_eq!(built.lasts_mask & base.dirty_mask(tex_only), 0);
         assert_ne!(built.lasts_mask & base.dirty_mask(buf_changed), 0);
         assert_eq!(Lasts::of((Lasts::Textures as u32) << LASTS_SHIFT), Lasts::Textures);
+    }
+
+    #[test]
+    fn stand_carry_and_standing_reowe_only_matching_lasts_domain() {
+        let named = [Some(ResourceType::Srv), Some(ResourceType::Srv), Some(ResourceType::Srv), Some(ResourceType::Srv)];
+        let reads = Reads { named: &named, bits: &[0b1111], picks: &[] };
+        let base_counts = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+
+        // 1) Standing path (`Built::invalidate_standing` + `owing & reads.bits` work mask).
+        let mut built = Built::default();
+        built.words.resize(4, 1);
+        built.counts = base_counts;
+        built.entries = vec![
+            0 | ((Lasts::List as u32) << LASTS_SHIFT),
+            1 | ((Lasts::Buffers as u32) << LASTS_SHIFT),
+            2 | ((Lasts::Textures as u32) << LASTS_SHIFT),
+            3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+        ];
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Buffer-only move: must re-owe only slot 1 (`Lasts::Buffers`), never slot 2 (`Lasts::Textures`).
+        let after_buf = Counts { buffers: 11, ..base_counts };
+        assert_eq!(built.invalidate_standing(after_buf), (true, false));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 1);
+        assert!(!built.owes(2));
+        assert!(!built.owes(3));
+        built.entries[1] &= !OWED;
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Texture-only move: must re-owe only slot 2 (`Lasts::Textures`), never slot 1 (`Lasts::Buffers`).
+        let after_tex = Counts { textures: 21, ..after_buf };
+        assert_eq!(built.invalidate_standing(after_tex), (true, false));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 2);
+        assert!(!built.owes(1));
+        assert!(!built.owes(3));
+        built.entries[2] &= !OWED;
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Buffer-object write opening: must re-owe only slot 3 (`Lasts::Opening`).
+        let after_open = Counts { objects: 31, ..after_tex };
+        assert_eq!(built.invalidate_standing(after_open), (false, true));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 3);
+        assert!(!built.owes(1));
+        assert!(!built.owes(2));
+
+        // 2) Carry-forward path (`carried_entry` + `reowe_entry` + `owe()`):
+        //    unchanged records including one empty `[0; 4]` slot carry across flips.
+        let records = [
+            [0u64; 4],
+            [0x5649_4557_0000_0001u64, 1, 2, 3],
+            [0x5649_4557_0000_0002u64, 4, 5, 6],
+            [0x5649_4557_0000_0003u64, 7, 8, 9],
+        ];
+        built.entries = vec![
+            0 | ((Lasts::List as u32) << LASTS_SHIFT),
+            1 | ((Lasts::Buffers as u32) << LASTS_SHIFT),
+            2 | ((Lasts::Textures as u32) << LASTS_SHIFT),
+            3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+        ];
+        built.records = records.to_vec();
+
+        // Buffer move under carry path.
+        built.before = built.entries.clone();
+        for i in 0..4 {
+            let old = built.carried_entry(true, true, i, records[i]).expect("carried");
+            built.entries[i] = Built::reowe_entry(old, true, false, false);
+        }
+        built.owe();
+        assert_eq!((built.owes(0), built.owes(1), built.owes(2), built.owes(3)), (false, true, false, false));
+
+        // Texture move under carry path (resetting from clean `before`).
+        for i in 0..4 {
+            let old = built.carried_entry(true, true, i, records[i]).expect("carried");
+            built.entries[i] = Built::reowe_entry(old, false, true, false);
+        }
+        built.owe();
+        assert_eq!((built.owes(0), built.owes(1), built.owes(2), built.owes(3)), (false, false, true, false));
     }
 
     #[test]
