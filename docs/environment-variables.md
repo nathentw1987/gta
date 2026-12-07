@@ -13,6 +13,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
+| `larp.exe gpu-report [--json] [--out <file>]` | Prints a deterministic hardware/capability report: adapter, driver version/date, VRAM/BAR1, D3D12 feature tiers (DXR, mesh shaders, sampler feedback, enhanced barriers), Agility SDK runtime, and the DLSS/FSR/Streamline files beside `larp.exe`. Markdown by default; `--json` prints one JSON object; `--out <file>` writes it and prints the path. Never opens a window, starts the game, or initialises NGX/FidelityFX, and exits 0 even when capabilities are missing. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
 ---

@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod gpu_report;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -168,6 +169,17 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Print a hardware and capability report (adapter, D3D12 feature tiers,
+    /// Agility SDK runtime, upscaler libraries beside `larp.exe`) for a bug
+    /// report: Markdown by default, one JSON object with `--json`.
+    GpuReport {
+        /// Print one JSON object instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Write the report to this file instead of stdout.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -293,6 +305,7 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::GpuReport { json, out } => gpu_report::run(json, out),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
@@ -309,7 +322,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{describe_game_dir, parse_budget_mb, Cli, Command};
     use clap::Parser;
 
     #[test]
@@ -363,6 +376,23 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    #[test]
+    fn gpu_report_takes_json_and_an_output_file() {
+        let plain = Cli::try_parse_from(["larp", "gpu-report"]).unwrap();
+        assert!(matches!(
+            plain.command,
+            Command::GpuReport { json: false, out: None }
+        ));
+        let full = Cli::try_parse_from(["larp", "gpu-report", "--json", "--out", "report.json"]).unwrap();
+        match full.command {
+            Command::GpuReport { json, out } => {
+                assert!(json);
+                assert_eq!(out.as_deref(), Some(std::path::Path::new("report.json")));
+            }
+            _ => panic!("gpu-report should parse as Command::GpuReport"),
+        }
     }
 }
 
