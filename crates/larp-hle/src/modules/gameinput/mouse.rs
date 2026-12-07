@@ -343,6 +343,34 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Alt",
     },
     ControlMeta {
+        key: "right_stick_up",
+        aliases: &["rightstickup"],
+        label: "Right Stick Up",
+        about: "Move the camera / right stick up (also used for minigames).",
+        default_text: "I",
+    },
+    ControlMeta {
+        key: "right_stick_down",
+        aliases: &["rightstickdown"],
+        label: "Right Stick Down",
+        about: "Move the camera / right stick down (also used for minigames).",
+        default_text: "K",
+    },
+    ControlMeta {
+        key: "right_stick_left",
+        aliases: &["rightstickleft"],
+        label: "Right Stick Left",
+        about: "Move the camera / right stick left (also used for minigames).",
+        default_text: "J",
+    },
+    ControlMeta {
+        key: "right_stick_right",
+        aliases: &["rightstickright"],
+        label: "Right Stick Right",
+        about: "Move the camera / right stick right (also used for minigames).",
+        default_text: "L",
+    },
+    ControlMeta {
         key: "walk",
         aliases: &[],
         label: "Walk (hold)",
@@ -526,6 +554,10 @@ struct Bindings {
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
+    right_stick_up: u8,
+    right_stick_down: u8,
+    right_stick_left: u8,
+    right_stick_right: u8,
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
@@ -903,6 +935,10 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
+        right_stick_up: single_key(&["rightstickup", "right_stick_up"], b'I'),
+        right_stick_down: single_key(&["rightstickdown", "right_stick_down"], b'K'),
+        right_stick_left: single_key(&["rightstickleft", "right_stick_left"], b'J'),
+        right_stick_right: single_key(&["rightstickright", "right_stick_right"], b'L'),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
         radio_vks: optional_keys(&["radio_wheel"]),
@@ -1810,8 +1846,8 @@ pub(crate) fn reset_standard_fps() -> Result<PathBuf, String> {
 
 /// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
 /// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
+/// (`larp_game::prompts::use_bound_keys`). Right-stick directions include the
+/// keyboard fallback as well as mouse look.
 pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     let cfg = load_config();
     bound_keys_of(&cfg)
@@ -1882,6 +1918,10 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
         (C::LeftStickRight, one(cfg.move_right)),
+        (C::RightStickUp, one(cfg.right_stick_up)),
+        (C::RightStickDown, one(cfg.right_stick_down)),
+        (C::RightStickLeft, one(cfg.right_stick_left)),
+        (C::RightStickRight, one(cfg.right_stick_right)),
     ]
 }
 
@@ -2459,6 +2499,14 @@ fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     if len > 1.0 { (x / len, y / len) } else { (x, y) }
 }
 
+fn keyboard_right_stick(cfg: &Bindings, keys: &[KeyState]) -> (f32, f32) {
+    let on = |vk| if key_held(keys, vk) { 1.0 } else { 0.0 };
+    normalize_unit_circle(
+        on(cfg.right_stick_right) - on(cfg.right_stick_left),
+        on(cfg.right_stick_up) - on(cfg.right_stick_down),
+    )
+}
+
 fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
@@ -2873,10 +2921,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         smooth_mouse_stick(dx, dy, sens, invert_y)
     };
 
-    // Keyboard arrow-style fallback for right stick (I/J/K/L) normalized to unit circle
-    // so diagonal minigame sweeps stay circular instead of sqrt(2) corners.
+    // Keyboard fallback for right stick (I/J/K/L by default), normalized to a
+    // unit circle so diagonal minigame sweeps do not exceed full stick deflection.
     if rx == 0.0 && ry == 0.0 {
-        (rx, ry) = normalize_unit_circle(on(b'L') - on(b'J'), on(b'I') - on(b'K'));
+        (rx, ry) = keyboard_right_stick(&cfg, keys);
     }
 
     if !driving && !flying && cfg.walk_vks.iter().any(|&vk| bound_vk_held(keys, mb, vk)) {
@@ -3226,6 +3274,10 @@ mod tests {
             move_right: b'D',
             handbrake_vk: 0x20,
             right_stick_mouse_vk: 0x12,
+            right_stick_up: b'I',
+            right_stick_down: b'K',
+            right_stick_left: b'J',
+            right_stick_right: b'L',
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
@@ -3263,8 +3315,10 @@ mod tests {
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
         assert_eq!(keys_of(&bound, C::LeftStickUp), vec![b'W']);
-        // The mouse is the right stick: no keys, so its prompts stay a stick.
-        assert!(keys_of(&bound, C::RightStickUp).is_empty());
+        assert_eq!(keys_of(&bound, C::RightStickUp), vec![b'I']);
+        assert_eq!(keys_of(&bound, C::RightStickDown), vec![b'K']);
+        assert_eq!(keys_of(&bound, C::RightStickLeft), vec![b'J']);
+        assert_eq!(keys_of(&bound, C::RightStickRight), vec![b'L']);
     }
 
     #[test]
@@ -3454,6 +3508,20 @@ mod tests {
         assert_eq!(AutoCenterMode::parse("invalid"), None);
 
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
+
+        let defaults = build_bindings(&HashMap::new());
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'I')]), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'K')]), (0.0, -1.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'J')]), (-1.0, 0.0));
+        assert_eq!(keyboard_right_stick(&defaults, &[ks(b'L')]), (1.0, 0.0));
+        let (x, y) = keyboard_right_stick(&defaults, &[ks(b'I'), ks(b'L')]);
+        assert!((x.hypot(y) - 1.0).abs() < 1e-5);
+
+        let custom = build_bindings(&parse_ini_text(
+            "right_stick_up = U\nright_stick_down = N\nright_stick_left = H\nright_stick_right = K\n",
+        ));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'U')]), (0.0, 1.0));
+        assert_eq!(keyboard_right_stick(&custom, &[ks(b'K')]), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
     }
