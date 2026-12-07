@@ -308,8 +308,6 @@ if larp_has_stream_budget "${PASS_ARGS[@]}"; then
   STREAM_BUDGET_ARGS=()
 fi
 RUN_ARGS+=("${STREAM_BUDGET_ARGS[@]}" "${PASS_ARGS[@]}")
-printf "ARGS: %s\n" "${RUN_ARGS[*]}"
-printf "ARGS: %s\n" "${RUN_ARGS[*]}"
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF

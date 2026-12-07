@@ -108,10 +108,6 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
-# A key from the package's options.ini: `key = value` lines, `;` starts a
-# comment (the file bin/launch.ps1 reads for the Windows launchers). Prints
-# nothing when the file or the key is not there; spaces around the `=` are not
-# part of the value.
 # Does a `larp run` command line already set the stream budget? Clap takes the
 # flag in both forms: `--stream-budget 3000` and `--stream-budget=3000`, and it
 # rejects the flag twice, so the launcher's own budget has to step aside for
@@ -126,6 +122,10 @@ larp_has_stream_budget() {
   return 1
 }
 
+# A key from the package's options.ini: `key = value` lines, `;` starts a
+# comment (the file bin/launch.ps1 reads for the Windows launchers). Prints
+# nothing when the file or the key is not there; spaces around the `=` are not
+# part of the value.
 larp_options_ini() {
   local repo_root="$1" key="$2" line
   [[ -f "$repo_root/options.ini" ]] || return 0

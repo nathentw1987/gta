@@ -2,8 +2,8 @@
 # Tests larp_options_ini (linux/common.sh), the reader run.sh takes the
 # frame-rate cap and the stream budget from options.ini with, and
 # larp_has_stream_budget, the guard that keeps run.sh from passing the budget a
-# second time when the caller named one. Needs no title, no Proton and no
-# network.
+# second time when the caller named one. Also checks what run.sh prints while
+# it assembles the command line. Needs no title, no real Proton and no network.
 #
 #   ./linux/tests/options-ini.sh
 #
@@ -83,6 +83,31 @@ assert_eq "a budget passed after other arguments counts" "0" \
 assert_eq "no budget passed" "1" "$(larp_has_stream_budget run Z:\\game.exe --execute --card-budget 4000; printf '%s' "$?")"
 assert_eq "a flag that only starts with the name" "1" "$(larp_has_stream_budget --stream-budgetx 1800; printf '%s' "$?")"
 assert_eq "no arguments at all" "1" "$(larp_has_stream_budget; printf '%s' "$?")"
+
+# The command line run.sh builds goes into the batch file it hands Proton, not
+# to the terminal. A leftover debug dump of it would print on every launch, so
+# the launcher's own output is checked here rather than only the helpers: a
+# throwaway package (a fake larp.exe, a fake Proton directory) is enough,
+# because --print-env stops before anything is launched.
+PKG="$WORK/package"
+mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
+cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
+cp "$COMMON_SH" "$PKG/linux/common.sh"
+touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
+
+# LARP_PRELOAD_THREADS is set because --print-env prints it unconditionally and
+# `set -u` in run.sh would otherwise trip over it until PR #2245 binds it.
+rc=0
+out="$(
+  cd "$PKG" || exit 1
+  LARP_LINUX_CONFIG=/dev/null \
+  LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
+  WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
+  LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
+  bash linux/run.sh --print-env -- --console series-s 2>&1
+)" || rc=$?
+assert_eq "--print-env on a throwaway package" "0" "$rc"
+assert_eq "the launcher prints no argument dump" "0" "$(printf '%s\n' "$out" | grep -c 'ARGS:')"
 
 if [[ "$FAILED" -eq 0 ]]; then
   printf 'All options.ini tests passed.\n'
