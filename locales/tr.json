@@ -144,6 +144,8 @@
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
         "look.start.mfg_unlocker.about": "Çoklu kare üretimi kilit açıcıyı yükler (mfg klasöründeki winmm.dll); DLSS çoklu kare üretimi olmayan kartlar için. streamline klasöründe NVIDIA Streamline dosyaları (sl.interposer.dll ve eklentileri) gerekir.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "Kontrolcü kullanılırken fare imlecini ortada kilitli ve gizli tutar (dünya haritasında kaymayı ve haritayı kapattıktan sonra imlecin ekranda kalmasını önler). Serbest bırakmak için Alt+Tab veya F6 kullanın; Otomatik modda tıklamak veya bir tuşa basmak klavye+fareye geri döner. Anında uygulanır.",
+        "look.start.pad_lock_cursor.label": "Kontrolcüde imleci kilitle ve gizle",
         "look.start.panel_color.about": "Panellerin arkasındaki arka planın rengi. Hemen uygulanır.",
         "look.start.panel_color.label": "Panel rengi",
         "look.start.panel_corner.about": "Küçük ve orta panelin durduğu köşe. Hemen uygulanır.",

@@ -147,6 +147,8 @@
         "look.start.invert_y.label": "Inverser l’axe Y de la souris",
         "look.start.mfg_unlocker.about": "Charge le déblocage de génération multi-images (winmm.dll dans le dossier mfg), pour les cartes sans génération multi-images DLSS. Nécessite les fichiers NVIDIA Streamline (sl.interposer.dll et ses plugins) dans le dossier streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "Garde le curseur centré et masqué lors de l'utilisation d'une manette (y compris sur la carte, évitant toute dérive ou curseur persistant après fermeture). Alt+Tab ou F6 libère le curseur ; en mode Auto, un clic ou une touche clavier repasse en clavier/souris. Effet immédiat.",
+        "look.start.pad_lock_cursor.label": "Centrer et masquer le curseur à la manette",
         "look.start.panel_color.about": "La couleur du fond derrière les panneaux. S’applique immédiatement.",
         "look.start.panel_color.label": "Couleur du panneau",
         "look.start.panel_corner.about": "Le coin où se placent les petit et moyen panneaux. S’applique immédiatement.",

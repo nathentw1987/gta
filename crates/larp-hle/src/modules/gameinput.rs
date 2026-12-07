@@ -306,6 +306,30 @@ fn idle_or_disconnected_pads_hand_mapped_input_back_without_stealing_it_from_ano
     assert!(activity.maps_keys(Auto, true, 610_001));
     assert!(!activity.maps_keys(Pad, true, 610_001));
 }
+
+#[cfg(test)]
+#[test]
+fn observe_pad_activity_latches_and_all_disconnected_clears_pad_active() {
+    let _guard = mouse::PAD_SYNC_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct Reset(bool, bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            mouse::set_pad_active_for_test(self.0);
+            HOST_PAD_USED.store(self.1, Ordering::Relaxed);
+        }
+    }
+    let _reset = Reset(
+        mouse::set_pad_active_for_test(false),
+        HOST_PAD_USED.load(Ordering::Relaxed),
+    );
+    let pressed = PadState { buttons: A, ..Default::default() };
+    observe_pad_activity(0, &pressed);
+    assert!(mouse::pad_active_for_test());
+    mouse::note_all_pads_disconnected();
+    assert!(!mouse::pad_active_for_test());
+}
 /// Per host slot: the times the host's state for it changed (its packet
 /// number), since the last report.
 static HOST_PACKETS: [AtomicU64; PADS] = [const { AtomicU64::new(0) }; PADS];
@@ -325,6 +349,17 @@ struct Packets {
     /// Per slot, what was down when last read: XInput's button bits, and
     /// above them the two triggers past half way.
     down: [u32; PADS],
+}
+
+fn observe_pad_activity(slot: usize, pad: &PadState) {
+    ACTIVITY.observe(slot, pad, now());
+    if pad.pressed() {
+        mouse::note_pad_activity();
+        if !HOST_PAD_USED.load(Ordering::Relaxed) {
+            HOST_PAD_USED.store(true, Ordering::Relaxed);
+            tracing::debug!(slot, "input: first activity on a host pad");
+        }
+    }
 }
 
 impl Packets {
@@ -350,11 +385,7 @@ impl Packets {
             );
             self.down[slot] = down;
         }
-        ACTIVITY.observe(slot, pad, now());
-        if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
-            HOST_PAD_USED.store(true, Ordering::Relaxed);
-            tracing::debug!(slot, "input: first activity on a host pad");
-        }
+        observe_pad_activity(slot, pad);
     }
 
     /// `slot` was found empty: the next pad there starts a count of its own.
@@ -933,6 +964,9 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            if pads.iter().all(Option::is_none) {
+                mouse::note_all_pads_disconnected();
+            }
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -1820,7 +1854,7 @@ mod host {
                 .count();
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
+                observe_pad_activity(slot, &ps_pad);
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

@@ -146,6 +146,8 @@
         "look.start.invert_y.label": "反轉滑鼠 Y 軸",
         "look.start.mfg_unlocker.about": "載入多影格生成解鎖器（mfg 資料夾中的 winmm.dll），用於不支援 DLSS 多影格生成的顯示卡。需要在 streamline 資料夾中放入 NVIDIA Streamline 的檔案（sl.interposer.dll 及其外掛）。",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "使用手把時保持系統滑鼠置中鎖定並隱藏（含世界地圖介面，防止晃動滑鼠導致地圖選點偏移或關閉地圖後游標殘留）。按 Alt+Tab 或 F6 可暫時釋放；自動模式下點擊滑鼠或按鍵盤玩法鍵可立即切回鍵鼠。即時生效。",
+        "look.start.pad_lock_cursor.label": "手把模式鎖定並隱藏滑鼠",
         "look.start.panel_color.about": "面板背後的背景顏色。立即生效。",
         "look.start.panel_color.label": "面板顏色",
         "look.start.panel_corner.about": "小面板和中面板所在的角落。立即生效。",

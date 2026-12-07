@@ -147,6 +147,8 @@
         "look.start.invert_y.label": "反转鼠标 Y 轴",
         "look.start.mfg_unlocker.about": "加载多帧生成解锁器（mfg 文件夹中的 winmm.dll），用于不支持 DLSS 多帧生成的显卡。需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件（sl.interposer.dll 及其插件）。",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "使用手柄时保持系统鼠标居中锁定并隐藏（含世界地图界面，防止晃动鼠标导致地图选点偏移或退出地图后指针残留）。按 Alt+Tab 或 F6 可临时释放；自动模式下点击鼠标或按键盘玩法键可立即切回键鼠。即时生效。",
+        "look.start.pad_lock_cursor.label": "手柄模式锁定并隐藏鼠标",
         "look.start.panel_color.about": "面板背后的背景颜色。立即生效。",
         "look.start.panel_color.label": "面板颜色",
         "look.start.panel_corner.about": "小面板和中面板所在的角落。立即生效。",

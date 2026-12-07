@@ -147,6 +147,8 @@
         "look.start.invert_y.label": "Maus-Y-Achse umkehren",
         "look.start.mfg_unlocker.about": "Lädt den Multi-Frame-Generation-Unlocker (winmm.dll im Ordner mfg), für Karten ohne DLSS-Multi-Frame-Generierung. Benötigt die Dateien von NVIDIA Streamline (sl.interposer.dll und ihre Plugins) im Ordner streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "Hält den Mauszeiger bei Controller-Nutzung zentriert und ausgeblendet (auch auf der Weltkarte, verhindert Karten-Drift und einen sichtbaren Zeiger nach dem Schließen). Alt+Tab oder F6 gibt ihn frei; im Auto-Modus wechselt ein Mausklick oder Tastendruck zurück zu Maus+Tastatur. Wirkt sofort.",
+        "look.start.pad_lock_cursor.label": "Mauszeiger bei Controller zentrieren & ausblenden",
         "look.start.panel_color.about": "Die Farbe des Hintergrunds hinter den Anzeigen. Wird sofort angewendet.",
         "look.start.panel_color.label": "Anzeigefarbe",
         "look.start.panel_corner.about": "Die Ecke, in der die kleine und die mittlere Anzeige sitzen. Wird sofort angewendet.",

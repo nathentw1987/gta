@@ -168,6 +168,7 @@ pub(super) fn menu_open() -> bool {
 
 pub(super) fn set_menu_open(open: bool) {
     MENU_OPEN.store(open, Ordering::Relaxed);
+    crate::modules::gameinput::mouse::request_cursor_sync();
 }
 
 #[cfg(test)]
@@ -713,6 +714,8 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let pad_lock = menu_value(&path, "pad_lock_cursor").as_deref() != Some("0");
+    crate::modules::gameinput::mouse::set_pad_lock_cursor(pad_lock);
     *state() = Some(State {
         path,
         file,

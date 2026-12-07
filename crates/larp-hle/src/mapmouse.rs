@@ -399,7 +399,10 @@ unsafe extern "C" fn map_unbind_or_dtor_entered(regs: *mut Regs) {
 
 /// Before the title centres the map's cursor: put it where the mouse is.
 unsafe extern "C" fn map_center_cursor_before(regs: *mut Regs) {
-    if crate::settings::is_open() || !CURSOR_ACTIVE.load(Ordering::Relaxed) {
+    if crate::settings::is_open()
+        || !CURSOR_ACTIVE.load(Ordering::Relaxed)
+        || crate::modules::gameinput::mouse::pad_cursor_lock_active()
+    {
         return;
     }
     // SAFETY: `callhook`'s saved volatile registers at `call MAP_SET_CURSOR_NORM`.
@@ -998,6 +1001,26 @@ pub(crate) fn on_focus_lost() {
     ui.on_map = on_map;
     *lock(&DRAG_STEP) = None;
     WHEEL_DELTA.store(0, Ordering::Relaxed);
+}
+
+/// Clears only the atomic map-cursor flag lock-free so non-window threads never
+/// contend on `DRAG_STEP` or `UI` mutexes.
+pub(crate) fn clear_cursor_active_atomic() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn set_cursor_active_for_test(active: bool) -> bool {
+    CURSOR_ACTIVE.swap(active, Ordering::Relaxed)
+}
+
+/// Drops any pending mouse-driven map cursor / drag state so a controller
+/// resumes from the centered cursor cleanly.
+pub(crate) fn clear_cursor_active() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    *lock(&DRAG_STEP) = None;
+    WHEEL_DELTA.store(0, Ordering::Relaxed);
+    *lock(&UI) = Ui::new();
 }
 
 /// The map's share of one poll of the pad: the clicks' pulses.

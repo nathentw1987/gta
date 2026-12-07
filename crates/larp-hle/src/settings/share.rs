@@ -358,8 +358,10 @@ fn start_needs_restart(key: &str) -> bool {
 }
 
 fn start_needs_restart_with_haptics(key: &str, haptics_live: bool) -> bool {
-    !matches!(key, "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain")
-        && !key.starts_with("panel_")
+    !matches!(
+        key,
+        "display_mode" | "ds_trigger_strength" | "ds_lightbar" | "haptics_gain" | "pad_lock_cursor"
+    ) && !key.starts_with("panel_")
         && !(key == "ds_haptics" && haptics_live)
 }
 
@@ -932,6 +934,7 @@ mod tests {
     #[test]
     fn panels_and_the_display_mode_do_not_ask_for_a_restart() {
         assert!(!start_needs_restart("display_mode"));
+        assert!(!start_needs_restart("pad_lock_cursor"));
         assert!(!start_needs_restart("ds_trigger_strength"));
         assert!(!start_needs_restart("panel_shown"));
         assert!(!start_needs_restart("panel_anything"));

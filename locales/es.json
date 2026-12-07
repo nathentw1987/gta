@@ -145,6 +145,8 @@
         "look.start.invert_y.label": "Invertir el eje Y del ratón",
         "look.start.mfg_unlocker.about": "Carga el desbloqueador de generación multifotograma (winmm.dll en la carpeta mfg), para tarjetas sin generación multifotograma de DLSS. Necesita los archivos de NVIDIA Streamline (sl.interposer.dll y sus plugins) en la carpeta streamline.",
         "look.start.mfg_unlocker.label": "MFG Unlocker",
+        "look.start.pad_lock_cursor.about": "Mantiene el cursor del ratón centrado y oculto al usar el mando (incluido el mapa mundial, evitando desvíos del puntero o que quede visible al cerrar el mapa). Pulsa Alt+Tab o F6 para liberarlo; en modo Auto, hacer clic o pulsar una tecla vuelve a teclado y ratón. Se aplica al instante.",
+        "look.start.pad_lock_cursor.label": "Centrar y ocultar cursor con mando",
         "look.start.panel_color.about": "El color del fondo de los paneles. Se aplica al momento.",
         "look.start.panel_color.label": "Color del panel",
         "look.start.panel_corner.about": "La esquina en la que van los paneles pequeño y mediano. Se aplica al momento.",
