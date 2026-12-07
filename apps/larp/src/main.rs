@@ -143,6 +143,10 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Enable D3D12 Device Removed Extended Data (DRED) for this execution.
+        #[cfg(windows)]
+        #[arg(long, requires = "execute")]
+        dred: bool,
         /// The console model the title sees (device type, memory). Without
         /// it, the one chosen in the settings menu, else Series X.
         #[arg(long, value_enum)]
@@ -214,10 +218,26 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 
 fn main() -> Result<()> {
     agility::choose();
+    // Parse and apply DRED before logging/Tracy or the title can start threads
+    // or create a D3D12 device.
+    let cli = Cli::parse();
+    #[cfg(windows)]
+    let dred_requested = matches!(&cli.command, Command::Run { dred: true, .. });
+    #[cfg(windows)]
+    if dred_requested {
+        // SAFETY: this runs on the single-threaded startup path, before logging,
+        // Tracy, the title, or any D3D12 device can start another thread.
+        unsafe {
+            std::env::set_var("LARP_D3D12_DRED", "1");
+        }
+    }
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
-    let cli = Cli::parse();
+    #[cfg(windows)]
+    if dred_requested {
+        tracing::info!("D3D12 DRED enabled by --dred");
+    }
     larp_core::i18n::initialize(cli.lang.as_deref());
     match cli.command {
         Command::Inspect {
@@ -259,6 +279,7 @@ fn main() -> Result<()> {
             stream_budget,
             card_budget,
             title_args,
+            ..
         } => {
             // First thing on the execute path, before anything that can load a
             // DLL: `menu_choices` below queries NVIDIA's API, and `nvapi64.dll`
@@ -306,7 +327,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_budget_mb, Cli};
+    use super::{Cli, parse_budget_mb};
     use clap::Parser;
 
     #[test]
@@ -316,6 +337,22 @@ mod tests {
         assert!(parse_budget_mb("0").is_err());
         assert!(parse_budget_mb("1048577").is_err());
         assert!(parse_budget_mb("18446744073709551615").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn run_dred_flag_requires_execution_and_is_parsed() {
+        let parsed =
+            Cli::try_parse_from(["larp", "run", "game.exe", "--execute", "--dred"]).unwrap();
+        assert!(matches!(
+            parsed.command,
+            super::Command::Run {
+                dred: true,
+                execute: true,
+                ..
+            }
+        ));
+        assert!(Cli::try_parse_from(["larp", "run", "game.exe", "--dred"]).is_err());
     }
 
     #[test]
