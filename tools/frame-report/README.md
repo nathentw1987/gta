@@ -17,6 +17,14 @@ summary. The JSON gives FPS from frame-weighted milliseconds, the median of
 window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
-Optional GPU columns need LARP_CARD_TIMES=1 and a matching frame count.
-The logger lists only the heaviest zones. A missing zone stays unknown and
-coverage counts reports containing each metric. Queue waits may overlap.
+The frame summary also reports optional `gpu_ms` (GPU execution time) and
+`gpu_busy_pct` (card-busy percentage) when the log contains them; these do
+not require `LARP_CARD_TIMES`.
+The JSON summary reports frame-weighted means and unweighted window
+distribution (`median_window_gpu_ms`, `p95_window_gpu_ms`,
+`peak_window_gpu_ms`, and equivalent `gpu_busy_pct` fields). CSV retains
+each window value.
+Detailed queue-timing columns need `LARP_CARD_TIMES=1` and a matching frame
+count. The logger lists only the heaviest zones. A missing metric stays
+unknown and coverage counts reports containing each metric. Queue waits may
+overlap.
