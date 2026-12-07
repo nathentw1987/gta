@@ -62,8 +62,11 @@ extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapt
     const UINT64 block_sizes[5] = { med_block, block, tiny_block, med_block, block };
     HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 5; ++i) {
+        // No `D3D12MA_RECOMMENDED_POOL_FLAGS` (`POOL_FLAG_MSAA_TEXTURES_ALWAYS_COMMITTED`): with it the
+        // pool's heaps take the 64 KiB alignment, and an MSAA target, which `place()` allocates with no
+        // resource description (so the allocator never commits it), is then refused by
+        // `CreatePlacedResource`. Without it the target pool's heaps keep the 4 MiB MSAA alignment.
         D3D12MA::POOL_DESC pool = {};
-        pool.Flags = D3D12MA_RECOMMENDED_POOL_FLAGS;
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block_sizes[i];
@@ -220,4 +223,18 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
         *count += s.BlockCount;
         *bytes += s.BlockBytes;
     }
+}
+
+// Pool `index`'s heaps: their count and bytes, and the pieces taken from them (for the tests of the
+// routing above, which assert the pool a texture lands in).
+extern "C" void larp_d3d12ma_pool_stats(Heaps* heaps, UINT32 index, UINT64* count, UINT64* bytes, UINT64* pieces) {
+    *count = 0;
+    *bytes = 0;
+    *pieces = 0;
+    if (index >= sizeof(heaps->pools) / sizeof(heaps->pools[0])) return;
+    D3D12MA::Statistics s = {};
+    heaps->pools[index]->GetStatistics(&s);
+    *count = s.BlockCount;
+    *bytes = s.BlockBytes;
+    *pieces = s.AllocationCount;
 }

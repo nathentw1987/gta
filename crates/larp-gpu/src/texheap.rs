@@ -224,38 +224,30 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, select_block_size};
+    use std::ffi::c_void;
 
-    const SMALL_MOST: u64 = 128 << 10;
-    const MEDIUM_MOST: u64 = 1 << 20;
-    const LARGE_MOST: u64 = 4 << 20;
-    const XLARGE_MOST: u64 = 16 << 20;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice,
+        ID3D12Device, ID3D12Resource,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
+    use windows::core::Interface;
 
-    /// Mirrors `d3d12ma/shim.cpp` pool block sizing (`[med, rt, tiny, large, xlarge]`).
-    fn pool_blocks(block: u64) -> [u64; 5] {
-        let tiny = if block >= (16 << 20) { block / 4 } else { block };
-        let med = if block >= (16 << 20) { block / 2 } else { block };
-        [med, block, tiny, med, block]
+    use super::{
+        BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, larp_d3d12ma_blocks, larp_d3d12ma_create, larp_d3d12ma_texture,
+        select_block_size,
+    };
+
+    unsafe extern "C" {
+        fn larp_d3d12ma_pool_stats(heaps: *mut c_void, index: u32, count: *mut u64, bytes: *mut u64, pieces: *mut u64);
     }
 
-    /// Mirrors `d3d12ma/shim.cpp` `place()` routing (`None` = committed heap).
-    fn route(size: u64, is_target: bool, on_small: bool, block: u64) -> Option<usize> {
-        let committed_over = if is_target { block } else { block.min(XLARGE_MOST) };
-        if size > committed_over {
-            return None;
-        }
-        Some(if is_target {
-            1
-        } else if on_small {
-            2
-        } else if size <= MEDIUM_MOST {
-            0
-        } else if size <= LARGE_MOST {
-            3
-        } else {
-            4
-        })
-    }
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
 
     #[test]
     fn block_size_transitions_at_8gib_dxgi_budget() {
@@ -275,32 +267,208 @@ mod tests {
         assert_eq!(select_block_size(Some("bad"), Some(6 << 30)), BLOCK_LOW_VRAM);
     }
 
-    #[test]
-    fn pool_routing_and_block_fit_at_all_boundaries() {
-        for block in [8 << 20, BLOCK_LOW_VRAM, BLOCK] {
-            let blocks = pool_blocks(block);
-            // 128 KiB boundary: 4 KiB-aligned small pool vs 64 KiB-aligned medium pool.
-            assert_eq!(route(SMALL_MOST, false, true, block), Some(2));
-            assert!(SMALL_MOST <= blocks[2]);
-            assert_eq!(route(SMALL_MOST + 1, false, false, block), Some(0));
-            // 1 MiB boundary: medium [0] vs large [3].
-            assert_eq!(route(MEDIUM_MOST, false, false, block), Some(0));
-            assert!(MEDIUM_MOST <= blocks[0]);
-            assert_eq!(route(MEDIUM_MOST + 1, false, false, block), Some(3));
-            // 4 MiB boundary: large [3] vs xlarge [4].
-            assert_eq!(route(LARGE_MOST, false, false, block), Some(3));
-            assert!(LARGE_MOST <= blocks[3]);
-            assert_eq!(route(LARGE_MOST + 1, false, false, block), Some(4));
-            // 16 MiB boundary (or block when block < 16 MiB): xlarge [4] vs committed.
-            let non_rt_cap = block.min(XLARGE_MOST);
-            assert_eq!(route(non_rt_cap, false, false, block), Some(4));
-            assert!(non_rt_cap <= blocks[4]);
-            assert_eq!(route(non_rt_cap + 1, false, false, block), None);
-            // RT/DS targets route to pool [1] up to `block`, committed above.
-            assert_eq!(route(block, true, false, block), Some(1));
-            assert_eq!(route(block + 1, true, false, block), None);
+    /// The shim's allocator on a WARP device: the real `larp_d3d12ma_create`
+    /// and `larp_d3d12ma_texture`, not a copy of their rules.
+    struct Shim {
+        device: ID3D12Device,
+        heaps: *mut c_void,
+        kept: Vec<ID3D12Resource>,
+    }
+
+    /// What one placement gave: the pool whose pieces grew (`None`: a heap
+    /// of its own), the piece's bytes, `how` and `saved`.
+    #[derive(Debug, PartialEq)]
+    struct Placed {
+        pool: Option<u32>,
+        bytes: u64,
+        how: u32,
+    }
+
+    impl Shim {
+        fn new(block: u64) -> Self {
+            // SAFETY: plain DXGI/D3D12 calls with valid out pointers; the
+            // allocator holds the device and adapter it is given.
+            unsafe {
+                let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("a DXGI factory");
+                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("the WARP adapter");
+                let mut device: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a WARP device");
+                let device = device.expect("a WARP device");
+                let mut heaps = std::ptr::null_mut();
+                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, &mut heaps)
+                    .ok()
+                    .expect("the allocator and its pools");
+                Self { device, heaps, kept: Vec::new() }
+            }
         }
-        assert_eq!(pool_blocks(BLOCK_LOW_VRAM), [16 << 20, 32 << 20, 8 << 20, 16 << 20, 32 << 20]);
-        assert_eq!(pool_blocks(BLOCK), [32 << 20, 64 << 20, 16 << 20, 32 << 20, 64 << 20]);
+
+        /// `[count, bytes, pieces]` of pool `index`.
+        fn pool(&self, index: u32) -> [u64; 3] {
+            let mut stats = [0u64; 3];
+            let [count, bytes, pieces] = &mut stats;
+            // SAFETY: the allocator is live; the out pointers are ours.
+            unsafe { larp_d3d12ma_pool_stats(self.heaps, index, count, bytes, pieces) };
+            stats
+        }
+
+        fn samples_supported(&self, count: u32) -> bool {
+            let mut levels = D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS {
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleCount: count,
+                ..Default::default()
+            };
+            // SAFETY: a plain query into a structure of ours of its size.
+            let asked = unsafe {
+                self.device.CheckFeatureSupport(
+                    D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
+                    (&raw mut levels).cast(),
+                    size_of_val(&levels) as u32,
+                )
+            };
+            asked.is_ok() && levels.NumQualityLevels > 0
+        }
+
+        /// The bytes the device answers for `desc` at the default alignment.
+        fn size(&self, desc: &D3D12_RESOURCE_DESC) -> u64 {
+            // SAFETY: a plain query of a whole description.
+            unsafe { self.device.GetResourceAllocationInfo(0, &[*desc]) }.SizeInBytes
+        }
+
+        /// Places `desc` through `larp_d3d12ma_texture`; `Err` with its
+        /// HRESULT where it is refused.
+        fn place(&mut self, desc: &D3D12_RESOURCE_DESC, grow: bool) -> Result<Placed, windows::core::HRESULT> {
+            let before: Vec<u64> = (0..5).map(|i| self.pool(i)[2]).collect();
+            let mut texture = std::ptr::null_mut();
+            let (mut bytes, mut how, mut saved) = (0u64, 0u32, 0u64);
+            // SAFETY: the allocator and the device are live; the
+            // description and the out pointers are ours.
+            let made = unsafe {
+                larp_d3d12ma_texture(
+                    self.heaps,
+                    self.device.as_raw(),
+                    desc,
+                    D3D12_RESOURCE_STATE_COMMON.0,
+                    grow.into(),
+                    &mut texture,
+                    &mut bytes,
+                    &mut how,
+                    &mut saved,
+                )
+            };
+            if made.is_err() {
+                return Err(made);
+            }
+            assert!(!texture.is_null());
+            // SAFETY: a reference the call gave us; kept so its piece stays taken.
+            self.kept.push(unsafe { ID3D12Resource::from_raw(texture) });
+            let grew: Vec<u32> = (0..5).filter(|&i| self.pool(i)[2] > before[i as usize]).collect();
+            assert!(grew.len() <= 1, "pieces taken in pools {grew:?}");
+            if how & 4 != 0 {
+                assert_eq!(saved + bytes, 64 * KIB, "a texture on 4 KiB saves what 64 KiB would have taken");
+            }
+            Ok(Placed { pool: grew.first().copied(), bytes, how })
+        }
+    }
+
+    fn texture(width: u64, height: u32, samples: u32, target: bool) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: if target { D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET } else { D3D12_RESOURCE_FLAG_NONE },
+        }
+    }
+
+    /// Every size boundary of `place()` at the three block sizes (8 MiB,
+    /// the <= 8 GiB budget's 32 MiB, the default 64 MiB), the pools' heap
+    /// sizes, the 4 KiB path, and targets of 1, 2, 4 and 8 samples, through
+    /// the shim on a WARP device.
+    #[test]
+    fn shim_routes_textures_to_their_pools_on_warp() {
+        for block in [8 * MIB, BLOCK_LOW_VRAM, BLOCK] {
+            let mut shim = Shim::new(block);
+            let non_target_most = block.min(16 * MIB);
+            // (width, height, bytes at the default alignment) of
+            // R8G8B8A8 textures of one level: 64 KiB tiles of 128 x 128.
+            let cases: [(u64, u32, u64); 7] = [
+                (128, 256, 128 * KIB),
+                (512, 512, MIB),
+                (512, 640, MIB + 256 * KIB),
+                (1024, 1024, 4 * MIB),
+                (1024, 1152, 4 * MIB + 512 * KIB),
+                (2048, 2048, 16 * MIB),
+                (2048, 2176, 17 * MIB),
+            ];
+            for (width, height, bytes) in cases {
+                let desc = texture(width, height, 1, false);
+                assert_eq!(shim.size(&desc), bytes, "{width}x{height}");
+                let pool = if bytes > non_target_most {
+                    None
+                } else if bytes <= MIB {
+                    Some(0)
+                } else if bytes <= 4 * MIB {
+                    Some(3)
+                } else {
+                    Some(4)
+                };
+                let how = if pool.is_none() { 2 } else { 0 };
+                let placed = shim.place(&desc, true).unwrap_or_else(|e| panic!("{width}x{height} at {block}: {e}"));
+                assert_eq!(placed, Placed { pool, bytes, how }, "{width}x{height}, block {} MiB", block / MIB);
+            }
+
+            // A texture smaller than 64 KiB is placed on 4 KiB, in pool 2.
+            let small = shim.place(&texture(64, 64, 1, false), true).expect("a small texture");
+            assert_eq!((small.pool, small.how), (Some(2), 4), "block {} MiB", block / MIB);
+            assert!(small.bytes < 64 * KIB);
+
+            // Targets: pool 1 up to the block, a heap of their own above,
+            // and placed (not refused) at every sample count the device has.
+            let rows = u32::try_from(block / (2048 * 4)).unwrap();
+            let at_block = shim.place(&texture(2048, rows, 1, true), true).expect("a target of a block");
+            assert_eq!(at_block, Placed { pool: Some(1), bytes: block, how: 0 });
+            let over = shim.place(&texture(2048, rows + 128, 1, true), true).expect("a target over a block");
+            assert_eq!((over.pool, over.how), (None, 2));
+            assert!(shim.samples_supported(4), "4 samples of R8G8B8A8 are required of every device");
+            for samples in [1, 2, 4, 8] {
+                if !shim.samples_supported(samples) {
+                    continue;
+                }
+                let placed = shim
+                    .place(&texture(256, 256, samples, true), true)
+                    .unwrap_or_else(|e| panic!("a target of {samples} samples, block {} MiB: {e}", block / MIB));
+                assert_eq!((placed.pool, placed.how), (Some(1), 0), "{samples} samples");
+            }
+
+            // The pools' heap sizes: [medium, targets, 4 KiB, large, xlarge].
+            let sizes: Vec<u64> = (0..5).map(|i| shim.pool(i)).map(|[count, bytes, _]| bytes / count.max(1)).collect();
+            let expected = match block / MIB {
+                8 => [8, 8, 8, 8, 8],
+                32 => [16, 32, 8, 16, 32],
+                _ => [32, 64, 16, 32, 64],
+            };
+            let expected: Vec<u64> = expected.iter().map(|mb| mb * MIB).collect();
+            assert_eq!(sizes, expected, "block {} MiB", block / MIB);
+            let (mut count, mut bytes) = (0, 0);
+            // SAFETY: the allocator is live; the out pointers are ours.
+            unsafe { larp_d3d12ma_blocks(shim.heaps, &mut count, &mut bytes) };
+            assert_eq!(bytes, (0..5).map(|i| shim.pool(i)[1]).sum::<u64>());
+        }
+    }
+
+    /// Without `grow` a texture takes room in the heaps there are, and a
+    /// heap is made all the same only where there is none (`how` 1).
+    #[test]
+    fn shim_without_grow_makes_a_heap_only_when_none_has_room() {
+        let mut shim = Shim::new(BLOCK_LOW_VRAM);
+        let desc = texture(512, 512, 1, false);
+        assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 1)));
+        assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 0)));
+        assert_eq!(shim.pool(0)[0], 1);
     }
 }
