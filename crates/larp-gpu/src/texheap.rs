@@ -47,7 +47,13 @@ use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLA
 use windows::core::{HRESULT, Interface};
 
 unsafe extern "C" {
-    fn larp_d3d12ma_create(device: *mut c_void, adapter: *mut c_void, block: u64, heaps: *mut *mut c_void) -> HRESULT;
+    fn larp_d3d12ma_create(
+        device: *mut c_void,
+        adapter: *mut c_void,
+        block: u64,
+        split: i32,
+        heaps: *mut *mut c_void,
+    ) -> HRESULT;
     fn larp_d3d12ma_texture(
         heaps: *mut c_void,
         device: *mut c_void,
@@ -93,10 +99,21 @@ fn select_block_size(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     if adaptive && budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) { BLOCK_LOW_VRAM } else { BLOCK }
 }
 
-/// The heap sizes of the shim's five pools for a top block of `block`
-/// (`larp_d3d12ma_create`): `[medium, targets, 4 KiB, large, xlarge]`. Under
-/// 16 MiB every pool's heaps are a whole block.
-fn pool_blocks(block: u64) -> [u64; 5] {
+/// `LARP_TEX_POOLS=split`: the textures that are not targets cut by size
+/// into five pools. Opt-in until it is measured against the three pools of
+/// one block size it replaces; anything else, or unset, keeps those.
+fn select_split(pools: Option<&str>) -> bool {
+    pools.is_some_and(|v| v.trim().eq_ignore_ascii_case("split"))
+}
+
+/// The heap sizes of the shim's pools for a top block of `block`
+/// (`larp_d3d12ma_create`): `[medium, targets, 4 KiB, large, xlarge]`, the
+/// last two `0` (not made) without `split`. Without `split`, or under 16 MiB,
+/// every pool's heaps are a whole block.
+fn pool_blocks(block: u64, split: bool) -> [u64; 5] {
+    if !split {
+        return [block, block, block, 0, 0];
+    }
     let (tiny, med) = if block >= 16 << 20 { (block / 4, block / 2) } else { (block, block) };
     [med, block, tiny, med, block]
 }
@@ -123,6 +140,7 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
     ALLOCATOR
         .get_or_init(|| {
             let block = block_size(host);
+            let split = select_split(std::env::var("LARP_TEX_POOLS").ok().as_deref());
             // SAFETY: plain queries and object creation; the allocator
             // holds the device and the adapter it is given.
             let made = unsafe {
@@ -130,20 +148,29 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
                     let adapter: IDXGIAdapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))?
                         .EnumAdapterByLuid(host.device.GetAdapterLuid())?;
                     let mut allocator = std::ptr::null_mut();
-                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, &mut allocator).ok()?;
+                    larp_d3d12ma_create(host.device.as_raw(), adapter.as_raw(), block, split.into(), &mut allocator)
+                        .ok()?;
                     Ok(Allocator(allocator))
                 })()
             };
             match made {
                 Ok(allocator) => {
-                    let [med, top, tiny, ..] = pool_blocks(block);
-                    tracing::info!(
-                        "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
-                         (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows",
-                        top >> 20,
-                        med >> 20,
-                        tiny >> 20
-                    );
+                    let [med, top, tiny, ..] = pool_blocks(block, split);
+                    if split {
+                        tracing::info!(
+                            "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
+                             (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows",
+                            top >> 20,
+                            med >> 20,
+                            tiny >> 20
+                        );
+                    } else {
+                        tracing::info!(
+                            "placed textures: host textures cut from D3D12 Memory Allocator's heaps of {} MB, a heap \
+                             made while the card's budget allows",
+                            top >> 20
+                        );
+                    }
                     Some(allocator)
                 }
                 Err(e) => {
@@ -256,7 +283,7 @@ mod tests {
 
     use super::{
         BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, larp_d3d12ma_blocks, larp_d3d12ma_create, larp_d3d12ma_destroy,
-        larp_d3d12ma_texture, pool_blocks, select_block_size,
+        larp_d3d12ma_texture, pool_blocks, select_block_size, select_split,
     };
 
     unsafe extern "C" {
@@ -287,11 +314,12 @@ mod tests {
     /// every pool's heaps are a whole block, as the shim makes them.
     #[test]
     fn pool_blocks_match_the_shim_below_16_mib() {
+        assert_eq!(pool_blocks(BLOCK, false), [BLOCK, BLOCK, BLOCK, 0, 0]);
         for mb in [8, 15] {
-            assert_eq!(pool_blocks(mb * MIB), [mb * MIB; 5], "{mb} MiB");
+            assert_eq!(pool_blocks(mb * MIB, true), [mb * MIB; 5], "{mb} MiB");
         }
-        assert_eq!(pool_blocks(16 * MIB), [8 * MIB, 16 * MIB, 4 * MIB, 8 * MIB, 16 * MIB]);
-        assert_eq!(pool_blocks(BLOCK), [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB]);
+        assert_eq!(pool_blocks(16 * MIB, true), [8 * MIB, 16 * MIB, 4 * MIB, 8 * MIB, 16 * MIB]);
+        assert_eq!(pool_blocks(BLOCK, true), [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB]);
     }
 
     #[test]
@@ -301,6 +329,15 @@ mod tests {
         assert_eq!(select_block_size(Some("7"), Some(6 << 30)), BLOCK);
         assert_eq!(select_block_size(Some("257"), Some(16 << 30)), BLOCK);
         assert_eq!(select_block_size(Some("bad"), Some(6 << 30)), BLOCK);
+    }
+
+    #[test]
+    fn the_size_split_is_opt_in() {
+        assert!(!select_split(None));
+        assert!(!select_split(Some("")));
+        assert!(!select_split(Some("1")));
+        assert!(select_split(Some("split")));
+        assert!(select_split(Some(" Split ")));
     }
 
     /// The shim's allocator on a WARP device: the real `larp_d3d12ma_create`
@@ -332,7 +369,7 @@ mod tests {
     }
 
     impl Shim {
-        fn new(block: u64) -> Self {
+        fn new(block: u64, split: bool) -> Self {
             // SAFETY: plain DXGI/D3D12 calls with valid out pointers; the
             // allocator holds the device and adapter it is given.
             unsafe {
@@ -342,7 +379,7 @@ mod tests {
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).expect("a WARP device");
                 let device = device.expect("a WARP device");
                 let mut heaps = std::ptr::null_mut();
-                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, &mut heaps)
+                larp_d3d12ma_create(device.as_raw(), adapter.as_raw(), block, split.into(), &mut heaps)
                     .ok()
                     .expect("the allocator and its pools");
                 Self { device, heaps, kept: Vec::new() }
@@ -439,7 +476,7 @@ mod tests {
     #[test]
     fn shim_routes_textures_to_their_pools_on_warp() {
         for block in [8 * MIB, 15 * MIB, BLOCK_LOW_VRAM, BLOCK] {
-            let mut shim = Shim::new(block);
+            let mut shim = Shim::new(block, true);
             let non_target_most = block.min(16 * MIB);
             // (width, height, bytes at the default alignment) of
             // R8G8B8A8 textures of one level: 64 KiB tiles of 128 x 128.
@@ -494,7 +531,7 @@ mod tests {
 
             // The pools' heap sizes: [medium, targets, 4 KiB, large, xlarge].
             let sizes: Vec<u64> = (0..5).map(|i| shim.pool(i)).map(|[count, bytes, _]| bytes / count.max(1)).collect();
-            assert_eq!(sizes, pool_blocks(block), "block {} MiB", block / MIB);
+            assert_eq!(sizes, pool_blocks(block, true), "block {} MiB", block / MIB);
             let (mut count, mut bytes) = (0, 0);
             // SAFETY: the allocator is live; the out pointers are ours.
             unsafe { larp_d3d12ma_blocks(shim.heaps, &mut count, &mut bytes) };
@@ -502,11 +539,42 @@ mod tests {
         }
     }
 
+    /// Without `LARP_TEX_POOLS=split` (the default) the shim keeps the three
+    /// pools of one block size: every texture that is not a target nor on
+    /// 4 KiB in pool 0 up to a block, a heap of its own above, and pools 3
+    /// and 4 never made.
+    #[test]
+    fn shim_without_split_keeps_three_pools_of_a_block() {
+        for block in [8 * MIB, BLOCK] {
+            let mut shim = Shim::new(block, false);
+            let at = |b: u64| (b / MIB) as u32;
+            for (width, height) in [(512, 512), (1024, 1024), (2048, 2048), (2048, 2176)] {
+                let desc = texture(width, height, 1, false);
+                let bytes = shim.size(&desc);
+                let pool = (bytes <= block).then_some(0);
+                let how = if pool.is_none() { 2 } else { 0 };
+                assert_eq!(
+                    shim.place(&desc, true),
+                    Ok(Placed { pool, bytes, how }),
+                    "{width}x{height} ({} MiB), block {} MiB",
+                    at(bytes),
+                    at(block)
+                );
+            }
+            let small = shim.place(&texture(64, 64, 1, false), true).expect("a small texture");
+            assert_eq!((small.pool, small.how), (Some(2), 4));
+            let target = shim.place(&texture(256, 256, 4, true), true).expect("a target of 4 samples");
+            assert_eq!((target.pool, target.how), (Some(1), 0));
+            let sizes: Vec<u64> = (0..5).map(|i| shim.pool(i)).map(|[count, bytes, _]| bytes / count.max(1)).collect();
+            assert_eq!(sizes, pool_blocks(block, false), "block {} MiB", at(block));
+        }
+    }
+
     /// Without `grow` a texture takes room in the heaps there are, and a
     /// heap is made all the same only where there is none (`how` 1).
     #[test]
     fn shim_without_grow_makes_a_heap_only_when_none_has_room() {
-        let mut shim = Shim::new(BLOCK_LOW_VRAM);
+        let mut shim = Shim::new(BLOCK_LOW_VRAM, true);
         let desc = texture(512, 512, 1, false);
         assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 1)));
         assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 0)));
@@ -519,7 +587,7 @@ mod tests {
     /// both (`how` 3). With `grow` it has its own heap (`how` 2).
     #[test]
     fn shim_without_grow_places_large_textures_in_heaps_there_are() {
-        let mut shim = Shim::new(BLOCK);
+        let mut shim = Shim::new(BLOCK, true);
         let large = texture(2048, 2176, 1, false);
         assert_eq!(shim.size(&large), 17 * MIB);
         assert_eq!(shim.place(&large, false), Ok(Placed { pool: None, bytes: 17 * MIB, how: 3 }));
