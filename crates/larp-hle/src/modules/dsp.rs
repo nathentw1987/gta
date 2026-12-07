@@ -16,8 +16,9 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::sync::atomic::{Ordering, fence};
 
 mod convolution;
@@ -41,8 +42,15 @@ const BLOCK_SIZE: usize = 1024;
 
 pub struct Dsp {
     max_streams: u32,
-    active: Mutex<u32>,
 }
+
+/// Live streams by pointer, mapped to the connection that owns them. This is the
+/// ownership record: `XDspDeactivate` receives only the stream pointer, which an
+/// earlier call may already have freed, so it cannot be dereferenced to find the
+/// connection or to tell whether the stream is still live.
+///
+/// The pointers are addresses only, never dereferenced through this map.
+static LIVE: LazyLock<Mutex<HashMap<usize, usize>>> = LazyLock::new(Default::default);
 
 /// What activation describes.
 #[repr(C, packed)]
@@ -65,6 +73,7 @@ pub struct Status {
 }
 
 pub struct Stream {
+    #[allow(dead_code)] // the owning connection; deactivation is decided by the registry
     dsp: *mut Dsp,
     frames: u32,
     channels: u32,
@@ -107,10 +116,7 @@ pub extern "system" fn XDspConnectWithMaximumStreamLimit(
         max_channels,
         "audio DSP: connected"
     );
-    let dsp = Box::new(Dsp {
-        max_streams,
-        active: Mutex::new(0),
-    });
+    let dsp = Box::new(Dsp { max_streams });
     // SAFETY: checked non-null.
     unsafe { out.write(Box::into_raw(dsp)) };
     S_OK
@@ -163,15 +169,6 @@ pub extern "system" fn XDspActivate(
         channels,
         "audio DSP stream: activated"
     );
-    {
-        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-        let dsp = unsafe { &*dsp };
-        let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-        if *active >= dsp.max_streams {
-            return E_OUTOFMEMORY;
-        }
-        *active += 1;
-    }
     let new = Box::new(Stream {
         dsp,
         frames: desc.frames,
@@ -184,10 +181,28 @@ pub extern "system" fn XDspActivate(
         }),
         convolution: ConvolutionState::from_desc(desc),
     });
-    // SAFETY: checked non-null.
+    let raw = Box::into_raw(new);
+    let (stream_key, dsp_key) = (raw as usize, dsp as usize);
+    {
+        // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
+        let dsp = unsafe { &*dsp };
+        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        // The registry is the accounting: a stream holds a slot for as long as it
+        // is registered, so the limit is the number of live streams on this
+        // connection.
+        let used = live.values().filter(|&&owner| owner == dsp_key).count() as u32;
+        if used >= dsp.max_streams {
+            drop(live);
+            // SAFETY: the stream was just made and is registered nowhere.
+            drop(unsafe { Box::from_raw(raw) });
+            return E_OUTOFMEMORY;
+        }
+        live.insert(stream_key, dsp_key);
+    }
+    // SAFETY: checked non-null; the stream is live and registered above.
     unsafe {
-        status.write(&*new.status);
-        stream.write(Box::into_raw(new));
+        status.write(&*(*raw).status);
+        stream.write(raw);
     }
     S_OK
 }
@@ -196,18 +211,15 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     if stream.is_null() {
         return E_INVALIDARG;
     }
-    // SAFETY: the connection outlives its streams.
-    let dsp = unsafe { &*(*stream).dsp };
-    // A second deactivation of the same stream must not take a slot the stream
-    // no longer holds: the counter is already 0, and decrementing it would wrap
-    // and let the connection activate more streams than `max_streams`.
-    let mut active = dsp.active.lock().unwrap_or_else(|e| e.into_inner());
-    if *active == 0 {
+    // Validate ownership before any dereference: the pointer may already have been
+    // freed by an earlier deactivation of the same stream.
+    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if live.remove(&(stream as usize)).is_none() {
         return E_INVALIDARG;
     }
-    *active -= 1;
-    drop(active);
-    // SAFETY: made by `XDspActivate`; deactivated once, and its slot was taken.
+    drop(live);
+    // SAFETY: made by `XDspActivate`; the registry held this pointer, so it is
+    // deactivated once and its slot was taken.
     drop(unsafe { Box::from_raw(stream) });
     S_OK
 }
@@ -410,10 +422,9 @@ mod tests {
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
-    /// Connects one DSP that allows a single stream and activates one
-    /// convolution stream on it.
-    #[cfg(test)]
-    fn connect_and_activate() -> (*mut Dsp, *mut Stream) {
+    /// Connects one DSP with `max_streams` slots and activates that many
+    /// convolution streams on it, returning the connection and the streams.
+    fn connect_and_activate(max_streams: u32) -> (*mut Dsp, Vec<*mut Stream>) {
         let mut dsp_mem = vec![0u8; 0x1_0000];
         let mut dsp = std::ptr::null_mut();
         assert_eq!(
@@ -421,7 +432,7 @@ mod tests {
                 dsp_mem.as_mut_ptr().cast(),
                 dsp_mem.len() as u32,
                 1,
-                1,
+                max_streams,
                 2,
                 &mut dsp,
             ),
@@ -429,43 +440,60 @@ mod tests {
         );
         let ir = vec![0.0f32; FFT_SIZE];
         let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        let mut streams = Vec::new();
+        for _ in 0..max_streams {
+            let mut status_ptr = std::ptr::null();
+            let mut stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            streams.push(stream);
+        }
+        (dsp, streams)
+    }
+
+    /// Activates one more stream on a connection, asserting it is accepted.
+    fn activate_one(dsp: *mut Dsp) -> *mut Stream {
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
         let mut status_ptr = std::ptr::null();
         let mut stream = std::ptr::null_mut();
         assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
-        (dsp, stream)
+        stream
     }
 
     #[test]
     fn single_deactivate_returns_slot_to_pool() {
-        let (dsp, stream) = connect_and_activate();
+        let (dsp, streams) = connect_and_activate(1);
+        let stream = streams[0];
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // The slot is back in the pool: a later activation on the same DSP
         // still succeeds.
-        let ir = vec![0.0f32; FFT_SIZE];
-        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut status_ptr = std::ptr::null();
-        let mut second = std::ptr::null_mut();
-        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut second), S_OK);
-
+        let second = activate_one(dsp);
         assert_eq!(XDspDeactivate(second), S_OK);
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 
+    /// A repeated deactivation must be rejected by stream identity, not by an
+    /// aggregate count: with two slots, a duplicate deactivation of A must not
+    /// take B's slot, and must not free A a second time.
     #[test]
-    fn second_deactivate_does_not_underflow_active_counter() {
-        let (dsp, stream) = connect_and_activate();
-        assert_eq!(XDspDeactivate(stream), S_OK);
-        assert_eq!(XDspDeactivate(stream), E_INVALIDARG);
+    fn second_deactivate_of_same_stream_is_rejected_and_leaves_other_stream_live() {
+        let (dsp, streams) = connect_and_activate(2);
+        let (a, b) = (streams[0], streams[1]);
 
-        // The counter is still 0, so the single slot is free.
-        let ir = vec![0.0f32; FFT_SIZE];
-        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
-        let mut status_ptr = std::ptr::null();
-        let mut fresh = std::ptr::null_mut();
-        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut fresh), S_OK);
+        assert_eq!(XDspDeactivate(a), S_OK);
+        // A is no longer live. The pointer is stale here, so this call must be
+        // answered from the registry without dereferencing it.
+        assert_eq!(XDspDeactivate(a), E_INVALIDARG);
 
-        assert_eq!(XDspDeactivate(fresh), S_OK);
+        // B's slot survived the rejected call, so B still deactivates cleanly.
+        assert_eq!(XDspDeactivate(b), S_OK);
+
+        // Both slots are free again: two fresh activations succeed.
+        let fresh = [activate_one(dsp), activate_one(dsp)];
+        for stream in fresh {
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
 }
