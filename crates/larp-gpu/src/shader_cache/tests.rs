@@ -53,7 +53,6 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         view_title_limit: 524_288,
         host_uses_wave32: true,
         shader_opt: 0x7f,
-        host_float_bits: 0,
         loop_report: false,
         mesh_edge_flags: false,
         extra_switches: &EMPTY_SWITCHES,
@@ -162,7 +161,7 @@ fn cached_files(root: &Path) -> Vec<PathBuf> {
 // ============================================================================
 
 #[test]
-fn build_key_does_not_depend_on_cargo_pkg_version_and_is_deterministic() {
+fn build_key_does_not_depend_on_cargo_pkg_version() {
     let src = include_str!("../shader_cache.rs");
     assert!(
         !src.contains("CARGO_PKG_VERSION"),
@@ -212,7 +211,6 @@ fn unset_future_opt_in_switches_preserve_build_digest_while_present_empty_invali
         "LARP_MESH_EDGE_FLAGS",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
-        "LARP_HOST_FLOAT",
         "LARP_FUTURE_OPT_IN_A",
         "LARP_FUTURE_OPT_IN_B",
     ];
@@ -378,10 +376,16 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         "LARP_SHADER_OPT",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
-        "LARP_HOST_FLOAT",
     ];
 
-    // All 5 typed-accessor switches are skipped by collect_extra_switches in
+    for sw in typed_switches {
+        assert!(
+            larp_shader::SWITCHES.contains(&sw),
+            "typed switch `{sw}` must be listed in `larp_shader::SWITCHES`"
+        );
+    }
+
+    // All 4 typed-accessor switches are skipped by collect_extra_switches in
     // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
     // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
@@ -391,7 +395,6 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
-            ("LARP_HOST_FLOAT", OsString::from("0")),
             ("LARP_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -400,7 +403,6 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
-            ("LARP_HOST_FLOAT", OsString::from("on")),
             ("LARP_GAME_DIR", OsString::from("C:\\Games")),
         ]),
         HashMap::from([
@@ -408,14 +410,13 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
             ("LARP_SHADER_OPT", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
-            ("LARP_HOST_FLOAT", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
             let extra = collect_extra_switches(names, |name| raw_env.get(name).cloned());
             assert!(
                 extra.is_empty(),
-                "typed switches must be skipped: got {extra:?}"
+                "typed switches must be skipped (and unset extra switches omitted): got {extra:?}"
             );
             assert_eq!(
                 build_digest(&BuildKeyInputs {
@@ -426,6 +427,25 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
                     ..base
                 }),
                 baseline
+            );
+        }
+    }
+
+    // When every switch in `larp_shader::SWITCHES` is set, the 4 typed switches
+    // are still skipped while any additional untyped switch in `SWITCHES` is
+    // collected cleanly.
+    let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
+    for &sw in larp_shader::SWITCHES {
+        if typed_switches.contains(&sw) {
+            assert!(
+                !all_set.contains_key(sw),
+                "typed switch `{sw}` must not be collected into extra_switches"
+            );
+        } else {
+            assert_eq!(
+                all_set.get(sw).map(Vec::as_slice),
+                Some(&b"1"[..]),
+                "extra switch `{sw}` in `larp_shader::SWITCHES` must be collected when set"
             );
         }
     }
@@ -653,27 +673,6 @@ fn every_build_key_dimension_independently_invalidates() {
         base_digest
     );
 
-    let float_bit_cases: Vec<(String, [u8; 32])> = [0u32, 1, 2, 4, 7]
-        .into_iter()
-        .map(|bits| {
-            (
-                format!("host_float_bits={bits}"),
-                build_digest(&BuildKeyInputs {
-                    settings: SettingsKeyInputs {
-                        host_float_bits: bits,
-                        ..base.settings
-                    },
-                    ..base
-                }),
-            )
-        })
-        .collect();
-    let float_bit_refs: Vec<(&str, [u8; 32])> = float_bit_cases
-        .iter()
-        .map(|(label, digest)| (label.as_str(), *digest))
-        .collect();
-    assert_pairwise_distinct(&float_bit_refs);
-
     assert_ne!(
         build_digest(&BuildKeyInputs {
             settings: SettingsKeyInputs {
@@ -775,25 +774,6 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
         }),
         base_settings_digest
     );
-
-    let float_bit_cases: Vec<(String, [u8; 32])> = [0u32, 1, 2, 4, 7]
-        .into_iter()
-        .map(|bits| {
-            (
-                format!("host_float_bits={bits}"),
-                settings_digest_from(&SettingsKeyInputs {
-                    host_float_bits: bits,
-                    ..base.settings
-                }),
-            )
-        })
-        .collect();
-    let float_bit_refs: Vec<(&str, [u8; 32])> = float_bit_cases
-        .iter()
-        .map(|(label, digest)| (label.as_str(), *digest))
-        .collect();
-    assert_pairwise_distinct(&float_bit_refs);
-
     assert_ne!(
         settings_digest_from(&SettingsKeyInputs {
             loop_report: true,
@@ -844,7 +824,6 @@ fn switch_and_option_framing_prevents_domain_or_boundary_collisions() {
 
     let sw_fake_loop_report = BTreeMap::from([("loop_report", vec![1])]);
     let sw_fake_mesh = BTreeMap::from([("mesh_edge_flags", vec![1])]);
-    let sw_fake_float_bits = BTreeMap::from([("host_float_bits", 1u32.to_le_bytes().to_vec())]);
 
     let cases = [
         ("baseline (no extra switches)", build_digest(&base)),
@@ -933,26 +912,6 @@ fn switch_and_option_framing_prevents_domain_or_boundary_collisions() {
             build_digest(&BuildKeyInputs {
                 settings: SettingsKeyInputs {
                     extra_switches: &sw_fake_mesh,
-                    ..base.settings
-                },
-                ..base
-            }),
-        ),
-        (
-            "opt host_float_bits=1",
-            build_digest(&BuildKeyInputs {
-                settings: SettingsKeyInputs {
-                    host_float_bits: 1,
-                    ..base.settings
-                },
-                ..base
-            }),
-        ),
-        (
-            "switch host_float_bits=1u32_le",
-            build_digest(&BuildKeyInputs {
-                settings: SettingsKeyInputs {
-                    extra_switches: &sw_fake_float_bits,
                     ..base.settings
                 },
                 ..base

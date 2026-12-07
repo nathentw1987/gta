@@ -62,7 +62,6 @@ struct SettingsKeyInputs<'a> {
     view_title_limit: u32,
     host_uses_wave32: bool,
     shader_opt: u32,
-    host_float_bits: u32,
     loop_report: bool,
     mesh_edge_flags: bool,
     extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
@@ -99,9 +98,9 @@ fn sources_digest() -> [u8; 32] {
 }
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
-/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT`,
-///   `LARP_MESH_EDGE_FLAGS` and `LARP_HOST_FLOAT` are represented by typed
-///   [`SettingsKeyInputs`] fields rather than raw strings.
+/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT` and
+///   `LARP_MESH_EDGE_FLAGS` are represented by typed [`SettingsKeyInputs`]
+///   fields rather than raw strings.
 /// - Any other switch is omitted when unset (`None`), and otherwise included
 ///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
 ///   switches treat an empty value as enabled).
@@ -115,8 +114,7 @@ fn collect_extra_switches<'a>(
             "LARP_SHADER_LOOP_LIMIT"
             | "LARP_SHADER_OPT"
             | "LARP_LOOP_REPORT"
-            | "LARP_MESH_EDGE_FLAGS"
-            | "LARP_HOST_FLOAT" => {}
+            | "LARP_MESH_EDGE_FLAGS" => {}
             _ => match lookup(name) {
                 Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
@@ -137,14 +135,6 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
     hash_bytes(hash, &settings.shader_opt.to_le_bytes());
 
-    if settings.host_float_bits != 0 {
-        hash_tagged(
-            hash,
-            b"opt",
-            b"host_float_bits",
-            &settings.host_float_bits.to_le_bytes(),
-        );
-    }
     if settings.loop_report {
         hash_tagged(hash, b"opt", b"loop_report", &[1]);
     }
@@ -191,7 +181,6 @@ fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
         view_title_limit: larp_shader::emit::view_title_limit(),
         host_uses_wave32: larp_shader::emit::host_uses_wave32(),
         shader_opt: larp_shader::emit::shader_opt(),
-        host_float_bits: larp_shader::emit::host_float_bits(),
         loop_report: larp_shader::emit::loop_report(),
         mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
         extra_switches: &extra_switches,
@@ -209,9 +198,9 @@ pub(crate) fn settings_digest() -> [u8; 32] {
 /// (`larp_shader::sources` without the per-program rules by hash, which
 /// [`cached`] keys on separately, plus this file's entry encoding) and the
 /// effective translation settings (loop limit, host and title view-heap null
-/// slots, host wave32 mode, clean-up passes, non-zero host float bits, loop
-/// reporting, mesh edge flags, and any set extra switch in
-/// `larp_shader::SWITCHES`), without coupling to the crate release version.
+/// slots, host wave32 mode, clean-up passes, loop reporting, mesh edge
+/// flags, and any set extra switch in `larp_shader::SWITCHES`), without
+/// coupling to the crate release version.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
