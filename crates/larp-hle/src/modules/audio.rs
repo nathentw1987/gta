@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -52,9 +52,18 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+fn heap_read() -> RwLockReadGuard<'static, Heap> {
+    HEAP.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn heap_write() -> RwLockWriteGuard<'static, Heap> {
+    HEAP.write().unwrap_or_else(|e| e.into_inner())
+}
+
 // The APU heap.
 
-struct Block {
+struct HeapBlock {
+    ptr: *mut u8,
     size: usize,
     apu: u32,
     layout: Layout,
@@ -64,9 +73,112 @@ struct Block {
     locked: bool,
 }
 
+// SAFETY: `HeapBlock` owns a unique host allocation from `alloc_zeroed`,
+// shared between title threads and the XMA decoder like console APU memory.
+// `Drop` runs only after the last `Arc<HeapBlock>` (table entry and all
+// pinned `HeapView`s) is dropped.
+unsafe impl Send for HeapBlock {}
+unsafe impl Sync for HeapBlock {}
+
+impl Drop for HeapBlock {
+    fn drop(&mut self) {
+        if self.locked {
+            unlock_audio_pages(self.ptr, self.layout.size());
+        }
+        // SAFETY: allocated by `heap_alloc` with this layout.
+        unsafe { std::alloc::dealloc(self.ptr, self.layout) };
+    }
+}
+
+/// A [`HeapView`]'s hold on its block. When a concurrent `ApuFree` has
+/// already taken the block out of the heap, the view's pin can be the last
+/// one, and its holder is often the XMA decoder: dropping it there would run
+/// `VirtualUnlock` and `dealloc` on the real-time thread. So the last pin
+/// does not free the block: [`Arc::into_inner`] tells, without a race,
+/// whether this was the last one, and that block is put on [`RETIRED`], which
+/// the title's next `heap_alloc` or `heap_free` frees.
+struct BlockPin(Option<Arc<HeapBlock>>);
+
+impl BlockPin {
+    #[cfg(test)]
+    fn arc(&self) -> &Arc<HeapBlock> {
+        self.0
+            .as_ref()
+            .expect("a pin holds its block until dropped")
+    }
+}
+
+impl Drop for BlockPin {
+    fn drop(&mut self) {
+        if let Some(block) = self.0.take().and_then(Arc::into_inner) {
+            lock(&RETIRED).push(block);
+        }
+    }
+}
+
+/// Blocks whose last pin was a [`HeapView`]'s, freed on a title thread by
+/// [`free_retired`].
+static RETIRED: Mutex<Vec<HeapBlock>> = Mutex::new(Vec::new());
+
+/// Frees the blocks whose last pin a view dropped. Called by `heap_alloc` and
+/// `heap_free` (title threads), outside `HEAP`; the blocks are dropped
+/// after `RETIRED`'s lock is let go, so a pin dropping meanwhile never waits
+/// on an unlock or a `dealloc`.
+fn free_retired() {
+    let retired = std::mem::take(&mut *lock(&RETIRED));
+    drop(retired);
+}
+
+/// A bounds-checked slice inside a live APU heap block, pinning the host
+/// allocation alive via `Arc<HeapBlock>` so a concurrent `ApuFree` cannot
+/// deallocate memory out from under an in-flight XMA decode or notification.
+struct HeapView {
+    _block: BlockPin,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl HeapView {
+    fn as_slice(&self) -> &[u8] {
+        // SAFETY: `ptr..ptr+len` lies inside `_block` (verified by
+        // `heap_range_fits`) and `_block` keeps the allocation live.
+        unsafe { std::slice::from_raw_parts(self.ptr.cast_const(), self.len) }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `ptr..ptr+len` lies inside `_block` (verified by
+        // `heap_range_fits`) and `_block` keeps the allocation live.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    /// The `len` bytes at `offset` inside this view, under the same pin,
+    /// without forming a reference to the rest of the view (another thread
+    /// may be reading it).
+    fn narrow(self, offset: usize, len: usize) -> Option<HeapView> {
+        heap_range_fits(self.len, offset, len).then(|| HeapView {
+            // SAFETY: `offset + len <= self.len`, so the result stays inside
+            // the view, itself inside `_block`.
+            ptr: unsafe { self.ptr.add(offset) },
+            len,
+            _block: self._block,
+        })
+    }
+
+    fn write_u32_volatile(&mut self, value: u32) {
+        assert!(self.len >= size_of::<u32>());
+        // SAFETY: 4 bytes inside a live pinned heap block; `[u8; 4]` has
+        // alignment 1, so any address is aligned for it.
+        unsafe {
+            self.ptr
+                .cast::<[u8; 4]>()
+                .write_volatile(value.to_le_bytes())
+        };
+    }
+}
+
 struct Heap {
     /// By host address.
-    blocks: BTreeMap<usize, Block>,
+    blocks: BTreeMap<usize, Arc<HeapBlock>>,
     /// Host address by device address.
     by_apu: BTreeMap<u32, usize>,
     /// Free device address ranges, start to end, merged with neighbours.
@@ -78,7 +190,7 @@ struct Heap {
     sizes: [u32; 2],
 }
 
-static HEAP: Mutex<Heap> = Mutex::new(Heap {
+static HEAP: RwLock<Heap> = RwLock::new(Heap {
     blocks: BTreeMap::new(),
     by_apu: BTreeMap::new(),
     free: BTreeMap::new(),
@@ -154,28 +266,44 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
-    let mut heap = lock(&HEAP);
-    let fit = Layout::from_size_align(size.max(1), align.max(16))
-        .ok()
-        .and_then(|layout| {
-            let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
-            Some((layout, apu))
-        });
+    free_retired();
+    let fit = {
+        let mut heap = heap_write();
+        Layout::from_size_align(size.max(1), align.max(16))
+            .ok()
+            .and_then(|layout| {
+                let apu = heap.take(u32::try_from(layout.size()).ok()?, align as u32)?;
+                Some((layout, apu))
+            })
+    };
     let Some((layout, apu)) = fit else {
         return Err(HeapRefusal::NoDeviceRange { size, align });
     };
+    // Perform host allocation, zero-fill, and optional `VirtualLock` outside
+    // `HEAP` so large audio-heap allocations cannot stall the real-time XMA
+    // decoder thread.
     // SAFETY: non-zero size.
     let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
     if ptr.is_null() {
-        heap.give_back(apu, apu + layout.size() as u32);
+        heap_write().give_back(apu, apu + layout.size() as u32);
         return Err(HeapRefusal::HostAllocator {
             len_bytes: layout.size(),
         });
     }
     let locked = lock_audio_pages(ptr, layout.size());
-    heap.blocks
-        .insert(ptr as usize, Block { size, apu, layout, non_cached, locked });
-    heap.by_apu.insert(apu, ptr as usize);
+    let block = Arc::new(HeapBlock {
+        ptr,
+        size,
+        apu,
+        layout,
+        non_cached,
+        locked,
+    });
+    {
+        let mut heap = heap_write();
+        heap.blocks.insert(ptr as usize, block);
+        heap.by_apu.insert(apu, ptr as usize);
+    }
     // The big ones are named in the log: they are the title's audio memory
     // given out of our allocator, which the memory line counts as ours.
     if size >= 32 << 20 {
@@ -185,18 +313,20 @@ fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u
 }
 
 fn heap_free(ptr: *mut u8) {
-    let mut heap = lock(&HEAP);
-    let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
-        return;
+    let block = {
+        let mut heap = heap_write();
+        let Some(block) = heap.blocks.remove(&(ptr as usize)) else {
+            return;
+        };
+        heap.by_apu.remove(&block.apu);
+        heap.give_back(block.apu, block.apu + block.layout.size() as u32);
+        block
     };
-    heap.by_apu.remove(&block.apu);
-    heap.give_back(block.apu, block.apu + block.layout.size() as u32);
-    drop(heap);
-    if block.locked {
-        unlock_audio_pages(ptr, block.layout.size());
-    }
-    // SAFETY: allocated by `heap_alloc` with this layout.
-    unsafe { std::alloc::dealloc(ptr, block.layout) };
+    // Dropping `block` outside `HEAP` unlocks/deallocates immediately when no
+    // `HeapView` pins it. Otherwise the last view's pin puts it on `RETIRED`,
+    // freed here or in `heap_alloc` the next time, never on the view's thread.
+    drop(block);
+    free_retired();
 }
 
 
@@ -251,6 +381,10 @@ fn lock_audio_pages(ptr: *mut u8, size: usize) -> bool {
     if !audio_lock() || size == 0 {
         return false;
     }
+    // The cap check, the quota update and the lock run as one: blocks are
+    // allocated outside `HEAP`, so two could otherwise pass the cap together.
+    static LOCKING: Mutex<()> = Mutex::new(());
+    let _locking = lock(&LOCKING);
     let held = AUDIO_LOCKED.load(std::sync::atomic::Ordering::Relaxed);
     if held.saturating_add(size) > AUDIO_LOCK_CAP {
         tracing::warn!(size, held, "audio heap block not locked: 1 GiB cap");
@@ -320,7 +454,7 @@ pub extern "system" fn ApuCreateHeap(cached: u32, non_cached: u32) -> HRESULT {
     if cached == 0 {
         return E_INVALIDARG;
     }
-    let mut heap = lock(&HEAP);
+    let mut heap = heap_write();
     if heap.created {
         return ALREADY_ALLOCATED;
     }
@@ -337,7 +471,7 @@ pub extern "system" fn ApuMapApuAddress(apu: u32) -> *mut c_void {
 
 /// The device address of any byte of a heap block, 0 elsewhere.
 fn heap_map(ptr: usize) -> u32 {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     match heap.blocks.range(..=ptr).next_back() {
         Some((&start, block)) if ptr < start + block.size.max(1) => {
             block.apu + (ptr - start) as u32
@@ -348,7 +482,7 @@ fn heap_map(ptr: usize) -> u32 {
 
 /// The host address of a device address, if a heap block holds it.
 fn heap_unmap(apu: u32) -> Option<*mut u8> {
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let block = &heap.blocks[&host];
     (apu < start.saturating_add(block.size.max(1) as u32))
@@ -359,16 +493,28 @@ fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
     offset.checked_add(len).is_some_and(|end| end <= size)
 }
 
-/// `len` bytes of title memory at a device address, if one heap block holds
-/// them all.
-fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
-    let heap = lock(&HEAP);
+/// Pinned view of `len` bytes of title memory at a device address, if one live
+/// heap block holds them all.
+fn heap_view(apu: u32, len: usize) -> Option<HeapView> {
+    let heap = heap_read();
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = heap.blocks.get(&host)?;
     let offset = (apu - start) as usize;
-    heap_range_fits(heap.blocks[&host].size, offset, len)
-        // SAFETY: inside a live heap block, which the title and the audio
-        // hardware share like on the console.
-        .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
+    heap_range_fits(block.size, offset, len).then(|| HeapView {
+        _block: BlockPin(Some(Arc::clone(block))),
+        ptr: (host + offset) as *mut u8,
+        len,
+    })
+}
+
+/// Writes `1u32` to a command-completion notification word in the APU heap if
+/// all 4 bytes lie inside a live heap block.
+fn write_notification(notification: u32) -> bool {
+    let Some(mut word) = heap_view(notification, size_of::<u32>()) else {
+        return false;
+    };
+    word.write_u32_volatile(1);
+    true
 }
 
 pub extern "system" fn ApuAlloc(
@@ -426,7 +572,7 @@ pub extern "system" fn ApuHeapGetState(state: *mut ApuHeapState, flags: u32) -> 
     if state.is_null() {
         return E_INVALIDARG;
     }
-    let heap = lock(&HEAP);
+    let heap = heap_read();
     if !heap.created {
         return NOT_ALLOCATED;
     }
@@ -608,9 +754,10 @@ fn save_carry(context: ContextWords, decoder: &xma::Decoder) -> bool {
     if address == 0 {
         return false;
     }
-    let Some(out) = heap_bytes(address, CARRY_MARK_BYTES) else {
+    let Some(mut out_view) = heap_view(address, CARRY_MARK_BYTES) else {
         return false;
     };
+    let out = out_view.as_mut_slice();
     let mut carries = lock(&CARRIES);
     // A marker already there names a carry nobody went on from: replaced.
     if let Some(old) = carry_mark(out, channels) {
@@ -637,7 +784,8 @@ fn resume_carry(context: ContextWords, channels: usize, rate: u32) -> Option<xma
     if address == 0 {
         return None;
     }
-    let bytes = heap_bytes(address, CARRY_MARK_BYTES)?;
+    let mut view = heap_view(address, CARRY_MARK_BYTES)?;
+    let bytes = view.as_mut_slice();
     let key = carry_mark(bytes, channels)?;
     bytes[..4].fill(0);
     let carry = lock(&CARRIES).kept.remove(&key)?;
@@ -1004,10 +1152,14 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     // Keep our out-of-range ring-offset fix. Only the decoder moves this
     // write position; samples are ready before the ring lock is taken.
     let write = decoding.field(0, 27, 5) % size;
-    let address = decoding.get(7) as usize + write as usize * BLOCK_BYTES;
-    let Some(out) = heap_bytes(address as u32, BLOCK_BYTES) else {
+    // The whole ring must lie in one heap block, not only the block written;
+    // only the block written is borrowed: the mixer may be reading another.
+    let Some(mut out_view) = heap_view(decoding.get(7), size as usize * BLOCK_BYTES)
+        .and_then(|ring| ring.narrow(write as usize * BLOCK_BYTES, BLOCK_BYTES))
+    else {
         return false;
     };
+    let out = out_view.as_mut_slice();
     let take = voice.pcm.len().min(SAMPLES_PER_BLOCK);
     let (s0, s1) = voice.pcm.as_slices();
     let n0 = take.min(s0.len());
@@ -1089,10 +1241,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data) = heap_bytes(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data_view) = heap_view(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
+    let data = data_view.as_slice();
     let mut at = context.field(2, 0, 26) as usize;
     if at < 32 {
         at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
@@ -1164,13 +1317,16 @@ fn dump_input(index: u32, context: ContextWords) {
     }
     let dir = std::path::PathBuf::from(dir);
     let words: Vec<u8> = (0..16).flat_map(|w| context.get(w).to_le_bytes()).collect();
-    let input = heap_bytes(
+    let input = heap_view(
         context.get(5) & !0x7ff,
         context.field(0, 0, 12) as usize * xma::PACKET_BYTES,
     );
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(dir.join(format!("{n:02}-{index}.ctx")), words);
-    let _ = std::fs::write(dir.join(format!("{n:02}-{index}.xma")), input.unwrap_or_default());
+    let _ = std::fs::write(
+        dir.join(format!("{n:02}-{index}.xma")),
+        input.as_ref().map_or(&[][..], HeapView::as_slice),
+    );
 }
 
 /// The ms of `LARP_VOICE_LOG=<ms>`, shared with the Opus decoder's log.
@@ -1501,11 +1657,14 @@ extern "system" fn submit(
         done[12..].copy_from_slice(&state.frame().to_le_bytes());
         state.post(COMMAND_COMPLETED, &done);
     }
-    if notification != 0
-        && let Some(word) = heap_unmap(notification)
-    {
-        // SAFETY: a u32 in a heap block, which the title reads as volatile.
-        unsafe { word.cast::<u32>().write_volatile(1) };
+    if notification != 0 && !write_notification(notification) {
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if !WARNED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                notification,
+                "notification word is not inside an APU heap block"
+            );
+        }
     }
     S_OK
 }
@@ -1650,7 +1809,7 @@ mod tests {
         assert_eq!(ApuAlloc(&mut c, &mut apu_c, 0x800, 0x800, 1), S_OK);
         // The freed range is free again, whichever part `c` took.
         assert!(
-            lock(&HEAP)
+            heap_read()
                 .free
                 .iter()
                 .any(|(&s, &e)| s <= apu_a + 0x800 && apu_a + 0x1000 <= e)
@@ -2512,6 +2671,103 @@ mod tests {
     }
 
     #[test]
+    fn notification_words_are_set_unaligned_and_never_past_the_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut word, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut word, &mut apu, 16, 16, 1), S_OK);
+        let mut acp = std::ptr::null_mut();
+        assert_eq!(AcpHalCreate(&mut acp), S_OK);
+        // SAFETY: made by `AcpHalCreate` just above.
+        let m = unsafe { (*acp).vtable };
+        // Words starting in the last 3 bytes run past the block: refused.
+        for tail in 13..16 {
+            assert_eq!(
+                (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + tail),
+                S_OK
+            );
+        }
+        // SAFETY: `word` points to 16 live bytes from `ApuAlloc`.
+        let bytes = unsafe { std::slice::from_raw_parts(word.cast::<u8>(), 16) };
+        assert_eq!(
+            bytes[13..16],
+            [0, 0, 0],
+            "a word running past the block is not written"
+        );
+        // The last whole word of the block, and an unaligned one inside it.
+        for at in [12, 1] {
+            assert_eq!(
+                (m.submit)(acp, 12, 0, u32::MAX, std::ptr::null(), apu + at),
+                S_OK
+            );
+        }
+        // SAFETY: as above.
+        let bytes = unsafe { std::slice::from_raw_parts(word.cast::<u8>(), 16) };
+        assert_eq!(bytes[12..16], 1u32.to_le_bytes());
+        assert_eq!(bytes[1..5], 1u32.to_le_bytes());
+        (m.release)(acp);
+        ApuFree(word);
+    }
+
+    #[test]
+    fn step_refuses_a_ring_larger_than_its_output_block() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let block = BLOCK_BYTES as u32;
+        // Blocks other tests keep can leave holes in the heap: allocate pairs
+        // until two blocks sit side by side, then free the others.
+        let mut spare = Vec::new();
+        let (output, output_apu, next) = loop {
+            let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(
+                ApuAlloc(&mut output, &mut output_apu, block, 0x100, 2),
+                S_OK
+            );
+            let (mut next, mut next_apu) = (std::ptr::null_mut(), 0);
+            assert_eq!(ApuAlloc(&mut next, &mut next_apu, block, 0x100, 2), S_OK);
+            if next_apu == output_apu + block {
+                break (output, output_apu, next);
+            }
+            spare.extend([output, next]);
+            assert!(spare.len() < 64, "setup: no two blocks side by side");
+        };
+        for ptr in spare {
+            ApuFree(ptr);
+        }
+        // SAFETY: `next` points to BLOCK_BYTES live bytes from `ApuAlloc`.
+        unsafe { next.cast::<u8>().write_bytes(0x55, BLOCK_BYTES) };
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        // A 2-block ring at write position 1 over a 1-block allocation.
+        context.set(0, 2 << 22 | 1 << 27);
+        context.set(1, 1 << 31 | 3 << 27);
+        context.set(7, output_apu);
+        let mut voice = Voice {
+            decoder: None,
+            pcm: std::iter::repeat_n(7i16, SAMPLES_PER_BLOCK).collect(),
+            scratch: Vec::new(),
+            frame_buf: Vec::new(),
+            skip: 0,
+            ended: true,
+            trace: Trace {
+                since: Instant::now(),
+                produced: 0,
+                frames: 0,
+                bad_frames: 0,
+                peak: 0,
+                ended_ms: None,
+            },
+        };
+        assert!(!step(context, &mut voice, &Mutex::new(Taken::default())));
+        // SAFETY: as above.
+        let after = unsafe { std::slice::from_raw_parts(next.cast::<u8>(), BLOCK_BYTES) };
+        assert!(
+            after.iter().all(|&b| b == 0x55),
+            "neighbour block was written"
+        );
+        ApuFree(output);
+        ApuFree(next);
+    }
+
+    #[test]
     fn step_copies_wrapped_pcm_ring_via_as_slices() {
         let _serial = lock(&CONTEXT_TESTS);
         let (mut output, mut output_apu) = (std::ptr::null_mut(), 0);
@@ -2570,6 +2826,55 @@ mod tests {
             assert_eq!(i16::from_le_bytes(*chunk), (i as i16 - 64) * 10);
         }
         ApuFree(output);
+    }
+
+    #[test]
+    fn narrowed_view_covers_only_its_range_and_keeps_the_pin() {
+        let _serial = lock(&CONTEXT_TESTS);
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 1024, 64, 1), S_OK);
+        assert!(heap_view(apu, 1024).unwrap().narrow(768, 257).is_none());
+        let mut block = heap_view(apu, 1024).unwrap().narrow(512, 256).expect("block in range");
+        assert_eq!(block.len, 256);
+        assert_eq!(block.ptr as usize, ptr as usize + 512);
+        block.as_mut_slice().fill(0x3C);
+        ApuFree(ptr);
+        assert!(heap_view(apu, 1024).is_none(), "the free unmaps the block");
+        // The narrowed view still holds the block after the free.
+        assert_eq!(Arc::strong_count(block._block.arc()), 1);
+        assert!(block.as_slice().iter().all(|&b| b == 0x3C));
+        drop(block);
+    }
+
+    #[test]
+    fn last_pin_dropped_by_a_view_retires_the_block_for_a_title_thread() {
+        let _serial = lock(&CONTEXT_TESTS);
+        free_retired();
+        let retired_at =
+            |ptr: *mut c_void| lock(&RETIRED).iter().any(|b| b.ptr == ptr.cast::<u8>());
+
+        // A view outlives `ApuFree`; its drop on another thread (as the
+        // decoder's would) is the last pin: the block is retired, not freed there.
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
+        let view = heap_view(apu, 256).expect("live view");
+        ApuFree(ptr);
+        assert!(!retired_at(ptr), "the view still pins it");
+        let pin = view._block;
+        std::thread::spawn(move || drop(pin)).join().unwrap();
+        assert!(retired_at(ptr), "the view's thread must not free the block");
+
+        // The title's next allocation frees it.
+        let (mut other, mut other_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut other, &mut other_apu, 64, 64, 1), S_OK);
+        assert!(lock(&RETIRED).is_empty());
+
+        // A view that is not the last pin retires nothing: `ApuFree` frees.
+        let view = heap_view(other_apu, 64).expect("live view");
+        drop(view);
+        assert!(lock(&RETIRED).is_empty());
+        ApuFree(other);
+        assert!(lock(&RETIRED).is_empty());
     }
 }
 
