@@ -4268,15 +4268,30 @@ impl State {
 
     /// The stand-in for the indirect light after a dispatch of `p`
     /// (`crate::ambient`): the image the program wrote and, for the
-    /// resolve, the scene's depth it read, found in its tables at the
-    /// places Victory found them, else by format and size. Whether it
-    /// recorded anything.
+    /// resolve and the miss program, the scene's depth it read, found in its
+    /// tables at the places Victory found them, else by format and size.
+    /// Whether it recorded anything.
     fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
-        use crate::ambient::{DEPTH, LIGHT, LIGHT_FORMAT, RADIANCE, RADIANCE_FORMAT, Role};
+        use crate::ambient::{DEPTH, LIGHT, LIGHT_FORMAT, MISS_DEPTH, MISS_LIGHT, RADIANCE, RADIANCE_FORMAT, Role};
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
         let roots = self.roots_ref(true);
+        // Which surfaces the miss program's rays are of (its first root
+        // constant): only opaque ones and the alpha layer's.
+        if role == Role::Miss {
+            let layer = t
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Constants)
+                .and_then(|u| match roots.get(usize::from(u.slot)) {
+                    Some(Root::Constants(c)) => c.first().copied(),
+                    _ => None,
+                });
+            if !matches!(layer, Some(crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)) {
+                return false;
+            }
+        }
         let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
             let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
@@ -4285,6 +4300,14 @@ impl State {
             // host texture placed_texture gives.
             let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
             let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            // A depth-stencil texture's view of its stencil plane (formats
+            // X32_TYPELESS_G8X24_UINT, X24_TYPELESS_G8_UINT, or a 2D view of
+            // plane 1) is no depth (Victory, capture haze2).
+            if let View::Shader(_, Some(d)) = &view
+                && (matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1))
+            {
+                return None;
+            }
             let resource = match view {
                 View::Shader(r, _) | View::Unordered(r, ..) => r,
                 _ => return None,
@@ -4308,6 +4331,7 @@ impl State {
         let (at, format) = match role {
             Role::Resolve => (LIGHT, LIGHT_FORMAT),
             Role::Radiance => (RADIANCE, RADIANCE_FORMAT),
+            Role::Miss => (MISS_LIGHT, RADIANCE_FORMAT),
         };
         let Some((image, of)) = find(ResourceType::Uav, at, &|d| d.Format == format) else {
             once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
@@ -4321,6 +4345,41 @@ impl State {
                 };
                 let Some((depth, _)) = find(ResourceType::Srv, DEPTH, &fits) else {
                     once!(?role, program = %p.name, "no stand-in for the indirect light: no depth of the light's size in the program's tables");
+                    return false;
+                };
+                Some(depth)
+            }
+            Role::Miss => {
+                use windows::Win32::Graphics::Dxgi::Common::{
+                    DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+                    DXGI_FORMAT_R32G8X24_TYPELESS,
+                };
+                // The picture's 32-bit depth: twice the rays' image each way.
+                let fits = |d: &D3D12_RESOURCE_DESC| {
+                    matches!(
+                        crate::ambient::depth_read(d.Format),
+                        Some(DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS)
+                    ) && d.Width.abs_diff(of.Width * 2) <= 1
+                        && u64::from(d.Height).abs_diff(u64::from(of.Height) * 2) <= 1
+                };
+                // In cutscenes the program's own places hold no depth of the
+                // picture; it is still in the frame's table, at a place this
+                // program does not read (Victory, capture haze2: place 752 of
+                // table 0). The depth-stencil target's plane first.
+                let in_frame = || {
+                    let mut plain = None;
+                    for offset in (0..1600u32).step_by(8) {
+                        if let Some((r, d)) = entry((0, offset)).filter(|(_, d)| fits(d)) {
+                            if matches!(d.Format, DXGI_FORMAT_R32G8X24_TYPELESS | DXGI_FORMAT_D32_FLOAT_S8X24_UINT) {
+                                return Some((r, d));
+                            }
+                            plain.get_or_insert((r, d));
+                        }
+                    }
+                    plain
+                };
+                let Some((depth, _)) = find(ResourceType::Srv, MISS_DEPTH, &fits).or_else(in_frame) else {
+                    once!(?role, program = %p.name, "no stand-in for reflections: no depth of the picture's size");
                     return false;
                 };
                 Some(depth)
@@ -7065,6 +7124,15 @@ impl State {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
+        }
+        // The stand-in for reflections after the program that gives rays
+        // that found nothing the sky (`crate::ambient`, `Role::Miss`).
+        if kind == DISPATCH
+            && let Some(role @ crate::ambient::Role::Miss) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, &p, role)
+        {
+            self.set_again(list);
         }
         true
     }

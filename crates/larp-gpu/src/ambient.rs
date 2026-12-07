@@ -23,6 +23,14 @@
 //! slow mean, so that turning into a dark corner is not black at once). No
 //! occlusion but the creases'.
 //!
+//! Reflections are traced too, at half the picture's size: rays the title's
+//! screen-space march resolves take the light seen on screen; the others
+//! find nothing, and `CS_RayMiss_*` gives each the sky's light (indoors 10 to
+//! 30 times the room's: floors, eyes and glass shine). Right after that
+//! program the same estimate, taken along the reflected direction, is put
+//! in its place ([`Role::Miss`]); the screen-space resolve that comes next
+//! still writes what it found over it.
+//!
 //! `LARP_AMBIENT`:
 //! - unset: the estimate at [`SHARE`] (the share tested on a GTX 1660 SUPER).
 //! - `0`/`off`: the title's own output.
@@ -47,6 +55,9 @@ pub(crate) enum Role {
     Resolve,
     /// Keeps the light visible surfaces send out.
     Radiance,
+    /// Gives the reflection rays that found nothing the sky's light
+    /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
+    Miss,
 }
 
 /// The program's part in this, by its name in the container.
@@ -56,9 +67,19 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Resolve)
     } else if has(b"CS_CacheScreenSpaceRadiance") {
         Some(Role::Radiance)
+    } else if is_miss(container) {
+        Some(Role::Miss)
     } else {
         None
     }
+}
+
+/// `CS_RayMiss_` and the eight hex digits of a variant's hash.
+fn is_miss(container: &[u8]) -> bool {
+    const NAME: &[u8] = b"CS_RayMiss_";
+    container.windows(NAME.len() + 9).any(|w| {
+        w.starts_with(NAME) && w[NAME.len()..NAME.len() + 8].iter().all(u8::is_ascii_hexdigit) && w[NAME.len() + 8] == b'_'
+    })
 }
 
 /// Where the resolve writes the diffuse light (R9G9B9E5 as 32-bit integers)
@@ -71,6 +92,18 @@ pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// The images' formats: R32_UINT holding R9G9B9E5, R11G11B10_FLOAT.
 pub(crate) const LIGHT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R32_UINT;
 pub(crate) const RADIANCE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R11G11B10_FLOAT;
+/// Where the miss program writes the reflected light (R11G11B10, half the
+/// picture's size) and reads the depth it is given (32-bit, the picture's
+/// size).
+pub(crate) const MISS_LIGHT: (u8, u32) = (1, 104);
+pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
+/// The miss program's first root constant: which surfaces its rays are of.
+/// Water's are left as they are (the depth there is of what lies under it).
+pub(crate) const MISS_OPAQUE: u32 = 0;
+pub(crate) const MISS_ALPHA: u32 = 1;
+/// The share of the estimate reflections take (Victory's
+/// `VICTORY_AMBIENT_SPECULAR=1`, none of the title's sky kept).
+const REFLECTED: f32 = 1.0;
 
 /// The share of the estimate with `LARP_AMBIENT` unset: Victory's GTX 1660
 /// preset (4 and 2.5 too bright).
@@ -235,6 +268,56 @@ void gather(uint3 at : SV_DispatchThreadID) {
 }
 #endif
 
+#ifdef REFLECT
+RWTexture2D<float3> reflected : register(u0);
+// Each texel of the reflections' image (half the picture's size): the light
+// the points around send along the reflected direction, as `raise` takes it
+// along the normal; `level` is the share.
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void reflect_light(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    reflected.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    float2 size = float2(width, height);
+    int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
+    float3 c = seen(p, size);
+    // Nothing is reflected by the sky.
+    if (c.z >= 999.0) return;
+    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
+    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
+    float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+    float3 v = normalize(c);
+    float3 ray = v - 2.0 * dot(v, n) * n;
+    float2 g = (float2(p) + 0.5) / size * float2(PX, PY) - 0.5;
+    int2 g0 = int2(floor(g));
+    float2 f = g - float2(g0);
+    float4 sr = 0, sg = 0, sb = 0;
+    float sum = 0;
+    for (int k = 0; k < 4; k++) {
+        int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(PX, PY) - 1);
+        float z = seen(int2((float2(q) + 0.5) * size / float2(PX, PY)), size).z;
+        float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        uint at0 = (q.y * PX + q.x) * 3;
+        sr += wgt * points[at0];
+        sg += wgt * points[at0 + 1];
+        sb += wgt * points[at0 + 2];
+        sum += wgt;
+    }
+    float3 all = float3(sr.w, sg.w, sb.w) / sum;
+    // Radiance from the first moments: three times the direction's share
+    // for an even spread of directions, a little less for a smooth image.
+    float3 found = all + 2.0 * float3(dot(sr.xyz, ray), dot(sg.xyz, ray), dot(sb.xyz, ray)) / sum;
+    found = clamp(found, 0.1 * all, 3.0 * all);
+    found = lerp(found, cells[CELLS].rgb, 0.2) * level;
+    reflected[at.xy] = any(isnan(found)) || any(isinf(found)) ? 0.0 : max(found, 0.0);
+}
+#endif
+
 #ifdef RAISE
 RWTexture2D<uint> light : register(u0);
 float3 unpack(uint v) {
@@ -339,6 +422,7 @@ struct Pass {
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
+    reflect: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
     views: ID3D12DescriptorHeap,
@@ -374,6 +458,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
+    let reflect = pipeline("REFLECT", s!("reflect_light"))?;
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
     // SAFETY: plain heap creation and queries.
@@ -395,6 +480,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         place,
         gather,
         raise,
+        reflect,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
         views,
@@ -425,43 +511,47 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: AtomicBool = AtomicBool::new(false);
+/// Whether the resolve's stand-in has gathered the points once: reflections
+/// take them from then on (those of the frame before, as the miss program
+/// runs before the resolve) instead of gathering them again.
+static GATHERED: AtomicBool = AtomicBool::new(false);
 
 /// After the title's program of that role, in `list`: `image` is the image
 /// it just wrote (in the unordered-access state), `depth` the scene's depth
-/// it read ([`Role::Resolve`]; readable by compute). Sets the list's view
+/// it read ([`Role::Resolve`], [`Role::Miss`]; readable by compute). Sets the list's view
 /// heap, compute root signature and pipeline of its own; false if it
 /// recorded nothing.
 pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: Option<&ID3D12Resource>) -> bool {
     let Some(pass) = pass() else {
         return false;
     };
-    let (level, constant) = match set() {
-        Set::Off => return false,
-        Set::Estimate(level) => (level, 0.0f32),
-        Set::Constant(level) => (0.0, level),
+    let (level, constant) = match (set(), role) {
+        (Set::Off, _) => return false,
+        // Reflections only of the estimate: the constant keeps no light.
+        (Set::Constant(_), Role::Miss | Role::Radiance) => return false,
+        (Set::Estimate(_), Role::Miss) => (REFLECTED, 0.0f32),
+        (Set::Estimate(level), _) => (level, 0.0f32),
+        (Set::Constant(level), _) => (0.0, level),
     };
-    // The estimate needs a frame's light kept first; the constant does not
-    // keep any.
-    if role == Role::Resolve && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
-        return false;
-    }
-    if role == Role::Radiance && constant > 0.0 {
+    // The estimate needs a frame's light kept first.
+    if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
     // SAFETY: live resources.
     let (of, seen) = unsafe { (image.GetDesc(), depth.map(|d| d.GetDesc())) };
     let depth_format = match (role, &seen) {
-        (Role::Resolve, Some(d)) => match depth_read(d.Format) {
+        (Role::Radiance, _) => None,
+        (_, Some(d)) => match depth_read(d.Format) {
             Some(f) => Some(f),
             None => return false,
         },
-        (Role::Resolve, None) => return false,
-        (Role::Radiance, _) => None,
+        (_, None) => return false,
     };
-    static SAID: Mutex<u32> = Mutex::new(0);
+    static SAID: Mutex<[u32; 3]> = Mutex::new([0; 3]);
     {
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if *said < 4 {
+        let said = &mut said[role as usize];
+        if *said < 2 {
             *said += 1;
             tracing::info!(?role, width = of.Width, height = of.Height, level, constant, "a stand-in for the indirect light");
         }
@@ -534,8 +624,19 @@ pub(crate) fn after(list: &HostList, role: Role, image: &ID3D12Resource, depth: 
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                    GATHERED.store(true, Ordering::Relaxed);
                 }
                 run(&pass.raise, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
+            }
+            Role::Miss => {
+                // The resolve's points of the frame before (its light only:
+                // the depth read is this frame's); gathered here only until
+                // the resolve has gathered them once.
+                if !GATHERED.load(Ordering::Relaxed) {
+                    run(&pass.place, 8, 9, 1);
+                    run(&pass.gather, 20, 45, 1);
+                }
+                run(&pass.reflect, of.Width.div_ceil(8) as u32, of.Height.div_ceil(8), 1);
             }
         }
     }
@@ -571,7 +672,9 @@ mod tests {
         assert_eq!(role(b"..CS_ScreenProbes_TemporalResolve_a911b49c_Wrapped.."), Some(Role::Resolve));
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_TemporalResolve"), None);
-        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), None);
+        assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
+        assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
+        assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
     }
 
     #[test]
@@ -586,7 +689,7 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
-        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("PLACE", s!("place")), ("GATHER", s!("gather")), ("RAISE", s!("raise"))] {
+        for (part, entry) in [("KEEP", s!("keep")), ("KEEP", s!("mean")), ("PLACE", s!("place")), ("GATHER", s!("gather")), ("RAISE", s!("raise")), ("REFLECT", s!("reflect_light"))] {
             crate::host::compile(&format!("#define {part}\n{SOURCE}"), entry, s!("cs_5_1")).expect(part);
         }
         let Some(host) = host() else {
