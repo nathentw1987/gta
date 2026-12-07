@@ -57,6 +57,25 @@ fn wider_than_16_9(output: (u32, u32)) -> bool {
     u64::from(output.0) * 9 > u64::from(output.1) * 16
 }
 
+/// The rows `(top, height)` the title's 16:9 HUD plane is shown in on a
+/// native output taller than 16:9 (planes.rs letterboxes it there unless a
+/// minimap layout is active); `None` when it fills the output.
+pub fn hud_plane_rows(output: (u32, u32)) -> Option<(f32, f32)> {
+    if active() {
+        return None;
+    }
+    letterbox_rows(output)
+}
+
+fn letterbox_rows(output: (u32, u32)) -> Option<(f32, f32)> {
+    let (width, height) = output;
+    if width == 0 || u64::from(width) * 9 >= u64::from(height) * 16 {
+        return None;
+    }
+    let shown = width as f32 * 9.0 / 16.0;
+    Some(((height as f32 - shown) * 0.5, shown))
+}
+
 pub(crate) fn active() -> bool {
     let Some(&output) = larp_core::NATIVE_OUTPUT.get() else {
         return false;
@@ -156,7 +175,7 @@ pub(crate) fn viewport(
 
 #[cfg(test)]
 mod tests {
-    use super::{viewport_for, virtual_hud_said, virtual_size, wider_than_16_9};
+    use super::{letterbox_rows, viewport_for, virtual_hud_said, virtual_size, wider_than_16_9};
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
     /// cmd keeps the space in `set LARP_EXPERIMENTAL_VIRTUAL_HUD=1 && larp ...`.
@@ -170,6 +189,15 @@ mod tests {
             assert!(!virtual_hud_said(Some(off)), "{off:?} leaves it off");
         }
         assert!(!virtual_hud_said(None));
+    }
+
+    #[test]
+    fn the_hud_plane_is_letterboxed_only_on_outputs_taller_than_16_9() {
+        assert_eq!(letterbox_rows((1920, 1200)), Some((60.0, 1080.0)));
+        assert_eq!(letterbox_rows((2560, 1600)), Some((80.0, 1440.0)));
+        assert_eq!(letterbox_rows((2560, 1440)), None);
+        assert_eq!(letterbox_rows((3440, 1440)), None);
+        assert_eq!(letterbox_rows((0, 0)), None);
     }
 
     #[test]
