@@ -74,31 +74,7 @@ struct SettingsKeyInputs<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BuildKeyInputs<'a> {
     sources_digest: [u8; 32],
-    loop_limit: u32,
-    view_heap_limit: u32,
-    view_title_limit: u32,
-    host_uses_wave32: bool,
-    shader_opt: u32,
-    host_float_bits: u32,
-    loop_report: bool,
-    mesh_edge_flags: bool,
-    extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
-}
-
-impl<'a> BuildKeyInputs<'a> {
-    fn settings(&self) -> SettingsKeyInputs<'a> {
-        SettingsKeyInputs {
-            loop_limit: self.loop_limit,
-            view_heap_limit: self.view_heap_limit,
-            view_title_limit: self.view_title_limit,
-            host_uses_wave32: self.host_uses_wave32,
-            shader_opt: self.shader_opt,
-            host_float_bits: self.host_float_bits,
-            loop_report: self.loop_report,
-            mesh_edge_flags: self.mesh_edge_flags,
-            extra_switches: self.extra_switches,
-        }
-    }
+    settings: SettingsKeyInputs<'a>,
 }
 
 fn hash_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
@@ -196,7 +172,7 @@ fn build_digest(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash_bytes(&mut hash, BUILD_KEY_DOMAIN);
     hash_bytes(&mut hash, &inputs.sources_digest);
-    hash_settings(&mut hash, &inputs.settings());
+    hash_settings(&mut hash, &inputs.settings);
     *hash.finalize().as_bytes()
 }
 
@@ -250,15 +226,7 @@ fn build() -> &'static [u8; 32] {
         with_current_settings(|settings| {
             build_digest(&BuildKeyInputs {
                 sources_digest,
-                loop_limit: settings.loop_limit,
-                view_heap_limit: settings.view_heap_limit,
-                view_title_limit: settings.view_title_limit,
-                host_uses_wave32: settings.host_uses_wave32,
-                shader_opt: settings.shader_opt,
-                host_float_bits: settings.host_float_bits,
-                loop_report: settings.loop_report,
-                mesh_edge_flags: settings.mesh_edge_flags,
-                extra_switches: settings.extra_switches,
+                settings: *settings,
             })
         })
     })

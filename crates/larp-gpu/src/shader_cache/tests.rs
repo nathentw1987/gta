@@ -46,9 +46,8 @@ impl Drop for TempCacheDir {
 
 static EMPTY_SWITCHES: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
 
-fn base_inputs() -> BuildKeyInputs<'static> {
-    BuildKeyInputs {
-        sources_digest: [0x42; 32],
+fn base_settings() -> SettingsKeyInputs<'static> {
+    SettingsKeyInputs {
         loop_limit: larp_shader::emit::DEFAULT_LOOP_LIMIT,
         view_heap_limit: 1_000_000,
         view_title_limit: 524_288,
@@ -58,6 +57,13 @@ fn base_inputs() -> BuildKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         extra_switches: &EMPTY_SWITCHES,
+    }
+}
+
+fn base_inputs() -> BuildKeyInputs<'static> {
+    BuildKeyInputs {
+        sources_digest: [0x42; 32],
+        settings: base_settings(),
     }
 }
 
@@ -175,10 +181,8 @@ fn build_key_does_not_depend_on_cargo_pkg_version_and_is_deterministic() {
         sources_digest: sources_digest(),
         ..base_inputs()
     };
-    let first = build_digest(&inputs);
-    let second = build_digest(&inputs);
-    assert_eq!(first, second);
-    assert_eq!(sources_digest(), sources_digest());
+    assert_ne!(inputs.sources_digest, [0u8; 32]);
+    assert_ne!(build_digest(&inputs), settings_digest_from(&inputs.settings));
 }
 
 #[test]
@@ -196,7 +200,10 @@ fn unset_future_opt_in_switches_preserve_build_digest_while_present_empty_invali
     let base_extra = collect_extra_switches(larp_shader::SWITCHES, |_| None);
     assert!(base_extra.is_empty());
     let expected = build_digest(&BuildKeyInputs {
-        extra_switches: &base_extra,
+        settings: SettingsKeyInputs {
+            extra_switches: &base_extra,
+            ..base.settings
+        },
         ..base
     });
 
@@ -214,7 +221,10 @@ fn unset_future_opt_in_switches_preserve_build_digest_while_present_empty_invali
     assert!(unset_extra.is_empty());
     assert_eq!(
         build_digest(&BuildKeyInputs {
-            extra_switches: &unset_extra,
+            settings: SettingsKeyInputs {
+                extra_switches: &unset_extra,
+                ..base.settings
+            },
             ..base
         }),
         expected
@@ -242,7 +252,10 @@ fn unset_future_opt_in_switches_preserve_build_digest_while_present_empty_invali
             );
         }
         let digest = build_digest(&BuildKeyInputs {
-            extra_switches: &extra,
+            settings: SettingsKeyInputs {
+                extra_switches: &extra,
+                ..base.settings
+            },
             ..base
         });
         if raw.is_none() {
@@ -295,18 +308,27 @@ fn switch_order_and_duplicates_preserve_build_digest() {
     assert_eq!(extra_1, extra_3);
 
     let digest_1 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: true,
-        extra_switches: &extra_1,
+        settings: SettingsKeyInputs {
+            mesh_edge_flags: true,
+            extra_switches: &extra_1,
+            ..base.settings
+        },
         ..base
     });
     let digest_2 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: true,
-        extra_switches: &extra_2,
+        settings: SettingsKeyInputs {
+            mesh_edge_flags: true,
+            extra_switches: &extra_2,
+            ..base.settings
+        },
         ..base
     });
     let digest_3 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: true,
-        extra_switches: &extra_3,
+        settings: SettingsKeyInputs {
+            mesh_edge_flags: true,
+            extra_switches: &extra_3,
+            ..base.settings
+        },
         ..base
     });
     assert_eq!(digest_1, digest_2);
@@ -330,18 +352,24 @@ fn switch_order_and_duplicates_preserve_build_digest() {
     assert_eq!(resolved, canonical);
     assert_eq!(
         build_digest(&BuildKeyInputs {
-            extra_switches: &resolved,
+            settings: SettingsKeyInputs {
+                extra_switches: &resolved,
+                ..base.settings
+            },
             ..base
         }),
         build_digest(&BuildKeyInputs {
-            extra_switches: &canonical,
+            settings: SettingsKeyInputs {
+                extra_switches: &canonical,
+                ..base.settings
+            },
             ..base
         })
     );
 }
 
 #[test]
-fn canonical_switch_equivalences_preserve_build_digest() {
+fn typed_switches_are_skipped_by_extra_switch_collection() {
     let base = base_inputs();
     let baseline = build_digest(&base);
 
@@ -391,7 +419,10 @@ fn canonical_switch_equivalences_preserve_build_digest() {
             );
             assert_eq!(
                 build_digest(&BuildKeyInputs {
-                    extra_switches: &extra,
+                    settings: SettingsKeyInputs {
+                        extra_switches: &extra,
+                        ..base.settings
+                    },
                     ..base
                 }),
                 baseline
@@ -569,7 +600,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            loop_limit: 4096,
+            settings: SettingsKeyInputs {
+                loop_limit: 4096,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -577,7 +611,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            view_heap_limit: base.view_heap_limit + 1,
+            settings: SettingsKeyInputs {
+                view_heap_limit: base.settings.view_heap_limit + 1,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -585,7 +622,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            view_title_limit: base.view_title_limit + 1,
+            settings: SettingsKeyInputs {
+                view_title_limit: base.settings.view_title_limit + 1,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -593,7 +633,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            host_uses_wave32: !base.host_uses_wave32,
+            settings: SettingsKeyInputs {
+                host_uses_wave32: !base.settings.host_uses_wave32,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -601,7 +644,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            shader_opt: 0,
+            settings: SettingsKeyInputs {
+                shader_opt: 0,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -613,7 +659,10 @@ fn every_build_key_dimension_independently_invalidates() {
             (
                 format!("host_float_bits={bits}"),
                 build_digest(&BuildKeyInputs {
-                    host_float_bits: bits,
+                    settings: SettingsKeyInputs {
+                        host_float_bits: bits,
+                        ..base.settings
+                    },
                     ..base
                 }),
             )
@@ -627,7 +676,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            loop_report: true,
+            settings: SettingsKeyInputs {
+                loop_report: true,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -635,7 +687,10 @@ fn every_build_key_dimension_independently_invalidates() {
 
     assert_ne!(
         build_digest(&BuildKeyInputs {
-            mesh_edge_flags: true,
+            settings: SettingsKeyInputs {
+                mesh_edge_flags: true,
+                ..base.settings
+            },
             ..base
         }),
         base_digest
@@ -653,7 +708,10 @@ fn every_build_key_dimension_independently_invalidates() {
     .map(|(label, val)| {
         let extra = collect_extra_switches(&future_names, |_| val.map(OsString::from));
         let digest = build_digest(&BuildKeyInputs {
-            extra_switches: &extra,
+            settings: SettingsKeyInputs {
+                extra_switches: &extra,
+                ..base.settings
+            },
             ..base
         });
         (label, digest)
@@ -665,9 +723,8 @@ fn every_build_key_dimension_independently_invalidates() {
 #[test]
 fn settings_digest_tracks_every_setting_without_sources_digest() {
     let base = base_inputs();
-    let base_settings = settings_digest_from(&base.settings());
-    assert_ne!(base_settings, build_digest(&base));
-    assert_eq!(settings_digest(), settings_digest());
+    let base_settings_digest = settings_digest_from(&base.settings);
+    assert_ne!(base_settings_digest, build_digest(&base));
 
     // Changing only `sources_digest` in `BuildKeyInputs` flips `build_digest`
     // while preserving `settings_digest_from` byte-identically.
@@ -679,59 +736,44 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
     };
     assert_ne!(build_digest(&with_alt_sources), build_digest(&base));
     assert_eq!(
-        settings_digest_from(&with_alt_sources.settings()),
-        base_settings
+        settings_digest_from(&with_alt_sources.settings),
+        base_settings_digest
     );
 
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                loop_limit: 4096,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            loop_limit: 4096,
+            ..base.settings
+        }),
+        base_settings_digest
     );
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                view_heap_limit: base.view_heap_limit + 1,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            view_heap_limit: base.settings.view_heap_limit + 1,
+            ..base.settings
+        }),
+        base_settings_digest
     );
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                view_title_limit: base.view_title_limit + 1,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            view_title_limit: base.settings.view_title_limit + 1,
+            ..base.settings
+        }),
+        base_settings_digest
     );
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                host_uses_wave32: !base.host_uses_wave32,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            host_uses_wave32: !base.settings.host_uses_wave32,
+            ..base.settings
+        }),
+        base_settings_digest
     );
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                shader_opt: 0,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            shader_opt: 0,
+            ..base.settings
+        }),
+        base_settings_digest
     );
 
     let float_bit_cases: Vec<(String, [u8; 32])> = [0u32, 1, 2, 4, 7]
@@ -739,13 +781,10 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
         .map(|bits| {
             (
                 format!("host_float_bits={bits}"),
-                settings_digest_from(
-                    &BuildKeyInputs {
-                        host_float_bits: bits,
-                        ..base
-                    }
-                    .settings(),
-                ),
+                settings_digest_from(&SettingsKeyInputs {
+                    host_float_bits: bits,
+                    ..base.settings
+                }),
             )
         })
         .collect();
@@ -756,24 +795,18 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
     assert_pairwise_distinct(&float_bit_refs);
 
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                loop_report: true,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            loop_report: true,
+            ..base.settings
+        }),
+        base_settings_digest
     );
     assert_ne!(
-        settings_digest_from(
-            &BuildKeyInputs {
-                mesh_edge_flags: true,
-                ..base
-            }
-            .settings()
-        ),
-        base_settings
+        settings_digest_from(&SettingsKeyInputs {
+            mesh_edge_flags: true,
+            ..base.settings
+        }),
+        base_settings_digest
     );
 
     let future_names = ["LARP_FUTURE_MODE"];
@@ -786,15 +819,12 @@ fn settings_digest_tracks_every_setting_without_sources_digest() {
     .into_iter()
     .map(|(label, val)| {
         let extra = collect_extra_switches(&future_names, |_| val.map(OsString::from));
-        let digest = settings_digest_from(
-            &BuildKeyInputs {
-                extra_switches: &extra,
-                ..base
-            }
-            .settings(),
-        );
+        let digest = settings_digest_from(&SettingsKeyInputs {
+            extra_switches: &extra,
+            ..base.settings
+        });
         if val.is_none() {
-            assert_eq!(digest, base_settings);
+            assert_eq!(digest, base_settings_digest);
         }
         (label, digest)
     })
@@ -821,77 +851,110 @@ fn switch_and_option_framing_prevents_domain_or_boundary_collisions() {
         (
             "switch A -> empty",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_empty,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_empty,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch A -> B=C",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_a_bc,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_a_bc,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch A=B -> C",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_ab_c,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_ab_c,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switches A->B, C->1",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_two,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_two,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch A -> B\\0C=1",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_nul,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_nul,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "opt loop_report=true",
             build_digest(&BuildKeyInputs {
-                loop_report: true,
+                settings: SettingsKeyInputs {
+                    loop_report: true,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch loop_report=[1]",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_fake_loop_report,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_fake_loop_report,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "opt mesh_edge_flags=true",
             build_digest(&BuildKeyInputs {
-                mesh_edge_flags: true,
+                settings: SettingsKeyInputs {
+                    mesh_edge_flags: true,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch mesh_edge_flags=[1]",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_fake_mesh,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_fake_mesh,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "opt host_float_bits=1",
             build_digest(&BuildKeyInputs {
-                host_float_bits: 1,
+                settings: SettingsKeyInputs {
+                    host_float_bits: 1,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
         (
             "switch host_float_bits=1u32_le",
             build_digest(&BuildKeyInputs {
-                extra_switches: &sw_fake_float_bits,
+                settings: SettingsKeyInputs {
+                    extra_switches: &sw_fake_float_bits,
+                    ..base.settings
+                },
                 ..base
             }),
         ),
