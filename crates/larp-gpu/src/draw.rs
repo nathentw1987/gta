@@ -1085,9 +1085,16 @@ impl BuiltPool {
         self.items.len()
     }
 
-    #[cfg(test)]
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+}
+
+impl State {
+    /// Heap bytes this state's built pool keeps for reuse, its per-box caps
+    /// included; [`crate::list`]'s spare-state budget counts them.
+    pub(crate) fn spare_bytes(&self) -> usize {
+        self.built_pool.bytes()
     }
 }
 

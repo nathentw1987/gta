@@ -305,15 +305,84 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+/// The most heap bytes all spare draw states together may keep for reuse
+/// (each keeps its state's built pool, [`crate::draw::State::spare_bytes`],
+/// itself capped per state): spare states are only a cache — a state past
+/// this budget is dropped, not grown.
+const SPARE_STATES_BYTES: u64 = 32 << 20;
+
+struct SpareStates {
+    states: Vec<crate::draw::State>,
+    bytes: u64,
+}
+
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// recording. At most [`IDLE_MOST`]'s count of them, and
+/// [`SPARE_STATES_BYTES`] of kept built pools.
+static SPARE_STATES: std::sync::Mutex<SpareStates> =
+    std::sync::Mutex::new(SpareStates { states: Vec::new(), bytes: 0 });
 
 /// A cleared draw state ([`SPARE_STATES`]), or a new one.
 fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    match spare.states.pop() {
+        Some(state) => {
+            spare.bytes = spare.bytes.saturating_sub(state.spare_bytes() as u64);
+            state
+        }
+        None => Default::default(),
+    }
+}
+
+/// Keeps `state` if it fits under the count cap and the byte budget.
+fn keep_spare(spare: &mut SpareStates, state: crate::draw::State) {
+    let bytes = state.spare_bytes() as u64;
+    keep_spare_counted(spare, state, bytes);
+}
+
+/// [`keep_spare`] with the state's counted bytes given, the budget
+/// arithmetic of its own for the tests.
+fn keep_spare_counted(spare: &mut SpareStates, state: crate::draw::State, bytes: u64) {
+    if spare.states.len() < IDLE_MOST.0 && spare.bytes.saturating_add(bytes) <= SPARE_STATES_BYTES {
+        spare.bytes += bytes;
+        spare.states.push(state);
+    }
+}
+
+#[cfg(test)]
+mod spare_state_tests {
+    use super::*;
+
+    fn empty() -> SpareStates {
+        SpareStates { states: Vec::new(), bytes: 0 }
+    }
+
+    #[test]
+    fn spare_states_evict_on_byte_budget() {
+        let mut spare = empty();
+        keep_spare_counted(&mut spare, Default::default(), SPARE_STATES_BYTES / 2);
+        keep_spare_counted(&mut spare, Default::default(), SPARE_STATES_BYTES / 2);
+        assert_eq!(spare.states.len(), 2);
+        assert_eq!(spare.bytes, SPARE_STATES_BYTES);
+        keep_spare_counted(&mut spare, Default::default(), 1);
+        assert_eq!(spare.states.len(), 2, "a state past the byte budget must not be kept");
+        let mut exact = empty();
+        keep_spare_counted(&mut exact, Default::default(), SPARE_STATES_BYTES);
+        assert_eq!(exact.states.len(), 1, "a state exactly at the budget fits");
+    }
+
+    #[test]
+    fn spare_states_evict_on_count_cap() {
+        let mut spare = empty();
+        for _ in 0..IDLE_MOST.0 {
+            keep_spare_counted(&mut spare, Default::default(), 0);
+        }
+        assert_eq!(spare.states.len(), IDLE_MOST.0);
+        keep_spare_counted(&mut spare, Default::default(), 0);
+        assert_eq!(spare.states.len(), IDLE_MOST.0, "a state past the count cap must not be kept");
+    }
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -389,11 +458,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !states.is_empty() {
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             for state in states {
-                if spare.len() < IDLE_MOST.0 {
-                    spare.push(state);
-                } else {
-                    break;
-                }
+                keep_spare(&mut spare, state);
             }
         }
         if !to_idle.is_empty() {
@@ -416,9 +481,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if let Some(mut state) = _state {
             state.clear();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
-            if spare.len() < IDLE_MOST.0 {
-                spare.push(state);
-            }
+            keep_spare(&mut spare, state);
         }
         drop(_uploads);
         if !ran.contains(&i) {
