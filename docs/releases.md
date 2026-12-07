@@ -23,7 +23,7 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 | `larp-vX.Y.Z-linux-proton-FULL.zip` / `-UPDATE.zip` | Same, for Linux/Proton |
 | `larp-vX.Y.Z-windows-amd-FULL.zip` / `-UPDATE.zip` | Same, in the **AMD** release |
 
-The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder.
+The FULL Windows zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `collect-logs.cmd`, `collect-logs.ps1`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). Include both collection files in the Windows FULL and UPDATE archives; they must remain together in the root of the extracted `Larp\` folder. **No separate base/CNF package is needed, and no game files are included** — you supply your own game folder. Linux/Proton packages do not use the Windows helper.
 
 ## Updating without recompiling shaders
 

@@ -164,16 +164,25 @@ Match the **`+0x...`** offset after `dll` to the table below:
 
 ---
 
-## 5. How to Report a Bug Properly (`larp zip-logs`)
+## 5. How to Report a Bug Properly (diagnostic ZIP)
 
-If your issue isn't solved above, bundle your logs safely in one click (this **automatically strips your Windows username** from all paths!):
+If your issue isn't solved above, attach a diagnostic ZIP so maintainers can inspect the logs and your hardware/driver setup.
 
-1. Open **PowerShell** or **Command Prompt** and run:
-   ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" zip-logs
-   ```
-2. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`**.
-3. Open a new issue at **[github.com/gamingwithhomie/larp/issues](https://github.com/gamingwithhomie/larp/issues)** and attach:
-   - The `larp-logs-*.zip` file
-   - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
-   - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+### Windows (recommended: double-click)
+
+1. Keep `collect-logs.cmd` and `collect-logs.ps1` together in the root of your **`Larp\`** folder (next to `bin\`).
+2. Double-click **`collect-logs.cmd`** and wait for the confirmation message.
+3. Find the generated `larp-logs-<timestamp>.zip` inside **`Larp\logs\`** (or the `Larp\` folder if no logs directory exists).
+
+The helper runs the existing `bin\larp.exe zip-logs` command and adds `system-info.txt` with Windows build, CPU, installed RAM, graphics adapter names/driver versions, and the DirectX registry version. It does not upload anything. The system report intentionally omits the computer name, Windows account name, user paths, serial numbers, network addresses, and environment variables. **Review the ZIP before attaching it.**
+
+If the helper files are not included in your package, download [collect-logs.cmd](../collect-logs.cmd) and [collect-logs.ps1](../collect-logs.ps1) and place both in the Larp folder. Otherwise, use the manual fallback from PowerShell or Command Prompt:
+```powershell
+& ".\bin\larp.exe" zip-logs
+```
+
+### Linux / Proton
+
+Do not run the Windows `.cmd` helper under Proton. Attach `logs/play.log` and `data/<title_id>/crashes.log` if available.
+
+Finally, open a new issue at **[github.com/gamingwithhomie/larp/issues](https://github.com/gamingwithhomie/larp/issues)** and attach the ZIP (or the individual logs), plus your launch profile (`series-s.cmd` / `series-x.cmd` on Windows).
