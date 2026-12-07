@@ -23,6 +23,30 @@ fn flag_on(value: Option<&std::ffi::OsStr>) -> bool {
         .is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
 }
 
+/// Whether an opt-in diagnostic environment variable (`LARP_D3D12_DRED`,
+/// `LARP_PIX`, `LARP_GPU_TIMING`, `LARP_NAME_OBJECTS`, `LARP_DUMP_TARGETS`,
+/// `LARP_CAPTURE_WORLD`, ...) is enabled. Unset, empty, or `0`/`off`/`false`/`no`
+/// (ignoring surrounding whitespace and case) is off, so setting `=0` never
+/// accidentally enables expensive diagnostics.
+pub(crate) fn env_opt_in(var: &str) -> bool {
+    opt_in_value(std::env::var_os(var).as_deref())
+}
+
+fn opt_in_value(value: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = value else {
+        return false;
+    };
+    let Some(s) = raw.to_str() else {
+        return true;
+    };
+    let trimmed = s.trim();
+    !trimmed.is_empty()
+        && trimmed != "0"
+        && !trimmed.eq_ignore_ascii_case("off")
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("no")
+}
+
 #[inline]
 pub(crate) fn fast_heap_tables() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -59,7 +83,7 @@ pub(crate) fn opt_release_held() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, opt_in_value};
     use std::ffi::OsStr;
 
     #[test]
@@ -77,6 +101,17 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn opt_in_diagnostic_switches_treat_unset_empty_and_falsy_as_off() {
+        assert!(!opt_in_value(None));
+        for off in ["", " ", "\t", "0", " 0 ", "off", "OFF", "false", "False", "no", "NO "] {
+            assert!(!opt_in_value(Some(OsStr::new(off))), "{off:?} should be off");
+        }
+        for on in ["1", " 1 ", "on", "true", "yes", "anything"] {
+            assert!(opt_in_value(Some(OsStr::new(on))), "{on:?} should be on");
         }
     }
 }

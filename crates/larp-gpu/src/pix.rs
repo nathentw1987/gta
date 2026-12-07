@@ -39,7 +39,7 @@ fn installed() -> Option<PathBuf> {
 
 /// Loads the capture libraries if the switch is set; says which, or why not.
 pub(crate) fn load() {
-    if std::env::var_os("LARP_PIX").is_none() {
+    if !crate::perf_flags::env_opt_in("LARP_PIX") {
         return;
     }
     let Some(folder) = installed() else {
