@@ -1083,6 +1083,15 @@ pub(crate) fn texture_made(resource: usize) {
         .push(resource);
 }
 
+/// [`texture_made`] for a copy being made: `publish` (which makes the copy
+/// visible) runs under [`MADE_LATE`]'s lock, so a submission whose lists saw
+/// the copy drains its texture too ([`make_waiting`] takes the same lock).
+pub(crate) fn publish_texture_made(resource: usize, publish: impl FnOnce()) {
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    publish();
+    made.push(resource);
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 fn wait_for(resource: usize, handle: u64) {
@@ -1878,6 +1887,23 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{normalize_placed_desc, shape_of};
+
+    /// The copy is published under `MADE_LATE`'s lock, and its texture is
+    /// in the list once that lock is let go.
+    #[test]
+    fn publish_texture_made_publishes_under_the_drains_lock() {
+        use super::{MADE_LATE, publish_texture_made};
+        let resource = 0x2266_0001_usize;
+        let mut ran = false;
+        publish_texture_made(resource, || {
+            assert!(MADE_LATE.try_lock().is_err(), "publish ran outside MADE_LATE's lock");
+            ran = true;
+        });
+        assert!(ran);
+        let mut made = MADE_LATE.lock().unwrap();
+        assert!(made.contains(&resource));
+        made.retain(|&r| r != resource);
+    }
 
     #[test]
     fn normalize_placed_desc_preserves_tex1d_array_srv_min_lod_clamp() {
