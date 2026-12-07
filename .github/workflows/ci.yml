@@ -154,6 +154,10 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test --workspace
 
+      - name: Report deferred-discard DXIL byte delta
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(github.event.pull_request.labels.*.name, 'cache:shader-change')
+        run: cargo test -p larp-shader --lib translation_finalization_defers_discard_for_multi_return_pixel_shader -- --show-output
+
       - name: Verify PR #376 Windows PSO blob scoping test
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory

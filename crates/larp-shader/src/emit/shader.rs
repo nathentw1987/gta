@@ -793,7 +793,16 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_deferred_discards(super::defer_pixel_discards()).0
+    }
+
+    /// Finalizes a shader with an explicit discard-deferral policy. Returning
+    /// the moved count keeps the transform observable to tests and Tracy.
+    fn finish_with_deferred_discards(
+        mut self,
+        defer_pixel_discards: bool,
+    ) -> (Vec<u8>, usize) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1128,6 +1137,14 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        let moved = if kind == 0 && defer_pixel_discards {
+            self.m.unify_pixel_discards()
+        } else {
+            0
+        };
+        if moved > 0 {
+            larp_tracy::message!("LARP_DEFER_DISCARDS moved {} discard calls", moved);
+        }
         self.m.single_latches();
         let bitcode = self.m.write();
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
@@ -1204,7 +1221,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        (container::build(&parts), moved)
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
@@ -1328,6 +1345,48 @@ mod tests {
     #[test]
     fn shader_op_fast_path_matches_slow_path_bit_exact() {
         assert_eq!(build_shader(true), build_shader(false));
+    }
+
+    #[test]
+    fn translation_finalization_defers_discard_for_multi_return_pixel_shader() {
+        // emit::translate reaches this finalization path through emit_program.
+        // Build multiple reachable returns because the existing quad_mask_ps
+        // fixture has one Ret and cannot exercise this transform.
+        fn shader() -> Shader {
+            let mut shader = Shader::new(true);
+            let discard = shader.m.new_block();
+            let normal = shader.m.new_block();
+            let condition = shader.m.undef(shader.t.i1);
+            shader
+                .m
+                .terminate(shader.entry, Term::CondBr(condition, discard, normal));
+            let kill = shader.m.bool(true);
+            shader.op(discard, "discard", Attr::NoUnwind, shader.t.void, 82, &[kill]);
+            shader.m.terminate(discard, Term::Ret);
+            shader.m.terminate(normal, Term::Ret);
+            shader
+        }
+
+        let (off, off_moved) = shader().finish_with_deferred_discards(false);
+        let (off_again, _) = shader().finish_with_deferred_discards(false);
+        let (on, on_moved) = shader().finish_with_deferred_discards(true);
+
+        assert_eq!(off_moved, 0);
+        assert_eq!(off, off_again, "disabled transform must be byte-identical");
+        assert_eq!(
+            on_moved, 1,
+            "the multi-return pixel shader should move exactly one discard"
+        );
+        assert_ne!(
+            off, on,
+            "enabled transform must change the emitted DXIL container"
+        );
+        let delta = on.len() as isize - off.len() as isize;
+        eprintln!(
+            "LARP_DEFER_DISCARDS synthetic DXIL: off={} bytes, on={} bytes, delta={delta:+} bytes",
+            off.len(),
+            on.len()
+        );
     }
 }
 
