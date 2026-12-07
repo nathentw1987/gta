@@ -109,6 +109,99 @@ out="$(
 assert_eq "--print-env on a throwaway package" "0" "$rc"
 assert_eq "the launcher prints no argument dump" "0" "$(printf '%s\n' "$out" | grep -c 'ARGS:')"
 
+# The assembly at run.sh:302-310 is what actually reaches larp.exe, so it is
+# tested on the argv itself rather than on the helpers: a stub `umu-run` reads
+# the batch file the launcher writes and replays its larp.exe line against a
+# fake larp.exe that records what it was given. No Proton, no title, no network.
+STUBS="$PKG/stubs"
+mkdir -p "$STUBS"
+cat > "$STUBS/larp.exe" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$LARP_ARGV_FILE"
+EOF
+cat > "$STUBS/umu-run" <<'EOF'
+#!/usr/bin/env bash
+# The launcher calls: umu-run cmd /c Z:\...\larp-launch.XXXXXX.cmd
+# Replays the batch's larp.exe line so the argv can be recorded on the host.
+[[ "${1:-}" == "cmd" ]] && shift
+[[ "${1:-}" == "/c" ]] && shift
+batch="${1//\\//}"
+batch="${batch#Z:}"
+line="$(grep -m1 '^"' "$batch")"
+line="${line%% > *}"        # drop the redirect to play.log
+line="${line//\\//}"        # replay on the host, so wine paths become unix paths
+line="${line//Z:/}"         # and have no drive letter left
+eval "set -- $line"
+shift                       # token 1 is larp.exe itself; the argv is what follows
+"$STUBS/larp.exe" "$@"
+EOF
+chmod +x "$STUBS/larp.exe" "$STUBS/umu-run"
+
+printf 'frame_rate = 60\nstream_budget = 2500\n' > "$PKG/options.ini"
+
+# The argv the launcher passed, one token per line, the game path left out
+# because it is the throwaway package's own path. run.sh reads options.ini from
+# the package root, which is why options.ini is written there.
+launch_argv() {
+  # LARP_PRELOAD_THREADS is set for the same reason --print-env needs it.
+  env PATH="$STUBS:$PATH" STUBS="$STUBS" PKG="$PKG" LARP_ARGV_FILE="$WORK/argv.txt" \
+    LARP_LINUX_CONFIG="$PKG/linux.env" LARP_LINUX_DATA="$WORK/data" \
+    LARP_LINUX_CACHE="$WORK/cache" WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
+    LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
+    bash -c 'cd "$PKG" && bash linux/run.sh --no-tail "$PKG/game.exe" -- "$@"' _ "$@" \
+    > "$WORK/launch.out" 2>&1
+  sed -E 's|^.*/game\.exe$|<game>|' "$WORK/argv.txt"
+}
+# options.ini alone: the budget reaches the title once, right after --execute.
+assert_eq "argv: options.ini's budget" \
+  "run
+<game>
+--execute
+--stream-budget
+2500
+--console
+series-s" \
+  "$(launch_argv --console series-s)"
+
+# A budget the caller passed in the separate form wins, and the launcher's own
+# is not added, so clap is never handed the flag twice.
+assert_eq "argv: caller's separate form" \
+  "run
+<game>
+--execute
+--console
+series-s
+--stream-budget
+1800" \
+  "$(launch_argv --console series-s --stream-budget 1800)"
+
+# The equals form is the same flag to clap, so it steps aside too.
+assert_eq "argv: caller's equals form" \
+  "run
+<game>
+--execute
+--console
+series-s
+--stream-budget=1800" \
+  "$(launch_argv --console series-s --stream-budget=1800)"
+
+# A caller who only names a card budget still gets options.ini's stream budget.
+assert_eq "argv: caller's card budget, options.ini budget still applied" \
+  "run
+<game>
+--execute
+--stream-budget
+2500
+--console
+series-s
+--card-budget
+4000" \
+  "$(launch_argv --console series-s --card-budget 4000)"
+
+# Never twice, whichever form the caller used.
+budget_count="$(launch_argv --console series-s --stream-budget=1800 | grep -c -- '--stream-budget')"
+assert_eq "argv: the budget is passed exactly once" "1" "$budget_count"
+
 if [[ "$FAILED" -eq 0 ]]; then
   printf 'All options.ini tests passed.\n'
 fi
