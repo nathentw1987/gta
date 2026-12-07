@@ -112,6 +112,30 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 - **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
 - **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
 
+### GTX 1660 SUPER (6 GB, DXR Tier 1.0): Lighting & Reflections Without Ray Tracing
+The title traces its indirect light and reflections with ray queries, which need DXR tier 1.1. A GTX 1660 SUPER has tier 1.0, so host ray tracing stays off and the rays find nothing: rooms were dark, and reflections took the sky's light (floors, eyes and glass shone indoors). On such a card larp now puts estimates in their place, worked out from what is on screen (ported from VIctory's GTX 1660 fork; the idea of a stand-in is beloooo's):
+
+- **Indirect light:** right after the title resolves its diffuse light (`CS_ScreenProbes_TemporalResolve`), the light the visible surfaces send out (`CS_CacheScreenSpaceRadiance`, the frame before) is spread over the scene as a directional estimate, with shade in creases. Rooms are lit and follow the hour and their lamps.
+- **Reflections:** right after the program that gives missed reflection rays the sky (`CS_RayMiss`), the same estimate is taken along the reflected direction. Water is left as the title draws it.
+- **Cost:** about **1.1 ms of GPU a frame** for both. It runs only when host ray queries are off; on DXR tier 1.1 cards nothing changes. Cache: NONE.
+- **Switches:** `LARP_AMBIENT` (unset: on at `1.8`; `0`/`off`: the title's own dark output; a number: that share of the estimate) and `LARP_AMBIENT_SHADE=<strength>,<radius>` (default `1,0.6`). See [environment variables](docs/environment-variables.md).
+
+**Tested only on:** NVIDIA **GeForce GTX 1660 SUPER (6 GB)**, AMD **Ryzen 7 5800X**, **64 GB DDR4-3600**, Windows 11, `series-s.cmd`. Other tier 1.0 cards (GTX 1660 / 1660 Ti / 1650 SUPER) may work but are untested.
+
+**Settings used on that PC** (`options.ini` and `data\<title>\settings.ini`):
+
+| Setting | Value | Why |
+|---|---|---|
+| Launcher | `series-s.cmd` | Smaller VRAM preset |
+| `stream_budget` | `2550` | Keeps the card under its ~5.1 GB budget (4.8–4.9 GB in use); 3000 went over and paged (frames of 130–216 ms), 2800 sat at the limit |
+| `resolution` | `1280x720` | The GPU is the limit; 1080p went over the VRAM budget |
+| `frame_generation` | `off` | Frees VRAM; it does not raise the title's own frame rate |
+| Display mode | Choose before playing | Switching window/full screen mid-game made the run go over VRAM |
+
+Measured there: **22–30 fps** indoors (the GPU is 93–100% busy; frames are about 45 ms in heavy scenes), the longest frame in most 5-second windows 49–68 ms.
+
+**Known limits:** the estimate only knows what is on screen (light from off-screen sources is a slow mean), reflections are blurry, and in-game phone screens stay black (a separate issue, seen with the stand-in off too).
+
 ### Core Built-in Features
 - **11-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Italiano, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
 - **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
