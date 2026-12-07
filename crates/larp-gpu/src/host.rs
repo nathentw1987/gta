@@ -1977,6 +1977,12 @@ pub(crate) fn is_uma_if_ready() -> bool {
     HOST.get().and_then(Option::as_ref).is_some_and(Host::is_uma)
 }
 
+/// Whether a host device has already been created and is an AMD GPU (never
+/// initializes D3D12 prematurely).
+pub(crate) fn is_amd_ready() -> bool {
+    HOST.get().and_then(Option::as_ref).is_some_and(Host::is_amd)
+}
+
 /// Native driver blob compatibility for the adapter selected by D3D12.
 pub(crate) fn windows_pipeline_identity(adapter: &IDXGIAdapter3, pix: bool) -> Option<WindowsIdentity> {
     // SAFETY: the live adapter fills a descriptor with value fields.
@@ -6561,23 +6567,6 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
-/// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
-/// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
-const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
-
-/// Whether small non-readback buffer copies in `GRAPHICS` submissions inline
-/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES`: `0` disables,
-/// `1` forces, unset defaults to enabled on UMA hosts).
-fn inline_small_copies(host: &Host) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    asked.unwrap_or_else(|| host.is_uma())
-}
-
 /// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -6999,7 +6988,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, queue: usize) {
+    fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -7017,25 +7006,9 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            let total_bytes: u64 = pieces
-                .iter()
-                .map(|c| c.len)
-                .chain(up.iter().map(|s| s.len))
-                .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
-                .sum();
-            let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                && self.copy_sent.load(Ordering::Acquire)
-                    <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
-            let can_inline = queue == crate::queues::GRAPHICS
-                && inline_small_copies(self)
-                && total_bytes <= INLINE_COPY_MAX_BYTES
-                && copy_queue_idle;
-
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                if !can_inline {
-                    self.copies_behind_tiles();
-                }
+                self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -7070,13 +7043,7 @@ impl Host {
                     });
                 }
             }
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
-                if !pieces.is_empty() && can_inline {
-                    // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
-                    self.copies_behind_tiles();
-                }
-                self.copy_send_refs(number, &copies);
-            }
+            self.copy_send_refs(number, &copies);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -7122,10 +7089,14 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let mut uavs = Vec::with_capacity(owned.len());
+                let mut seen = Vec::with_capacity(owned.len());
+                for send in &owned {
+                    push_unique_uav(&mut uavs, &mut seen, &send.copy.buffer);
+                }
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -7292,74 +7263,6 @@ impl Host {
             })
             .collect();
         self.copy_send_refs(number, &refs);
-    }
-
-    /// Records small non-readback copies directly onto the `GRAPHICS` queue
-    /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
-    fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
-        if copies.is_empty() {
-            return true;
-        }
-        let mut runs = copy_runs(copies);
-        if runs.is_empty() {
-            return true;
-        }
-        let Some((lease, list)) = self.small_list() else {
-            return false;
-        };
-        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
-            keep_small(number, (lease, list), Vec::new());
-            return false;
-        };
-        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
-        crate::cardzones::layer(&list, true, "layer: inline UMA small buffer copies");
-        let opt = crate::perf_flags::opt_copy_batch();
-        let copy_between = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_COPY,
-            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-        };
-        let between_group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_between },
-        };
-        let copy_after = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        };
-        let after_group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_after },
-        };
-        let mut local = [0u64; 2 * COPY_CLASSES];
-        // SAFETY: `list` is open on a DIRECT allocator and all source/dest buffers stay alive until `number` finishes.
-        let sent = unsafe {
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                for (r_idx, run) in runs.iter_mut().enumerate() {
-                    if r_idx > 0 {
-                        list7.Barrier(&[between_group]);
-                    }
-                    copy_runs_emit(&list, copies, run, opt, &mut local);
-                }
-                list7.Barrier(&[after_group]);
-                crate::cardzones::layer_close(&list);
-                list.Close()?;
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })
-        };
-        if let Err(e) = sent {
-            fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        keep_small(number, (lease, list), Vec::new());
-        record_copy_stats(local, 0);
-        true
     }
 
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
@@ -8379,15 +8282,16 @@ impl Host {
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let mut uavs = Vec::new();
+                    let mut seen = Vec::new();
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                        if r.shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) {
+                            push_unique_uav(&mut uavs, &mut seen, &r.shadow.buffer);
+                        }
+                    }
+                    if !uavs.is_empty() {
+                        list.ResourceBarrier(&uavs);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -10097,7 +10001,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, queue);
+            self.small_and_heap_send(this_submission);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
@@ -10124,7 +10028,8 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        let touch =
+            (late && !crate::queues::one()).then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -11175,10 +11080,14 @@ impl HostList {
                 // common state, taken to the copy state by the copy),
                 // which the list's draws then read.
                 FILL_LATE[5].fetch_add(1, Ordering::Relaxed);
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                    ..Default::default()
-                }]);
+                let mut uavs = Vec::with_capacity(fills.len());
+                let mut seen = Vec::with_capacity(fills.len());
+                for (_, _, shadow, _, _) in &fills {
+                    push_unique_uav(&mut uavs, &mut seen, &shadow.buffer);
+                }
+                if !uavs.is_empty() {
+                    list.ResourceBarrier(&uavs);
+                }
                 let mut chunks: Vec<&ID3D12Resource> = Vec::new();
                 for (chunk, at, shadow, from, len) in &fills {
                     list.CopyBufferRegion(chunk, *at, &shadow.buffer, *from, *len);
@@ -14284,19 +14193,24 @@ impl Host {
                     }
                 })
                 .flatten();
-            if state != D3D12_RESOURCE_STATE_COPY_DEST {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-            }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if crate::overlay::shown() { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if crate::overlay::shown() {
+                if state != D3D12_RESOURCE_STATE_COPY_DEST {
+                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                }
+                crate::overlay::record(self, list, &back, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
+            if state != D3D12_RESOURCE_STATE_PRESENT {
+                list.ResourceBarrier(&[transition(&back, state, D3D12_RESOURCE_STATE_PRESENT)]);
+            }
             crate::cardzones::layer_close(list);
             copy.close();
             let flown = match slot {
@@ -15287,6 +15201,31 @@ pub(crate) fn transition(
                 StateAfter: after,
             }),
         },
+    }
+}
+
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+pub(crate) fn push_unique_uav(
+    barriers: &mut Vec<D3D12_RESOURCE_BARRIER>,
+    seen: &mut Vec<usize>,
+    resource: &ID3D12Resource,
+) {
+    let raw = resource.as_raw() as usize;
+    if !seen.contains(&raw) {
+        seen.push(raw);
+        barriers.push(uav_barrier_for(resource));
     }
 }
 
