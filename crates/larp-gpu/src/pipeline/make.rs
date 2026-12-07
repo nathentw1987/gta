@@ -778,6 +778,14 @@ fn should_skip_cached_startup_wait(enabled: bool, listed_queued: bool, listed_co
 /// for [`should_skip_cached_startup_wait`].
 const COLD_PER_MILLE: u64 = 10;
 
+/// Whether a listed pipeline counts as warm for [`mostly_warm`]: the warm
+/// manifest names its blob and that blob is on disk, as `Pending::make`
+/// requires before passing it over. A manifest entry whose blob was deleted
+/// is cold: the workers make that pipeline again.
+fn listed_blob_warm(expected: Option<&str>, on_disk: impl Fn(&str) -> bool) -> bool {
+    expected.is_some_and(on_disk)
+}
+
 fn mostly_warm(listed_count: u64, warm: u64) -> bool {
     let cold = listed_count.saturating_sub(warm);
     u128::from(cold) * 1000 <= u128::from(listed_count) * u128::from(COLD_PER_MILLE)
@@ -1525,7 +1533,7 @@ fn listed() {
             queue(&p);
             queued += 1;
             LISTED_COUNT.fetch_add(1, Ordering::Relaxed);
-            if super::manifest::expected(p.key()).is_some() {
+            if listed_blob_warm(super::manifest::expected(p.key()).as_deref(), super::blobs::on_disk) {
                 LISTED_WARM.fetch_add(1, Ordering::Relaxed);
             }
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -1630,8 +1638,9 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// How many pipelines the previous-run list named (zero on a cold first run).
 static LISTED_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Of [`LISTED_COUNT`], those whose blob the warm manifest names (zero
-/// without a manifest: `LARP_WARM_MANIFEST=0`, `LARP_PIPELINE_BLOBS=0`).
+/// Of [`LISTED_COUNT`], those whose blob the warm manifest names and is on
+/// disk (zero without a manifest: `LARP_WARM_MANIFEST=0`,
+/// `LARP_PIPELINE_BLOBS=0`).
 static LISTED_WARM: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title is kept at its menu ([`holding_input`]).
@@ -2750,6 +2759,18 @@ mod tests {
         assert!(!should_skip_cached_startup_wait(true, true, 50, 49));
         assert!(!mostly_warm(u64::MAX, 0));
         assert!(mostly_warm(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn a_manifest_entry_without_its_blob_is_not_warm() {
+        // A stale manifest: every entry named, no blob on disk.
+        let warm = (0..100)
+            .filter(|_| listed_blob_warm(Some("blob"), |_| false))
+            .count() as u64;
+        assert_eq!(warm, 0);
+        assert!(!should_skip_cached_startup_wait(true, true, 100, warm));
+        assert!(listed_blob_warm(Some("blob"), |name| name == "blob"));
+        assert!(!listed_blob_warm(None, |_| true));
     }
 
     #[test]
