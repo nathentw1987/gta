@@ -3092,6 +3092,9 @@ fn create() -> windows::core::Result<Host> {
             crate::slfg::init();
         }
         tracing::info!(build = build_name(), "LarpCity (github.com/larpcity/larp): larp build {}", build_name());
+        // `LARP_AB` is read here, once, so a present with it unset costs one
+        // relaxed load.
+        crate::ab::init();
         let native = !on_wine();
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native

@@ -28,7 +28,7 @@
 //! reads could skip or repeat an upload for a frame, so they are refused
 //! until each is read once per operation.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
 /// The flags that can be flipped while the title runs: `LARP_FAST_HEAP_TABLES`
@@ -71,6 +71,8 @@ fn parse(text: &str) -> Option<Asked> {
 }
 
 fn asked() -> Option<&'static Asked> {
+    #[cfg(test)]
+    ASKS.with(|n| n.set(n.get() + 1));
     static ASKED: OnceLock<Option<Asked>> = OnceLock::new();
     ASKED
         .get_or_init(|| {
@@ -84,6 +86,21 @@ fn asked() -> Option<&'static Asked> {
             asked
         })
         .as_ref()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`asked`] ran on this thread, for the tests.
+    static ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `LARP_AB` asked for phases: decided once by [`init`], before the
+/// first present, so that a present with it unset costs one relaxed load.
+static AB_ON: AtomicBool = AtomicBool::new(false);
+
+/// Reads `LARP_AB` once, at startup before any present.
+pub(crate) fn init() {
+    AB_ON.store(asked().is_some(), Relaxed);
 }
 
 /// The switches that are on now, a bit each.
@@ -272,8 +289,17 @@ fn reporter(asked: &'static Asked) -> &'static Option<std::sync::mpsc::Sender<En
 /// The title's present ends on this thread: counts the frame in the phase
 /// under way, and begins the next phase when its time has come. Only a move
 /// and a send are done here at a phase's end; the summing up is on
-/// [`reporter`]'s thread.
+/// [`reporter`]'s thread. With `LARP_AB` unset this is one relaxed load:
+/// no `OnceLock`, lock or clock is touched.
+#[inline]
 pub(crate) fn presented() {
+    if AB_ON.load(Relaxed) {
+        phases();
+    }
+}
+
+#[cold]
+fn phases() {
     let Some(asked) = asked() else {
         return;
     };
@@ -440,5 +466,17 @@ mod tests {
         assert_eq!(SUMMARIES.with(std::cell::Cell::get), before);
         report(&["LARP_FAST_HEAP_TABLES".to_string()], e);
         assert_eq!(SUMMARIES.with(std::cell::Cell::get), before + 1);
+    }
+
+    /// Off (nothing set `AB_ON`), a present does not read `LARP_AB`'s
+    /// `OnceLock` at all.
+    #[test]
+    fn off_a_present_reads_no_once_lock() {
+        assert!(!AB_ON.load(Relaxed));
+        let before = ASKS.with(std::cell::Cell::get);
+        for _ in 0..1000 {
+            presented();
+        }
+        assert_eq!(ASKS.with(std::cell::Cell::get), before);
     }
 }
