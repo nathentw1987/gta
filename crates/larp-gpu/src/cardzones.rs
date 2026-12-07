@@ -478,6 +478,18 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
+/// Before a list of the layer's own is closed, `sent` telling whether it is
+/// submitted: the card's times are closed only on a list that is sent (those
+/// of one not sent are not read), the PIX range [`layer`] opened on every
+/// list, so none stays open on a list kept for reuse.
+pub(crate) fn layer_end(list: &ID3D12GraphicsCommandList, sent: bool) {
+    if sent {
+        layer_close(list);
+    } else {
+        crate::gpumarks::layer_close(list);
+    }
+}
+
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {

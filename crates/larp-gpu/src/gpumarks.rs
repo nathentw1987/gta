@@ -290,6 +290,20 @@ mod tests {
     }
 
     #[test]
+    fn a_layer_list_not_sent_still_ends_its_range() {
+        let (list, log) = mock_host_list();
+        // `sync_list` when `sync_on` fails: the range opened, the list not sent.
+        super::layer(&list.list, "layer: not sent");
+        crate::cardzones::layer_end(&list.list, false);
+        list.close();
+        log.assert_no_failures();
+        let ops = log.ops.lock().unwrap().clone();
+        assert_eq!(ended_in_order(&ops), ["layer: not sent"]);
+        // The list is kept for reuse: no pointer of it is left to end later.
+        assert!(super::LAYERS.with(|l| l.borrow().is_empty()));
+    }
+
+    #[test]
     fn larp_pix_is_read_as_a_switch() {
         let v = |s: &'static str| Some(OsStr::new(s));
         // `LARP_PIX=0` (and the other off words) opens no range.

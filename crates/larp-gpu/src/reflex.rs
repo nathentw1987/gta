@@ -112,7 +112,8 @@ enum Kind {
     SubmitEnd = 3,
     PresentStart = 4,
     PresentEnd = 5,
-    /// Streamline's PCL `eInputSample` has the same number.
+    /// NVAPI's `NV_LATENCY_MARKER_TYPE_INPUT_SAMPLE`. Sent through NVAPI
+    /// only: Streamline's PCL has no input-sample marker.
     InputSample = 6,
 }
 
@@ -430,12 +431,14 @@ static SAMPLED: AtomicU64 = AtomicU64::new(0);
 /// The title reads its pads: the first read inside a tick marks where the
 /// frame's input was sampled, which the driver's latency report (and
 /// Nsight Systems' Reflex row) measures from. Outside a tick, and at a
-/// tick's later reads, nothing.
+/// tick's later reads, and with Reflex through Streamline (its PCL has no
+/// such marker), nothing.
 pub fn input_sampled() {
     let frame = TICK.load(Relaxed);
     if frame != 0
         && SAMPLED.swap(frame, Relaxed) != frame
         && let Some(api) = api()
+        && !api.streamline
     {
         mark(api, frame, Kind::InputSample);
     }
