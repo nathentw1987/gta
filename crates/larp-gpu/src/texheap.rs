@@ -20,8 +20,10 @@
 //! at or under the target, it may; from there a texture takes free space of
 //! the heaps there are, which `crate::mips` holds free by dropping kept
 //! textures. A texture that finds no room there has a heap made all the
-//! same, counted: it is one the title shows. A texture larger than a heap
-//! has a heap of its own, counted.
+//! same, counted: it is one the title shows. A texture larger than its
+//! pool's heaps has a heap of its own, counted; without the budget's word
+//! it first takes room in the heaps there are where one can hold it, and a
+//! heap of its own made all the same is counted past the target as well.
 //!
 //! A texture that takes 128 KiB or less at the default 64 KiB is placed
 //! on 4 KiB instead where the host allows it and it then takes less
@@ -59,6 +61,8 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    #[cfg(test)]
+    fn larp_d3d12ma_destroy(heaps: *mut c_void);
 }
 
 /// Default top-tier heap size on 12+ GB cards (16/32/32/64/64 MiB pools).
@@ -79,11 +83,15 @@ fn select_block_size(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
     {
         return mb << 20;
     }
-    if budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) {
-        BLOCK_LOW_VRAM
-    } else {
-        BLOCK
-    }
+    if budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) { BLOCK_LOW_VRAM } else { BLOCK }
+}
+
+/// The heap sizes of the shim's five pools for a top block of `block`
+/// (`larp_d3d12ma_create`): `[medium, targets, 4 KiB, large, xlarge]`. Under
+/// 16 MiB every pool's heaps are a whole block.
+fn pool_blocks(block: u64) -> [u64; 5] {
+    let (tiny, med) = if block >= 16 << 20 { (block / 4, block / 2) } else { (block, block) };
+    [med, block, tiny, med, block]
 }
 
 pub(crate) fn block_size(host: &crate::host::Host) -> u64 {
@@ -121,12 +129,13 @@ fn allocator(host: &crate::host::Host) -> Option<&'static Allocator> {
             };
             match made {
                 Ok(allocator) => {
+                    let [med, top, tiny, ..] = pool_blocks(block);
                     tracing::info!(
                         "placed textures: host textures cut from D3D12 Memory Allocator's size-segregated pools \
                          (top block {} MB, med {} MB, tiny {} MB), a heap made while the card's budget allows",
-                        block >> 20,
-                        (block / 2) >> 20,
-                        (block / 4) >> 20
+                        top >> 20,
+                        med >> 20,
+                        tiny >> 20
                     );
                     Some(allocator)
                 }
@@ -179,10 +188,12 @@ pub(crate) fn texture(
         });
         return None;
     }
-    match how & 3 {
-        1 => crate::cardmem::add(crate::cardmem::PAST_TARGET, 1),
-        2 => crate::cardmem::add(crate::cardmem::OWN_HEAP, 1),
-        _ => {}
+    // 3: a heap of its own, made past the budget's target.
+    if how & 1 != 0 {
+        crate::cardmem::add(crate::cardmem::PAST_TARGET, 1);
+    }
+    if how & 2 != 0 {
+        crate::cardmem::add(crate::cardmem::OWN_HEAP, 1);
     }
     crate::cardmem::add(crate::cardmem::PLACED, 1);
     if how & 4 != 0 {
@@ -228,18 +239,17 @@ mod tests {
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,
-        D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
-        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice,
-        ID3D12Device, ID3D12Resource,
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS, D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS, D3D12_RESOURCE_DESC,
+        D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_NONE,
+        D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12CreateDevice, ID3D12Device, ID3D12Resource,
     };
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter, IDXGIFactory4};
     use windows::core::Interface;
 
     use super::{
-        BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, larp_d3d12ma_blocks, larp_d3d12ma_create, larp_d3d12ma_texture,
-        select_block_size,
+        BLOCK, BLOCK_LOW_VRAM, LOW_VRAM_BUDGET, larp_d3d12ma_blocks, larp_d3d12ma_create, larp_d3d12ma_destroy,
+        larp_d3d12ma_texture, pool_blocks, select_block_size,
     };
 
     unsafe extern "C" {
@@ -258,6 +268,17 @@ mod tests {
         assert_eq!(select_block_size(None, None), BLOCK);
     }
 
+    /// The startup line's sizes: under 16 MiB (`LARP_TEX_BLOCK_MB` 8..15)
+    /// every pool's heaps are a whole block, as the shim makes them.
+    #[test]
+    fn pool_blocks_match_the_shim_below_16_mib() {
+        for mb in [8, 15] {
+            assert_eq!(pool_blocks(mb * MIB), [mb * MIB; 5], "{mb} MiB");
+        }
+        assert_eq!(pool_blocks(16 * MIB), [8 * MIB, 16 * MIB, 4 * MIB, 8 * MIB, 16 * MIB]);
+        assert_eq!(pool_blocks(BLOCK), [32 * MIB, 64 * MIB, 16 * MIB, 32 * MIB, 64 * MIB]);
+    }
+
     #[test]
     fn block_size_override_validates_8_to_256_mib() {
         assert_eq!(select_block_size(Some("8"), Some(16 << 30)), 8 << 20);
@@ -273,6 +294,17 @@ mod tests {
         device: ID3D12Device,
         heaps: *mut c_void,
         kept: Vec<ID3D12Resource>,
+    }
+
+    impl Drop for Shim {
+        fn drop(&mut self) {
+            // The textures hold their pieces: they go first, then the
+            // pools, their heaps and the allocator.
+            self.kept.clear();
+            // SAFETY: made by `larp_d3d12ma_create`, destroyed once, with
+            // no texture left in it.
+            unsafe { larp_d3d12ma_destroy(self.heaps) };
+        }
     }
 
     /// What one placement gave: the pool whose pieces grew (`None`: a heap
@@ -391,7 +423,7 @@ mod tests {
     /// the shim on a WARP device.
     #[test]
     fn shim_routes_textures_to_their_pools_on_warp() {
-        for block in [8 * MIB, BLOCK_LOW_VRAM, BLOCK] {
+        for block in [8 * MIB, 15 * MIB, BLOCK_LOW_VRAM, BLOCK] {
             let mut shim = Shim::new(block);
             let non_target_most = block.min(16 * MIB);
             // (width, height, bytes at the default alignment) of
@@ -447,13 +479,7 @@ mod tests {
 
             // The pools' heap sizes: [medium, targets, 4 KiB, large, xlarge].
             let sizes: Vec<u64> = (0..5).map(|i| shim.pool(i)).map(|[count, bytes, _]| bytes / count.max(1)).collect();
-            let expected = match block / MIB {
-                8 => [8, 8, 8, 8, 8],
-                32 => [16, 32, 8, 16, 32],
-                _ => [32, 64, 16, 32, 64],
-            };
-            let expected: Vec<u64> = expected.iter().map(|mb| mb * MIB).collect();
-            assert_eq!(sizes, expected, "block {} MiB", block / MIB);
+            assert_eq!(sizes, pool_blocks(block), "block {} MiB", block / MIB);
             let (mut count, mut bytes) = (0, 0);
             // SAFETY: the allocator is live; the out pointers are ours.
             unsafe { larp_d3d12ma_blocks(shim.heaps, &mut count, &mut bytes) };
@@ -470,5 +496,29 @@ mod tests {
         assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 1)));
         assert_eq!(shim.place(&desc, false).map(|p| (p.pool, p.how)), Ok((Some(0), 0)));
         assert_eq!(shim.pool(0)[0], 1);
+    }
+
+    /// Without `grow` a texture over the xlarge size takes room in the
+    /// xlarge pool's heaps where one has it; where none has, and for one
+    /// over a block, its own heap is made all the same and counted as
+    /// both (`how` 3). With `grow` it has its own heap (`how` 2).
+    #[test]
+    fn shim_without_grow_places_large_textures_in_heaps_there_are() {
+        let mut shim = Shim::new(BLOCK);
+        let large = texture(2048, 2176, 1, false);
+        assert_eq!(shim.size(&large), 17 * MIB);
+        assert_eq!(shim.place(&large, false), Ok(Placed { pool: None, bytes: 17 * MIB, how: 3 }));
+        assert_eq!(shim.place(&large, true), Ok(Placed { pool: None, bytes: 17 * MIB, how: 2 }));
+        // A heap of the xlarge pool, with 48 MiB free.
+        let xlarge = shim.place(&texture(2048, 2048, 1, false), true).expect("a 16 MiB texture");
+        assert_eq!((xlarge.pool, xlarge.how), (Some(4), 0));
+        assert_eq!(shim.place(&large, false), Ok(Placed { pool: Some(4), bytes: 17 * MIB, how: 0 }));
+        assert_eq!(shim.pool(4)[0], 1, "no heap made for it");
+        // Over a block no heap has room: its own, past the target.
+        let over = texture(2048, 8320, 1, false);
+        assert!(shim.size(&over) > BLOCK);
+        assert_eq!(shim.place(&over, false).map(|p| (p.pool, p.how)), Ok((None, 3)));
+        let target = texture(2048, 8320, 1, true);
+        assert_eq!(shim.place(&target, false).map(|p| (p.pool, p.how)), Ok((None, 3)));
     }
 }

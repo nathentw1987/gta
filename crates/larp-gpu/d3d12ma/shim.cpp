@@ -132,12 +132,25 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     HRESULT hr;
     const UINT64 committed_over = target ? heaps->block : (heaps->block < XLARGE_MOST ? heaps->block : XLARGE_MOST);
     if (info->SizeInBytes > committed_over) {
-        D3D12MA::ALLOCATION_DESC own = {};
-        own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
-        own.ExtraHeapFlags = holds(target);
-        own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
-        hr = heaps->allocator->AllocateMemory(&own, info, &piece);
-        *how = 2;
+        // A heap of its own makes a heap, so without `grow` the texture first takes room in the
+        // heaps there are: a non-target up to a block fits the xlarge pool's heaps (targets over a
+        // block, and anything larger, fit none). Only where none has room is its own heap made all
+        // the same, counted as both (`how` 3).
+        hr = E_OUTOFMEMORY;
+        if (!grow && info->SizeInBytes <= heaps->block && !target) {
+            D3D12MA::ALLOCATION_DESC in = {};
+            in.CustomPool = heaps->pools[4];
+            in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+            hr = heaps->allocator->AllocateMemory(&in, info, &piece);
+        }
+        if (FAILED(hr)) {
+            D3D12MA::ALLOCATION_DESC own = {};
+            own.HeapType = D3D12_HEAP_TYPE_DEFAULT;
+            own.ExtraHeapFlags = holds(target);
+            own.Flags = D3D12MA::ALLOCATION_FLAG_COMMITTED;
+            hr = heaps->allocator->AllocateMemory(&own, info, &piece);
+            *how = grow ? 2 : 3;
+        }
     } else {
         int pool_idx;
         if (target) {
@@ -177,7 +190,8 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
-// larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
+// larger than its pools' heaps gets a heap of its own (`how` 2); without `grow` it takes room in
+// the heaps there are where one can hold it, and a heap of its own made all the same is `how` 3. `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
 extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
@@ -237,4 +251,15 @@ extern "C" void larp_d3d12ma_pool_stats(Heaps* heaps, UINT32 index, UINT64* coun
     *count = s.BlockCount;
     *bytes = s.BlockBytes;
     *pieces = s.AllocationCount;
+}
+
+// Releases the pools and the allocator `larp_d3d12ma_create` made, with their heaps; every texture
+// placed in them must be released first (each holds its piece). The layer keeps its allocator for
+// the run; this is for the tests, which make one per case.
+extern "C" void larp_d3d12ma_destroy(Heaps* heaps) {
+    if (!heaps) return;
+    for (D3D12MA::Pool* pool : heaps->pools)
+        if (pool) pool->Release();
+    if (heaps->allocator) heaps->allocator->Release();
+    delete heaps;
 }
