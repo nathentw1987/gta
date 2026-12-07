@@ -297,11 +297,6 @@ LARP_CACHE_DIR:               $LARP_CACHE_DIR
 LARP_DATA_DIR:                $LARP_DATA_DIR
 LARP_SHADER_REPLACE:          ${LARP_SHADER_REPLACE:-}
 LARP_DLSS_PATH:               ${LARP_DLSS_PATH:-}
-LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
-LARP_QUAD_VARIANT_WAIT:       ${LARP_QUAD_VARIANT_WAIT:-}
-LARP_PIPELINE_WAIT_MS:        ${LARP_PIPELINE_WAIT_MS:-}
-LARP_KEEP_WORLD_LOAD:         ${LARP_KEEP_WORLD_LOAD:-}
-LARP_GUARD_HOT:               ${LARP_GUARD_HOT:-}
 LARP_UPSCALER:                ${LARP_UPSCALER:-}
 LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
@@ -314,6 +309,19 @@ LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
 EOF
+  # Every switch launch.ini is allowed to set, so the diagnostic shows which
+  # ones a launch.ini or linux.env loaded and which stay the title's own
+  # defaults. An unset switch prints as `(unset)`, not as a blank value: a
+  # blank one and a switch set to the empty string would otherwise look alike.
+  # The switches printed above are not repeated here.
+  for larp_switch in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    case "$larp_switch" in
+      LARP_UPSCALER | LARP_UPSCALER_SCALE | LARP_FRAME_GENERATION | \
+        LARP_FRAME_GENERATOR | LARP_REFLEX | LARP_DISPLAY_MODE | \
+        LARP_PRELOAD_THREADS) continue ;;
+    esac
+    printf '%-28s %s\n' "$larp_switch:" "${!larp_switch-(unset)}"
+  done
   exit 0
 fi
 

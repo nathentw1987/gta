@@ -181,6 +181,64 @@ else
   fail "the shipped linux/launch.ini is there"
 fi
 
+# --print-env is how a user checks what launch.ini loaded, so it has to show
+# every allowlisted switch: the ones a file set with their value, the ones
+# nothing set marked as `(unset)`, and none of them twice. A throwaway package
+# is enough here, because --print-env exits before anything is launched.
+PKG="$WORK/package"
+mkdir -p "$PKG/linux" "$PKG/bin" "$PKG/proton"
+cp "$TESTS_DIR/../run.sh" "$PKG/linux/run.sh"
+cp "$COMMON_SH" "$PKG/linux/common.sh"
+cp "$TESTS_DIR/../launch.ini" "$PKG/linux/launch.ini"
+touch "$PKG/bin/larp.exe" "$PKG/proton/proton" "$PKG/game.exe"
+: > "$PKG/linux.env"
+printf 'LARP_HDR = 1\nLARP_D3D12_DRED = 1\nLARP_TEXTURE_DETAIL = low\n' > "$PKG/launch.ini"
+
+# run.sh --print-env on the throwaway package, with the caller's own tuning file
+# out of the way. LARP_PRELOAD_THREADS is set because run.sh prints it
+# unconditionally and `set -u` trips over it until PR #2245 binds it.
+print_env() {
+  (
+    cd "$PKG" || exit 1
+    LARP_LINUX_CONFIG="$PKG/linux.env" \
+    LARP_LINUX_DATA="$WORK/data" LARP_LINUX_CACHE="$WORK/cache" \
+    WINEPREFIX="$WORK/pfx" PROTONPATH="$PKG/proton" \
+    LARP_GAME_EXE="$PKG/game.exe" LARP_PRELOAD_THREADS=1 \
+    "$@" bash linux/run.sh --print-env 2>&1
+  )
+}
+
+# The value --print-env reports for a switch.
+printed_value() {
+  printf '%s\n' "$2" | sed -n "s/^$1:[[:space:]]*\(.*\)$/\1/p"
+}
+
+rc=0
+out="$(print_env)" || rc=$?
+assert_eq "--print-env on a throwaway package" "0" "$rc"
+
+missing=""
+twice=""
+for key in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+  n="$(printf '%s\n' "$out" | grep -c "^$key:")"
+  if [[ "$n" -eq 0 ]]; then
+    missing+="$key "
+  elif [[ "$n" -gt 1 ]]; then
+    twice+="$key "
+  fi
+done
+assert_eq "every allowlisted switch is printed" "" "$missing"
+assert_eq "no switch is printed twice" "" "$twice"
+
+assert_eq "a switch launch.ini set shows its value" "1" "$(printed_value LARP_HDR "$out")"
+assert_eq "a switch the file set shows, not the default" "low" "$(printed_value LARP_TEXTURE_DETAIL "$out")"
+assert_eq "a switch nothing set is marked" "(unset)" "$(printed_value LARP_UMA "$out")"
+
+# A switch deliberately set to the empty string is not the same as an unset one,
+# so it must not print as `(unset)`.
+empty_out="$(print_env LARP_UMA=)"
+assert_eq "an empty switch stays empty, not marked" "" "$(printed_value LARP_UMA "$empty_out")"
+
 if [[ "$FAILED" -eq 0 ]]; then
   printf 'All launch.ini tests passed.\n'
 fi
