@@ -63,12 +63,10 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESIDENCY_PRIORITY,
-    D3D12_RESIDENCY_PRIORITY_HIGH, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2,
-    ID3D12Device1, ID3D12Heap, ID3D12Pageable, ID3D12Resource,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
+    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
+    ID3D12Resource,
 };
-use windows::core::Interface;
 
 const PAGE: usize = 64 << 10;
 
@@ -291,16 +289,18 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
 /// driver's default) unless `LARP_ALIAS_RESIDENCY_HIGH` is `1`, `on`, `true`
 /// or `yes`. High applies to a whole heap, idle pieces included, and has not
 /// been measured on a card over its budget, so it is asked for, not assumed.
-fn residency_priority() -> Option<D3D12_RESIDENCY_PRIORITY> {
-    static ASKED: std::sync::LazyLock<Option<D3D12_RESIDENCY_PRIORITY>> =
+/// Set through [`crate::residency`], so `LARP_RESIDENCY_PRIORITY=0` turns
+/// it off too and a refused call is logged and counted there.
+fn residency_priority() -> Option<crate::residency::Priority> {
+    static ASKED: std::sync::LazyLock<Option<crate::residency::Priority>> =
         std::sync::LazyLock::new(|| priority_asked(std::env::var("LARP_ALIAS_RESIDENCY_HIGH").ok().as_deref()));
     *ASKED
 }
 
-fn priority_asked(value: Option<&str>) -> Option<D3D12_RESIDENCY_PRIORITY> {
+fn priority_asked(value: Option<&str>) -> Option<crate::residency::Priority> {
     value
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-        .then_some(D3D12_RESIDENCY_PRIORITY_HIGH)
+        .then_some(crate::residency::Priority::Critical)
 }
 
 /// The layout of reservation `range`, the pool's `placement`th, for
@@ -424,19 +424,8 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
-        if let Some(priority) = residency_priority()
-            && let Ok(dev1) = host.device.cast::<ID3D12Device1>()
-            && let Ok(pageable) = heap.cast::<ID3D12Pageable>()
-        {
-            let objects = [Some(pageable)];
-            let priorities = [priority];
-            // SAFETY: one live heap and one priority, as the count says.
-            if let Err(error) = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) } {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::warn!(%error, "alias pool: the heaps' residency priority was not set (said once)");
-                });
-            }
+        if let Some(priority) = residency_priority() {
+            crate::residency::set_heap(&host.device, &heap, priority);
         }
         held += desc.SizeInBytes;
         heaps.push(heap);
@@ -523,7 +512,8 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{D3D12_RESIDENCY_PRIORITY_HIGH, priority_asked};
+    use super::priority_asked;
+    use crate::residency::Priority;
 
     #[test]
     fn alias_pool_heaps_get_high_residency_only_when_asked() {
@@ -531,7 +521,7 @@ mod tests {
             assert_eq!(priority_asked(unset), None, "{unset:?}");
         }
         for on in ["1", " 1 ", "on", "True", "yes"] {
-            assert_eq!(priority_asked(Some(on)), Some(D3D12_RESIDENCY_PRIORITY_HIGH), "{on}");
+            assert_eq!(priority_asked(Some(on)), Some(Priority::Critical), "{on}");
         }
     }
 }

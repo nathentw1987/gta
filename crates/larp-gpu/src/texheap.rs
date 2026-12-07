@@ -65,25 +65,32 @@ unsafe extern "C" {
     fn larp_d3d12ma_destroy(heaps: *mut c_void);
 }
 
-/// Default top-tier heap size on 12+ GB cards (16/32/32/64/64 MiB pools).
+/// Default top-tier heap size, on every card (16/32/32/64/64 MiB pools).
 pub(crate) const BLOCK: u64 = 64 << 20;
-/// Top-tier heap size on <= 8 GiB DXGI local budget cards (8/16/16/32/32 MiB pools).
+/// Top-tier heap size with `LARP_TEX_BLOCK_MB=auto` on <= 8 GiB DXGI local
+/// budget cards (8/16/16/32/32 MiB pools). Opt-in: not yet measured on a
+/// native 8 GiB card.
 const BLOCK_LOW_VRAM: u64 = 32 << 20;
-/// DXGI local budget threshold below which smaller pools are used.
+/// DXGI local budget at or below which `auto` picks the smaller pools.
 /// Conservative by design: DXGI budget can sit below physical VRAM when other
 /// processes share the adapter, which is exactly when tighter blocks help most.
 const LOW_VRAM_BUDGET: u64 = 8 << 30;
 
 static ACTIVE_BLOCK: OnceLock<u64> = OnceLock::new();
 
+/// `LARP_TEX_BLOCK_MB`: `8..=256` MiB as given; `auto` sizes by the local
+/// budget; anything else, or unset, keeps [`BLOCK`].
 fn select_block_size(override_mb: Option<&str>, budget: Option<u64>) -> u64 {
-    if let Some(raw) = override_mb
-        && let Ok(mb) = raw.trim().parse::<u64>()
+    let Some(raw) = override_mb.map(str::trim) else {
+        return BLOCK;
+    };
+    if let Ok(mb) = raw.parse::<u64>()
         && (8..=256).contains(&mb)
     {
         return mb << 20;
     }
-    if budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) { BLOCK_LOW_VRAM } else { BLOCK }
+    let adaptive = raw.eq_ignore_ascii_case("auto");
+    if adaptive && budget.is_some_and(|b| b <= LOW_VRAM_BUDGET) { BLOCK_LOW_VRAM } else { BLOCK }
 }
 
 /// The heap sizes of the shim's five pools for a top block of `block`
@@ -260,12 +267,20 @@ mod tests {
     const MIB: u64 = 1 << 20;
 
     #[test]
-    fn block_size_transitions_at_8gib_dxgi_budget() {
-        assert_eq!(select_block_size(None, Some(6 << 30)), BLOCK_LOW_VRAM);
-        assert_eq!(select_block_size(None, Some(LOW_VRAM_BUDGET)), BLOCK_LOW_VRAM);
-        assert_eq!(select_block_size(None, Some(LOW_VRAM_BUDGET + 1)), BLOCK);
-        assert_eq!(select_block_size(None, Some(12 << 30)), BLOCK);
-        assert_eq!(select_block_size(None, None), BLOCK);
+    fn the_default_block_size_does_not_depend_on_the_budget() {
+        for budget in [Some(4 << 30), Some(6 << 30), Some(LOW_VRAM_BUDGET), Some(12 << 30), None] {
+            assert_eq!(select_block_size(None, budget), BLOCK, "{budget:?}");
+        }
+    }
+
+    #[test]
+    fn auto_block_size_transitions_at_8gib_dxgi_budget() {
+        let auto = Some("auto");
+        assert_eq!(select_block_size(auto, Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(Some(" AUTO "), Some(LOW_VRAM_BUDGET)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(auto, Some(LOW_VRAM_BUDGET + 1)), BLOCK);
+        assert_eq!(select_block_size(auto, Some(12 << 30)), BLOCK);
+        assert_eq!(select_block_size(auto, None), BLOCK);
     }
 
     /// The startup line's sizes: under 16 MiB (`LARP_TEX_BLOCK_MB` 8..15)
@@ -283,9 +298,9 @@ mod tests {
     fn block_size_override_validates_8_to_256_mib() {
         assert_eq!(select_block_size(Some("8"), Some(16 << 30)), 8 << 20);
         assert_eq!(select_block_size(Some("256"), Some(6 << 30)), 256 << 20);
-        assert_eq!(select_block_size(Some("7"), Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(Some("7"), Some(6 << 30)), BLOCK);
         assert_eq!(select_block_size(Some("257"), Some(16 << 30)), BLOCK);
-        assert_eq!(select_block_size(Some("bad"), Some(6 << 30)), BLOCK_LOW_VRAM);
+        assert_eq!(select_block_size(Some("bad"), Some(6 << 30)), BLOCK);
     }
 
     /// The shim's allocator on a WARP device: the real `larp_d3d12ma_create`
