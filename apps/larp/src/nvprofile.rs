@@ -335,18 +335,39 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+/// The report rows of `larp nv-profile --status`, one per exe. A query that
+/// fails for one exe is reported as that exe's row and the loop moves on:
+/// the driver refusing one answer must not hide the state of the exes after
+/// it.
+fn status_rows(
+    exes: &[String],
+    mut profile_of: impl FnMut(&str) -> Result<Option<(Handle, String)>>,
+    mut heap_of: impl FnMut(Handle) -> Result<Option<u32>>,
+) -> Result<Vec<String>> {
+    let mut rows: Vec<String> = Vec::new();
+    for exe in exes {
+        match profile_of(exe) {
+            Ok(Some((handle, name))) => match heap_of(handle) {
+                Ok(heap) => rows.push(format!(
+                    "{exe}: profile \"{name}\", shader heap {}",
+                    describe(heap)
+                )),
+                Err(problem) => rows.push(format!("{exe}: could not be read ({problem})")),
+            },
+            Ok(None) => rows.push(format!(
+                "{exe}: in no profile, shader heap not set (the driver's 512 MiB)"
+            )),
+            Err(problem) => rows.push(format!("{exe}: could not be read ({problem})")),
+        }
+    }
+    Ok(rows)
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
-    for exe in exes {
-        match drs.profile_of(exe)? {
-            Some((handle, name)) => {
-                println!(
-                    "{exe}: profile \"{name}\", shader heap {}",
-                    describe(drs.heap(handle)?)
-                );
-            }
-            None => println!("{exe}: in no profile, shader heap not set (the driver's 512 MiB)"),
-        }
+    let rows = status_rows(exes, |exe| drs.profile_of(exe), |handle| drs.heap(handle))?;
+    for row in rows {
+        println!("{row}");
     }
     Ok(())
 }
@@ -422,5 +443,80 @@ mod tests {
         assert!(refused.starts_with("NvAPI_DRS_SetSetting"), "{refused}");
         let other = write_failed("NvAPI_DRS_SetSetting", SETTING_NOT_FOUND).to_string();
         assert_eq!(other, "NvAPI_DRS_SetSetting failed (-160)");
+    }
+
+    fn exes() -> Vec<String> {
+        ["larp.exe", "other.exe"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    fn exes_with_third() -> Vec<String> {
+        ["larp.exe", "other.exe", "third.exe"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    // A stand-in for a driver handle: the rows only ever echo it back.
+    fn handle_of(tag: usize) -> Handle {
+        tag as *mut c_void
+    }
+
+    fn heap_of(handle: Handle) -> Result<Option<u32>> {
+        Ok(Some(bytes_of(handle as usize as u32)))
+    }
+
+    #[test]
+    fn status_rows_keep_the_report_of_valid_inputs() -> Result<()> {
+        let rows = status_rows(
+            &exes(),
+            |exe| match exe {
+                "larp.exe" => Ok(Some((handle_of(1024), "Larp".to_string()))),
+                "other.exe" => Ok(None),
+                other => panic!("unexpected exe {other}"),
+            },
+            heap_of,
+        )?;
+        assert_eq!(
+            rows,
+            vec![
+                "larp.exe: profile \"Larp\", shader heap 1024 MiB (0x40000000)".to_string(),
+                "other.exe: in no profile, shader heap not set (the driver's 512 MiB)".to_string(),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn status_rows_report_one_failed_query_and_still_read_the_rest() -> Result<()> {
+        let rows = status_rows(
+            &exes_with_third(),
+            |exe| match exe {
+                "larp.exe" => Ok(Some((handle_of(1024), "Larp".to_string()))),
+                "other.exe" => Err(anyhow::anyhow!(
+                    "NvAPI_DRS_FindApplicationByName(other.exe) failed (-1)"
+                )),
+                "third.exe" => Ok(None),
+                other => panic!("unexpected exe {other}"),
+            },
+            heap_of,
+        )?;
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert_eq!(
+            rows[0],
+            "larp.exe: profile \"Larp\", shader heap 1024 MiB (0x40000000)"
+        );
+        assert!(
+            rows[1].starts_with("other.exe: could not be read ("),
+            "{rows:?}"
+        );
+        assert!(rows[1].contains("(-1)"), "{rows:?}");
+        assert_eq!(
+            rows[2],
+            "third.exe: in no profile, shader heap not set (the driver's 512 MiB)"
+        );
+        Ok(())
     }
 }
