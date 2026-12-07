@@ -124,3 +124,7 @@ Once configured, you can start the game simply with:
 - **`int3` / `0x80000003` crash at startup with custom resolution**: leave `LARP_RESOLUTION` unset on Series X builds. The title allocates a fixed 64 MiB 4K backbuffer arena and asserts if lower resolutions leave too much of that arena unused; `larp` scales the window automatically.
 - **Blank/frozen window under X11 compositors (`picom`, etc.) or tiling WMs**: toggle fullscreen with your window manager or `Alt+Enter` so the compositor unredirects the swap chain window.
 - **Debugging stalls or black frames**: launch with `LARP_STALL_S=5` (dumps all thread stacks on stalls) or `LARP_CAPTURE=/tmp/larp-capture` (saves presented PNGs), e.g. `LARP_STALL_S=5 ./linux/run.sh`.
+
+### Save times appear in UTC in a private sandbox
+
+If you run Proton inside a private launcher sandbox, give the sandbox a readable `/etc/localtime` for your local time zone and leave `TZ` unset for the game. With GE-Proton11-16, setting `TZ` to an IANA name made Win32 report local time while UCRT `_localtime64_s` still returned UTC. Using the sandbox's `/etc/localtime` alone made both APIs agree. This is a launcher setting and does not require modifying existing saves.
