@@ -348,8 +348,41 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: Transformer v1, cleaner on DLAA/Quality/Balanced.
+const PRESET_K: u32 = 11;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
 const PRESET_M: u32 = 13;
+
+/// Preset selection parsed from `LARP_DLSS_PRESET`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PresetChoice {
+    /// A single NGX render preset applied to every quality mode.
+    Fixed(u32),
+    /// Per-quality selection: Preset K for DLAA/UltraQuality/Quality/Balanced,
+    /// Preset M for Performance/UltraPerformance.
+    Auto,
+}
+
+impl PresetChoice {
+    /// The NGX preset number for a given `PerfQualityValue` (`0` = MaxPerf,
+    /// `1` = Balanced, `2` = MaxQuality, `3` = UltraPerformance, `5` = DLAA).
+    fn for_quality(self, perf_quality: i32) -> u32 {
+        match self {
+            Self::Fixed(p) => p,
+            Self::Auto => match perf_quality {
+                0 | 3 => PRESET_M,
+                _ => PRESET_K,
+            },
+        }
+    }
+
+    fn display_name(self) -> String {
+        match self {
+            Self::Fixed(p) => preset_name(p),
+            Self::Auto => "auto (K for DLAA/Quality/Balanced, M for Perf)".to_owned(),
+        }
+    }
+}
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -727,7 +760,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    preset: PresetChoice,
     negate_jitter: bool,
 }
 
@@ -890,31 +923,35 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
+/// The preset asked (`LARP_DLSS_PRESET`: `auto`, a letter or the number), else M.
 /// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+fn preset() -> PresetChoice {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (auto, A to O, or 0 to 15): preset M is asked"
         );
-        PRESET_M
+        PresetChoice::Fixed(PRESET_M)
     })
 }
 
-/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// `LARP_DLSS_PRESET`'s value: `auto` picks K for DLAA/UltraQuality/Quality/Balanced
+/// and M for Performance/UltraPerformance; `A`..`O` are 1..15, and a number is taken
+/// as it is if NGX has it (0, its default, to 15). Unset or blank is M; anything else
+/// is the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<PresetChoice, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(PresetChoice::Fixed(PRESET_M));
+    }
+    if v.eq_ignore_ascii_case("auto") {
+        return Ok(PresetChoice::Auto);
     }
     match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
+        Ok(n @ 0..=15) => Ok(PresetChoice::Fixed(n)),
         Ok(_) => Err(v),
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            [c @ b'A'..=b'O'] => Ok(PresetChoice::Fixed(u32::from(c - b'A') + 1)),
             _ => Err(v),
         },
     }
@@ -1043,7 +1080,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.display_name(),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1467,15 +1504,15 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
+    for (hint, mode) in [
+        (c"DLSS.Hint.Render.Preset.DLAA", 5),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", 4),
+        (c"DLSS.Hint.Render.Preset.Quality", 2),
+        (c"DLSS.Hint.Render.Preset.Balanced", 1),
+        (c"DLSS.Hint.Render.Preset.Performance", 0),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", 3),
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, ngx.preset.for_quality(mode));
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1500,7 +1537,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(ngx.preset.for_quality(quality)),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1801,7 +1838,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, PRESET_K, PRESET_M, PresetChoice, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1864,13 +1901,15 @@ mod tests {
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
         // Unset or blank: M, nothing to say.
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(PresetChoice::Fixed(13)), "{value:?}");
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
+        assert_eq!(parse_preset(Some("auto")), Ok(PresetChoice::Auto));
+        assert_eq!(parse_preset(Some(" AUTO ")), Ok(PresetChoice::Auto));
+        assert_eq!(parse_preset(Some("L")), Ok(PresetChoice::Fixed(12)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(PresetChoice::Fixed(11)));
+        assert_eq!(parse_preset(Some("13")), Ok(PresetChoice::Fixed(13)));
+        assert_eq!(parse_preset(Some("0")), Ok(PresetChoice::Fixed(0)));
+        assert_eq!(parse_preset(Some("15")), Ok(PresetChoice::Fixed(15)));
         // Refused, with the trimmed value for the warning: the caller asks M.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
@@ -1879,6 +1918,22 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn auto_preset_selects_k_for_higher_scales_and_m_for_performance() {
+        let auto = PresetChoice::Auto;
+        assert_eq!(auto.for_quality(5), PRESET_K); // DLAA
+        assert_eq!(auto.for_quality(4), PRESET_K); // UltraQuality
+        assert_eq!(auto.for_quality(2), PRESET_K); // Quality
+        assert_eq!(auto.for_quality(1), PRESET_K); // Balanced
+        assert_eq!(auto.for_quality(0), PRESET_M); // Performance
+        assert_eq!(auto.for_quality(3), PRESET_M); // UltraPerformance
+
+        let fixed = PresetChoice::Fixed(12);
+        for mode in [0, 1, 2, 3, 4, 5] {
+            assert_eq!(fixed.for_quality(mode), 12);
+        }
     }
 }
 
