@@ -34,9 +34,11 @@ pub mod mousehook;
 pub mod modules;
 mod registry;
 pub mod rainrange;
+pub mod namehash;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod inputrules;
 pub mod vehicle;
 
 pub use host::HostPolicy;
