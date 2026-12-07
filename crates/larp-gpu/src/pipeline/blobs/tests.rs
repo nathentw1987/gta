@@ -586,12 +586,13 @@ fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
     let dxil_shared = b"DXBC-vs-shared-v1";
     let dxil_ps_a = b"DXBC-ps-a-v1";
     let dxil_ps_b_v1 = b"DXBC-ps-b-v1";
+    let dxil_ps_b_v2 = b"DXBC-ps-b-v2-targeted-fix";
 
     let blob_pso_a = b"driver-pso-blob-A";
     let blob_pso_b_v1 = b"driver-pso-blob-B-v1";
     let blob_pso_b_v2 = b"driver-pso-blob-B-v2";
 
-    let name_a_v1 = name(
+    let name_a = name(
         "graphics",
         root,
         &[dxil_shared.as_slice(), dxil_ps_a.as_slice()],
@@ -603,12 +604,21 @@ fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
         &[dxil_shared.as_slice(), dxil_ps_b_v1.as_slice()],
         state,
     );
-    assert_valid_32_hex(&name_a_v1);
-    assert_valid_32_hex(&name_b_v1);
-    assert_ne!(name_a_v1, name_b_v1);
+    let name_b_v2 = name(
+        "graphics",
+        root,
+        &[dxil_shared.as_slice(), dxil_ps_b_v2.as_slice()],
+        state,
+    );
+    for pso_name in [&name_a, &name_b_v1, &name_b_v2] {
+        assert_valid_32_hex(pso_name);
+    }
+    assert_ne!(name_a, name_b_v1);
+    assert_ne!(name_b_v2, name_b_v1);
+    assert_ne!(name_b_v2, name_a);
 
     let first_run = disk(&scratch.0, A);
-    assert!(!request_named(&driver, &first_run, &name_a_v1, blob_pso_a, false));
+    assert!(!request_named(&driver, &first_run, &name_a, blob_pso_a, false));
     driver.assert_calls(&[Call::Compiled]);
     assert!(!request_named(
         &driver,
@@ -618,41 +628,15 @@ fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
         false
     ));
     driver.assert_calls(&[Call::Compiled]);
-    await_persistence_of(&first_run, &name_a_v1, blob_pso_a);
+    await_persistence_of(&first_run, &name_a, blob_pso_a);
     await_persistence_of(&first_run, &name_b_v1, blob_pso_b_v1);
     drop(first_run);
 
-    // Simulate a targeted 1-shader translator fix: `dxil_shared` and
-    // `dxil_ps_a` re-translate to bit-identical DXIL, while `dxil_ps_b`
-    // emits updated DXIL.
-    let dxil_shared_retranslated = b"DXBC-vs-shared-v1";
-    let dxil_ps_a_retranslated = b"DXBC-ps-a-v1";
-    let dxil_ps_b_v2 = b"DXBC-ps-b-v2-targeted-fix";
-
-    let name_a_v2 = name(
-        "graphics",
-        root,
-        &[
-            dxil_shared_retranslated.as_slice(),
-            dxil_ps_a_retranslated.as_slice(),
-        ],
-        state,
-    );
-    let name_b_v2 = name(
-        "graphics",
-        root,
-        &[dxil_shared_retranslated.as_slice(), dxil_ps_b_v2.as_slice()],
-        state,
-    );
-    assert_valid_32_hex(&name_a_v2);
-    assert_valid_32_hex(&name_b_v2);
-    assert_eq!(name_a_v2, name_a_v1);
-    assert_ne!(name_b_v2, name_b_v1);
-    assert_ne!(name_b_v2, name_a_v2);
-
+    // After a targeted 1-shader translator fix that changes only `dxil_ps_b`,
+    // reopening the on-disk store keeps pipeline A warm while invalidating B.
     let second_run = disk(&scratch.0, A);
     assert!(
-        second_run.on_disk(&name_a_v2),
+        second_run.on_disk(&name_a),
         "unchanged DXIL pipeline A must stay warm on disk"
     );
     assert!(
@@ -661,12 +645,12 @@ fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
     );
 
     // Pipeline A skips warmup and loads directly from its existing on-disk blob.
-    assert!(request_named(&driver, &second_run, &name_a_v2, blob_pso_a, true));
+    assert!(request_named(&driver, &second_run, &name_a, blob_pso_a, true));
     driver.assert_calls(&[]);
     assert!(!request_named(
         &driver,
         &second_run,
-        &name_a_v2,
+        &name_a,
         blob_pso_a,
         false
     ));
@@ -686,12 +670,7 @@ fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
 
 #[test]
 fn pso_blob_name_distinguishes_kind_root_dxil_boundaries_and_state() {
-    assert_eq!(
-        name("graphics", b"root-0", &[b"vs", b"ps"], "state-0"),
-        name("graphics", b"root-0", &[b"vs", b"ps"], "state-0")
-    );
-
-    let cases: [(&str, String); 18] = [
+    let cases = [
         (
             "baseline graphics",
             name("graphics", b"root-0", &[b"vs-code", b"ps-code"], "state-0"),
@@ -769,17 +748,14 @@ fn pso_blob_name_distinguishes_kind_root_dxil_boundaries_and_state() {
             "code/state boundary [a] + 'bc'",
             name("graphics", b"root-0", &[b"a"], "bc"),
         ),
+        (
+            "state modified",
+            name("graphics", b"root-0", &[b"vs-code", b"ps-code"], "state-1"),
+        ),
     ];
-
-    let state_changed = name("graphics", b"root-0", &[b"vs-code", b"ps-code"], "state-1");
-    assert_valid_32_hex(&state_changed);
 
     for (i, (label_a, name_a)) in cases.iter().enumerate() {
         assert_valid_32_hex(name_a);
-        assert_ne!(
-            name_a, &state_changed,
-            "`{label_a}` collided with `state_changed`"
-        );
         for (label_b, name_b) in &cases[i + 1..] {
             assert_ne!(
                 name_a, name_b,

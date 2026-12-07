@@ -20,7 +20,7 @@
 //! are ignored anyway).
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -50,9 +50,27 @@ pub(crate) fn counts() -> (u64, u64) {
 }
 
 const BUILD_KEY_DOMAIN: &[u8] = b"larp-shader-cache-build-v2";
+const SETTINGS_KEY_DOMAIN: &[u8] = b"larp-shader-cache-settings-v1";
+
+/// Canonical effective translation settings shared by [`build_digest`] and
+/// [`settings_digest`]: every setting that changes emitted [`HostShader`]s,
+/// without [`BuildKeyInputs::sources_digest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettingsKeyInputs<'a> {
+    loop_limit: u32,
+    view_heap_limit: u32,
+    view_title_limit: u32,
+    host_uses_wave32: bool,
+    shader_opt: u32,
+    host_float_bits: u32,
+    loop_report: bool,
+    mesh_edge_flags: bool,
+    extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
+}
 
 /// Canonical inputs to [`build_digest`]: the translator's source digest and
-/// the effective translation settings that change emitted [`HostShader`]s.
+/// the effective translation settings ([`SettingsKeyInputs`]) that change
+/// emitted [`HostShader`]s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BuildKeyInputs<'a> {
     sources_digest: [u8; 32],
@@ -64,7 +82,23 @@ struct BuildKeyInputs<'a> {
     host_float_bits: u32,
     loop_report: bool,
     mesh_edge_flags: bool,
-    extra_switches: &'a [(&'a str, Vec<u8>)],
+    extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
+}
+
+impl<'a> BuildKeyInputs<'a> {
+    fn settings(&self) -> SettingsKeyInputs<'a> {
+        SettingsKeyInputs {
+            loop_limit: self.loop_limit,
+            view_heap_limit: self.view_heap_limit,
+            view_title_limit: self.view_title_limit,
+            host_uses_wave32: self.host_uses_wave32,
+            shader_opt: self.shader_opt,
+            host_float_bits: self.host_float_bits,
+            loop_report: self.loop_report,
+            mesh_edge_flags: self.mesh_edge_flags,
+            extra_switches: self.extra_switches,
+        }
+    }
 }
 
 fn hash_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
@@ -89,78 +123,110 @@ fn sources_digest() -> [u8; 32] {
 }
 
 /// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
-/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT` and `LARP_LOOP_REPORT` are
-///   represented by typed [`BuildKeyInputs`] fields rather than raw strings.
-/// - `LARP_MESH_EDGE_FLAGS` is active only when set to `"1"`.
-/// - Any other switch is omitted when unset or empty, and otherwise included
-///   by name and raw bytes.
+/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT`,
+///   `LARP_MESH_EDGE_FLAGS` and `LARP_HOST_FLOAT` are represented by typed
+///   [`SettingsKeyInputs`] fields rather than raw strings.
+/// - Any other switch is omitted when unset (`None`), and otherwise included
+///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
+///   switches treat an empty value as enabled).
 fn collect_extra_switches<'a>(
     names: &[&'a str],
     mut lookup: impl FnMut(&str) -> Option<OsString>,
-) -> (bool, Vec<(&'a str, Vec<u8>)>) {
-    let mut mesh_edge_flags = false;
+) -> BTreeMap<&'a str, Vec<u8>> {
     let mut extra = BTreeMap::<&'a str, Vec<u8>>::new();
     for &name in names {
         match name {
-            "LARP_SHADER_LOOP_LIMIT" | "LARP_SHADER_OPT" | "LARP_LOOP_REPORT" => {}
-            "LARP_MESH_EDGE_FLAGS" => {
-                let value = lookup(name);
-                mesh_edge_flags = value.as_deref() == Some(OsStr::new("1"));
-            }
-            _ => {
-                if let Some(value) = lookup(name)
-                    && !value.is_empty()
-                {
+            "LARP_SHADER_LOOP_LIMIT"
+            | "LARP_SHADER_OPT"
+            | "LARP_LOOP_REPORT"
+            | "LARP_MESH_EDGE_FLAGS"
+            | "LARP_HOST_FLOAT" => {}
+            _ => match lookup(name) {
+                Some(value) => {
                     extra.insert(name, value.as_encoded_bytes().to_vec());
-                } else {
+                }
+                None => {
                     extra.remove(name);
                 }
-            }
+            },
         }
     }
-    (mesh_edge_flags, extra.into_iter().collect())
+    extra
 }
 
-/// Deterministic build key for [`BuildKeyInputs`], independent of the package
-/// version. Always-present settings use length-prefixed framing; non-default
-/// optional settings and non-empty extra switches follow as length-prefixed
-/// `(domain, key, value)` records.
+fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
+    hash_bytes(hash, &settings.loop_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_heap_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_title_limit.to_le_bytes());
+    hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
+    hash_bytes(hash, &settings.shader_opt.to_le_bytes());
+
+    if settings.host_float_bits != 0 {
+        hash_tagged(
+            hash,
+            b"opt",
+            b"host_float_bits",
+            &settings.host_float_bits.to_le_bytes(),
+        );
+    }
+    if settings.loop_report {
+        hash_tagged(hash, b"opt", b"loop_report", &[1]);
+    }
+    if settings.mesh_edge_flags {
+        hash_tagged(hash, b"opt", b"mesh_edge_flags", &[1]);
+    }
+
+    for (&name, value) in settings.extra_switches {
+        hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
+    }
+}
+
+fn settings_digest_from(settings: &SettingsKeyInputs<'_>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_bytes(&mut hash, SETTINGS_KEY_DOMAIN);
+    hash_settings(&mut hash, settings);
+    *hash.finalize().as_bytes()
+}
+
+/// Deterministic build key for [`BuildKeyInputs`], independent of the crate
+/// release version. Always-present settings use length-prefixed framing;
+/// non-default optional settings and set extra switches follow as
+/// length-prefixed `(domain, key, value)` records via [`hash_settings`].
 fn build_digest(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash_bytes(&mut hash, BUILD_KEY_DOMAIN);
     hash_bytes(&mut hash, &inputs.sources_digest);
-    hash_bytes(&mut hash, &inputs.loop_limit.to_le_bytes());
-    hash_bytes(&mut hash, &inputs.view_heap_limit.to_le_bytes());
-    hash_bytes(&mut hash, &inputs.view_title_limit.to_le_bytes());
-    hash_bytes(&mut hash, &[u8::from(inputs.host_uses_wave32)]);
-    hash_bytes(&mut hash, &inputs.shader_opt.to_le_bytes());
-
-    if inputs.host_float_bits != 0 {
-        hash_tagged(
-            &mut hash,
-            b"opt",
-            b"host_float_bits",
-            &inputs.host_float_bits.to_le_bytes(),
-        );
-    }
-    if inputs.loop_report {
-        hash_tagged(&mut hash, b"opt", b"loop_report", &[1]);
-    }
-    if inputs.mesh_edge_flags {
-        hash_tagged(&mut hash, b"opt", b"mesh_edge_flags", &[1]);
-    }
-
-    let mut switches = BTreeMap::<&str, &Vec<u8>>::new();
-    for (name, value) in inputs.extra_switches {
-        if !value.is_empty() {
-            switches.insert(*name, value);
-        }
-    }
-    for (name, value) in switches {
-        hash_tagged(&mut hash, b"switch", name.as_bytes(), value.as_slice());
-    }
-
+    hash_settings(&mut hash, &inputs.settings());
     *hash.finalize().as_bytes()
+}
+
+fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+    let loop_limit = larp_shader::emit::loop_limit();
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    let extra_switches =
+        collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
+    let settings = SettingsKeyInputs {
+        loop_limit,
+        view_heap_limit: larp_shader::emit::view_heap_limit(),
+        view_title_limit: larp_shader::emit::view_title_limit(),
+        host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        shader_opt: larp_shader::emit::shader_opt(),
+        host_float_bits: larp_shader::emit::host_float_bits(),
+        loop_report: larp_shader::emit::loop_report(),
+        mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
+        extra_switches: &extra_switches,
+    };
+    f(&settings)
+}
+
+/// Canonical digest of the current effective translation settings (without
+/// [`sources_digest`]), shared with [`crate::pipeline::manifest`].
+pub(crate) fn settings_digest() -> [u8; 32] {
+    with_current_settings(settings_digest_from)
 }
 
 /// What identifies this translator: [`build_digest`] over [`sources_digest`]
@@ -168,8 +234,8 @@ fn build_digest(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
 /// [`cached`] keys on separately, plus this file's entry encoding) and the
 /// effective translation settings (loop limit, host and title view-heap null
 /// slots, host wave32 mode, clean-up passes, non-zero host float bits, loop
-/// reporting, mesh edge flags, and any non-empty extra switch in
-/// `larp_shader::SWITCHES`), without coupling to the package version.
+/// reporting, mesh edge flags, and any set extra switch in
+/// `larp_shader::SWITCHES`), without coupling to the crate release version.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -180,26 +246,21 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        let (mesh_edge_flags, extra_switches) =
-            collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
-        let inputs = BuildKeyInputs {
-            sources_digest: sources_digest(),
-            loop_limit: limit,
-            view_heap_limit: larp_shader::emit::view_heap_limit(),
-            view_title_limit: larp_shader::emit::view_title_limit(),
-            host_uses_wave32: larp_shader::emit::host_uses_wave32(),
-            shader_opt: larp_shader::emit::shader_opt(),
-            host_float_bits: larp_shader::emit::host_float_bits(),
-            loop_report: larp_shader::emit::loop_report(),
-            mesh_edge_flags,
-            extra_switches: &extra_switches,
-        };
-        build_digest(&inputs)
+        let sources_digest = sources_digest();
+        with_current_settings(|settings| {
+            build_digest(&BuildKeyInputs {
+                sources_digest,
+                loop_limit: settings.loop_limit,
+                view_heap_limit: settings.view_heap_limit,
+                view_title_limit: settings.view_title_limit,
+                host_uses_wave32: settings.host_uses_wave32,
+                shader_opt: settings.shader_opt,
+                host_float_bits: settings.host_float_bits,
+                loop_report: settings.loop_report,
+                mesh_edge_flags: settings.mesh_edge_flags,
+                extra_switches: settings.extra_switches,
+            })
+        })
     })
 }
 

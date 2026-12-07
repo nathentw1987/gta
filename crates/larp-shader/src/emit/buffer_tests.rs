@@ -1824,3 +1824,23 @@ mod gpu {
         }
     }
 }
+
+#[test]
+fn parse_mesh_edge_flags_accepts_only_exact_one() {
+    use std::ffi::OsStr;
+
+    assert!(super::parse_mesh_edge_flags(Some(OsStr::new("1"))));
+    for off in [
+        None,
+        Some(OsStr::new("")),
+        Some(OsStr::new("0")),
+        Some(OsStr::new("false")),
+        Some(OsStr::new(" 1 ")),
+        Some(OsStr::new("on")),
+    ] {
+        assert!(
+            !super::parse_mesh_edge_flags(off),
+            "expected false for {off:?}"
+        );
+    }
+}

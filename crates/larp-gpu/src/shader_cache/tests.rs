@@ -44,6 +44,8 @@ impl Drop for TempCacheDir {
     }
 }
 
+static EMPTY_SWITCHES: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+
 fn base_inputs() -> BuildKeyInputs<'static> {
     BuildKeyInputs {
         sources_digest: [0x42; 32],
@@ -55,7 +57,7 @@ fn base_inputs() -> BuildKeyInputs<'static> {
         host_float_bits: 0,
         loop_report: false,
         mesh_edge_flags: false,
-        extra_switches: &[],
+        extra_switches: &EMPTY_SWITCHES,
     }
 }
 
@@ -155,10 +157,18 @@ fn cached_files(root: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn build_key_does_not_depend_on_cargo_pkg_version_and_is_deterministic() {
-    let source = include_str!("../shader_cache.rs");
+    let src = include_str!("../shader_cache.rs");
     assert!(
-        !source.contains("CARGO_PKG_VERSION"),
+        !src.contains("CARGO_PKG_VERSION"),
         "shader_cache.rs must not reference CARGO_PKG_VERSION"
+    );
+    assert!(
+        !src.contains("option_env!"),
+        "shader_cache.rs must not reference option_env!"
+    );
+    assert!(
+        !src.contains("crate_version!"),
+        "shader_cache.rs must not reference crate_version!"
     );
 
     let inputs = BuildKeyInputs {
@@ -181,13 +191,11 @@ fn shader_cache_source_contains_no_inline_tests() {
 }
 
 #[test]
-fn unset_or_empty_future_opt_in_switches_preserve_build_digest() {
+fn unset_future_opt_in_switches_preserve_build_digest_while_present_empty_invalidates() {
     let base = base_inputs();
-    let (base_mesh, base_extra) = collect_extra_switches(larp_shader::SWITCHES, |_| None);
-    assert!(!base_mesh);
+    let base_extra = collect_extra_switches(larp_shader::SWITCHES, |_| None);
     assert!(base_extra.is_empty());
     let expected = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: base_mesh,
         extra_switches: &base_extra,
         ..base
     });
@@ -197,47 +205,53 @@ fn unset_or_empty_future_opt_in_switches_preserve_build_digest() {
         "LARP_MESH_EDGE_FLAGS",
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
+        "LARP_HOST_FLOAT",
         "LARP_FUTURE_OPT_IN_A",
         "LARP_FUTURE_OPT_IN_B",
     ];
 
-    let (unset_mesh, unset_extra) = collect_extra_switches(&extended_switches, |_| None);
-    assert!(!unset_mesh);
+    let unset_extra = collect_extra_switches(&extended_switches, |_| None);
     assert!(unset_extra.is_empty());
     assert_eq!(
         build_digest(&BuildKeyInputs {
-            mesh_edge_flags: unset_mesh,
             extra_switches: &unset_extra,
             ..base
         }),
         expected
     );
 
-    let (empty_mesh, empty_extra) =
-        collect_extra_switches(&extended_switches, |_| Some(OsString::new()));
-    assert!(!empty_mesh);
-    assert!(empty_extra.is_empty());
-    assert_eq!(
-        build_digest(&BuildKeyInputs {
-            mesh_edge_flags: empty_mesh,
-            extra_switches: &empty_extra,
+    // Present-empty `Some("")` must be retained (since `!= "0"` switches treat
+    // empty `""` as enabled) and must strictly differ from `None`, `Some("0")`,
+    // and `Some("1")`.
+    let single_switch = ["LARP_FUTURE_OPT_IN_A"];
+    let cases: Vec<(&str, [u8; 32])> = [
+        ("None", None),
+        ("Some(\"\")", Some("")),
+        ("Some(\"0\")", Some("0")),
+        ("Some(\"1\")", Some("1")),
+    ]
+    .into_iter()
+    .map(|(label, raw)| {
+        let extra = collect_extra_switches(&single_switch, |_| raw.map(OsString::from));
+        if raw.is_none() {
+            assert!(extra.is_empty());
+        } else {
+            assert_eq!(
+                extra.get("LARP_FUTURE_OPT_IN_A").map(Vec::as_slice),
+                raw.map(str::as_bytes)
+            );
+        }
+        let digest = build_digest(&BuildKeyInputs {
+            extra_switches: &extra,
             ..base
-        }),
-        expected
-    );
-
-    // Direct BuildKeyInputs with empty extra switch values must also omit them.
-    let direct_empty = [
-        ("LARP_FUTURE_OPT_IN_A", Vec::new()),
-        ("LARP_FUTURE_OPT_IN_B", Vec::new()),
-    ];
-    assert_eq!(
-        build_digest(&BuildKeyInputs {
-            extra_switches: &direct_empty,
-            ..base
-        }),
-        expected
-    );
+        });
+        if raw.is_none() {
+            assert_eq!(digest, expected);
+        }
+        (label, digest)
+    })
+    .collect();
+    assert_pairwise_distinct(&cases);
 }
 
 #[test]
@@ -246,12 +260,14 @@ fn switch_order_and_duplicates_preserve_build_digest() {
     let env_map = HashMap::from([
         ("LARP_FUTURE_ALPHA", OsString::from("on")),
         ("LARP_FUTURE_BETA", OsString::from("42")),
+        ("LARP_FUTURE_EMPTY", OsString::new()),
         ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
     ]);
 
     let order_one = [
         "LARP_FUTURE_BETA",
         "LARP_FUTURE_UNSET_X",
+        "LARP_FUTURE_EMPTY",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_FUTURE_ALPHA",
     ];
@@ -260,64 +276,67 @@ fn switch_order_and_duplicates_preserve_build_digest() {
         "LARP_FUTURE_ALPHA",
         "LARP_FUTURE_BETA",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_FUTURE_EMPTY",
         "LARP_FUTURE_UNSET_X",
     ];
     let with_dups = [
         "LARP_FUTURE_BETA",
         "LARP_FUTURE_ALPHA",
+        "LARP_FUTURE_EMPTY",
         "LARP_FUTURE_BETA",
         "LARP_MESH_EDGE_FLAGS",
         "LARP_FUTURE_ALPHA",
     ];
 
-    let (mesh_1, extra_1) = collect_extra_switches(&order_one, |k| env_map.get(k).cloned());
-    let (mesh_2, extra_2) = collect_extra_switches(&order_two, |k| env_map.get(k).cloned());
-    let (mesh_3, extra_3) = collect_extra_switches(&with_dups, |k| env_map.get(k).cloned());
+    let extra_1 = collect_extra_switches(&order_one, |k| env_map.get(k).cloned());
+    let extra_2 = collect_extra_switches(&order_two, |k| env_map.get(k).cloned());
+    let extra_3 = collect_extra_switches(&with_dups, |k| env_map.get(k).cloned());
+    assert_eq!(extra_1, extra_2);
+    assert_eq!(extra_1, extra_3);
 
     let digest_1 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: mesh_1,
+        mesh_edge_flags: true,
         extra_switches: &extra_1,
         ..base
     });
     let digest_2 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: mesh_2,
+        mesh_edge_flags: true,
         extra_switches: &extra_2,
         ..base
     });
     let digest_3 = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: mesh_3,
+        mesh_edge_flags: true,
         extra_switches: &extra_3,
         ..base
     });
     assert_eq!(digest_1, digest_2);
     assert_eq!(digest_1, digest_3);
 
-    // Direct BuildKeyInputs: unsorted and duplicated switch names resolve to
-    // the last non-empty value for each name.
-    let direct_dups_a = [
-        ("LARP_Z", b"old".to_vec()),
-        ("LARP_A", b"1".to_vec()),
-        ("LARP_Z", b"final".to_vec()),
-    ];
-    let direct_canonical = [("LARP_A", b"1".to_vec()), ("LARP_Z", b"final".to_vec())];
-    let direct_reversed = [("LARP_Z", b"final".to_vec()), ("LARP_A", b"1".to_vec())];
-    let canonical_digest = build_digest(&BuildKeyInputs {
-        extra_switches: &direct_canonical,
-        ..base
-    });
-    assert_eq!(
-        build_digest(&BuildKeyInputs {
-            extra_switches: &direct_dups_a,
-            ..base
-        }),
-        canonical_digest
+    // Duplicate names with changing lookups resolve deterministically to the
+    // final state (updating to a new value, updating to empty, or removing on
+    // `None`).
+    let mut seq = std::collections::VecDeque::from([
+        Some(OsString::from("old")),
+        Some(OsString::from("1")),
+        Some(OsString::from("stale")),
+        Some(OsString::from("final")),
+        None,
+    ]);
+    let resolved = collect_extra_switches(
+        &["LARP_Z", "LARP_A", "LARP_GONE", "LARP_Z", "LARP_GONE"],
+        |_| seq.pop_front().unwrap(),
     );
+    let canonical = BTreeMap::from([("LARP_A", b"1".to_vec()), ("LARP_Z", b"final".to_vec())]);
+    assert_eq!(resolved, canonical);
     assert_eq!(
         build_digest(&BuildKeyInputs {
-            extra_switches: &direct_reversed,
+            extra_switches: &resolved,
             ..base
         }),
-        canonical_digest
+        build_digest(&BuildKeyInputs {
+            extra_switches: &canonical,
+            ..base
+        })
     );
 }
 
@@ -326,37 +345,25 @@ fn canonical_switch_equivalences_preserve_build_digest() {
     let base = base_inputs();
     let baseline = build_digest(&base);
 
-    // LARP_MESH_EDGE_FLAGS evaluates to true ONLY for exact `"1"`.
-    for raw_mesh in [None, Some(""), Some("0"), Some("false"), Some(" 1 ")] {
-        let (mesh, extra) = collect_extra_switches(larp_shader::SWITCHES, |name| {
-            if name == "LARP_MESH_EDGE_FLAGS" {
-                raw_mesh.map(OsString::from)
-            } else {
-                None
-            }
-        });
-        assert!(!mesh, "raw value {raw_mesh:?} must evaluate to false");
-        assert!(extra.is_empty());
-        assert_eq!(
-            build_digest(&BuildKeyInputs {
-                mesh_edge_flags: mesh,
-                extra_switches: &extra,
-                ..base
-            }),
-            baseline
-        );
-    }
+    let typed_switches = [
+        "LARP_SHADER_LOOP_LIMIT",
+        "LARP_SHADER_OPT",
+        "LARP_LOOP_REPORT",
+        "LARP_MESH_EDGE_FLAGS",
+        "LARP_HOST_FLOAT",
+    ];
 
-    // Raw strings for LARP_SHADER_LOOP_LIMIT, LARP_SHADER_OPT, and
-    // LARP_LOOP_REPORT are ignored by collect_extra_switches in favor of the
-    // canonical typed fields on BuildKeyInputs, and unrelated LARP_* env vars
-    // not in SWITCHES are ignored completely.
+    // All 5 typed-accessor switches are skipped by collect_extra_switches in
+    // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
+    // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
         HashMap::new(),
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("1048576")),
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
+            ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
+            ("LARP_HOST_FLOAT", OsString::from("0")),
             ("LARP_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
@@ -364,22 +371,32 @@ fn canonical_switch_equivalences_preserve_build_digest() {
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("0x100000")),
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
+            ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
+            ("LARP_HOST_FLOAT", OsString::from("on")),
             ("LARP_GAME_DIR", OsString::from("C:\\Games")),
         ]),
+        HashMap::from([
+            ("LARP_SHADER_LOOP_LIMIT", OsString::new()),
+            ("LARP_SHADER_OPT", OsString::new()),
+            ("LARP_LOOP_REPORT", OsString::new()),
+            ("LARP_MESH_EDGE_FLAGS", OsString::new()),
+            ("LARP_HOST_FLOAT", OsString::new()),
+        ]),
     ] {
-        let (mesh, extra) =
-            collect_extra_switches(larp_shader::SWITCHES, |name| raw_env.get(name).cloned());
-        assert!(!mesh);
-        assert!(extra.is_empty());
-        assert_eq!(
-            build_digest(&BuildKeyInputs {
-                host_float_bits: 0,
-                mesh_edge_flags: mesh,
-                extra_switches: &extra,
-                ..base
-            }),
-            baseline
-        );
+        for names in [&typed_switches[..], larp_shader::SWITCHES] {
+            let extra = collect_extra_switches(names, |name| raw_env.get(name).cloned());
+            assert!(
+                extra.is_empty(),
+                "typed switches must be skipped: got {extra:?}"
+            );
+            assert_eq!(
+                build_digest(&BuildKeyInputs {
+                    extra_switches: &extra,
+                    ..base
+                }),
+                baseline
+            );
+        }
     }
 }
 
@@ -478,7 +495,7 @@ fn per_hash_rule_change_invalidates_only_affected_container() {
 }
 
 #[test]
-fn shared_cache_when_diagnostics_flag_false_and_warm_reopen_hits_disk() {
+fn cold_then_warm_reopen_hits_disk() {
     let _guard = lock_cached();
     let dir = TempCacheDir::new();
     let build_key = build_digest(&base_inputs());
@@ -616,40 +633,26 @@ fn every_build_key_dimension_independently_invalidates() {
         base_digest
     );
 
-    let (mesh_on, extra_on) = collect_extra_switches(larp_shader::SWITCHES, |name| {
-        (name == "LARP_MESH_EDGE_FLAGS").then(|| OsString::from("1"))
-    });
-    let (mesh_zero, extra_zero) = collect_extra_switches(larp_shader::SWITCHES, |name| {
-        (name == "LARP_MESH_EDGE_FLAGS").then(|| OsString::from("0"))
-    });
-    assert!(mesh_on);
-    assert!(!mesh_zero);
-    let mesh_on_digest = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: mesh_on,
-        extra_switches: &extra_on,
-        ..base
-    });
-    let mesh_zero_digest = build_digest(&BuildKeyInputs {
-        mesh_edge_flags: mesh_zero,
-        extra_switches: &extra_zero,
-        ..base
-    });
-    assert_eq!(mesh_zero_digest, base_digest);
-    assert_ne!(mesh_on_digest, base_digest);
+    assert_ne!(
+        build_digest(&BuildKeyInputs {
+            mesh_edge_flags: true,
+            ..base
+        }),
+        base_digest
+    );
 
     let future_names = ["LARP_FUTURE_MODE"];
     let future_cases: Vec<(&str, [u8; 32])> = [
         ("None", None),
+        ("empty", Some("")),
         ("0", Some("0")),
         ("1", Some("1")),
         ("2", Some("2")),
     ]
     .into_iter()
     .map(|(label, val)| {
-        let (mesh, extra) =
-            collect_extra_switches(&future_names, |_| val.map(OsString::from));
+        let extra = collect_extra_switches(&future_names, |_| val.map(OsString::from));
         let digest = build_digest(&BuildKeyInputs {
-            mesh_edge_flags: mesh,
             extra_switches: &extra,
             ..base
         });
@@ -660,19 +663,168 @@ fn every_build_key_dimension_independently_invalidates() {
 }
 
 #[test]
+fn settings_digest_tracks_every_setting_without_sources_digest() {
+    let base = base_inputs();
+    let base_settings = settings_digest_from(&base.settings());
+    assert_ne!(base_settings, build_digest(&base));
+    assert_eq!(settings_digest(), settings_digest());
+
+    // Changing only `sources_digest` in `BuildKeyInputs` flips `build_digest`
+    // while preserving `settings_digest_from` byte-identically.
+    let mut alt_sources = base.sources_digest;
+    alt_sources[0] ^= 0xff;
+    let with_alt_sources = BuildKeyInputs {
+        sources_digest: alt_sources,
+        ..base
+    };
+    assert_ne!(build_digest(&with_alt_sources), build_digest(&base));
+    assert_eq!(
+        settings_digest_from(&with_alt_sources.settings()),
+        base_settings
+    );
+
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                loop_limit: 4096,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                view_heap_limit: base.view_heap_limit + 1,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                view_title_limit: base.view_title_limit + 1,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                host_uses_wave32: !base.host_uses_wave32,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                shader_opt: 0,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+
+    let float_bit_cases: Vec<(String, [u8; 32])> = [0u32, 1, 2, 4, 7]
+        .into_iter()
+        .map(|bits| {
+            (
+                format!("host_float_bits={bits}"),
+                settings_digest_from(
+                    &BuildKeyInputs {
+                        host_float_bits: bits,
+                        ..base
+                    }
+                    .settings(),
+                ),
+            )
+        })
+        .collect();
+    let float_bit_refs: Vec<(&str, [u8; 32])> = float_bit_cases
+        .iter()
+        .map(|(label, digest)| (label.as_str(), *digest))
+        .collect();
+    assert_pairwise_distinct(&float_bit_refs);
+
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                loop_report: true,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+    assert_ne!(
+        settings_digest_from(
+            &BuildKeyInputs {
+                mesh_edge_flags: true,
+                ..base
+            }
+            .settings()
+        ),
+        base_settings
+    );
+
+    let future_names = ["LARP_FUTURE_MODE"];
+    let switch_cases: Vec<(&str, [u8; 32])> = [
+        ("None", None),
+        ("Some(\"\")", Some("")),
+        ("Some(\"0\")", Some("0")),
+        ("Some(\"1\")", Some("1")),
+    ]
+    .into_iter()
+    .map(|(label, val)| {
+        let extra = collect_extra_switches(&future_names, |_| val.map(OsString::from));
+        let digest = settings_digest_from(
+            &BuildKeyInputs {
+                extra_switches: &extra,
+                ..base
+            }
+            .settings(),
+        );
+        if val.is_none() {
+            assert_eq!(digest, base_settings);
+        }
+        (label, digest)
+    })
+    .collect();
+    assert_pairwise_distinct(&switch_cases);
+}
+
+#[test]
 fn switch_and_option_framing_prevents_domain_or_boundary_collisions() {
     let base = base_inputs();
 
-    let sw_a_bc = [("A", b"B=C".to_vec())];
-    let sw_ab_c = [("A=B", b"C".to_vec())];
-    let sw_two = [("A", b"B".to_vec()), ("C", b"1".to_vec())];
-    let sw_nul = [("A", b"B\0C=1".to_vec())];
+    let sw_empty = BTreeMap::from([("A", Vec::new())]);
+    let sw_a_bc = BTreeMap::from([("A", b"B=C".to_vec())]);
+    let sw_ab_c = BTreeMap::from([("A=B", b"C".to_vec())]);
+    let sw_two = BTreeMap::from([("A", b"B".to_vec()), ("C", b"1".to_vec())]);
+    let sw_nul = BTreeMap::from([("A", b"B\0C=1".to_vec())]);
 
-    let sw_fake_loop_report = [("loop_report", vec![1])];
-    let sw_fake_mesh = [("mesh_edge_flags", vec![1])];
-    let sw_fake_float_bits = [("host_float_bits", 1u32.to_le_bytes().to_vec())];
+    let sw_fake_loop_report = BTreeMap::from([("loop_report", vec![1])]);
+    let sw_fake_mesh = BTreeMap::from([("mesh_edge_flags", vec![1])]);
+    let sw_fake_float_bits = BTreeMap::from([("host_float_bits", 1u32.to_le_bytes().to_vec())]);
 
     let cases = [
+        ("baseline (no extra switches)", build_digest(&base)),
+        (
+            "switch A -> empty",
+            build_digest(&BuildKeyInputs {
+                extra_switches: &sw_empty,
+                ..base
+            }),
+        ),
         (
             "switch A -> B=C",
             build_digest(&BuildKeyInputs {
@@ -779,6 +931,27 @@ fn cached_isolates_all_per_entry_dimensions_on_disk() {
     .expect("populate base entry");
     assert_eq!(got_base, base_shader);
     assert_eq!(base_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(cached_files(&dir.0).len(), 1);
+
+    // Two calls with `diagnostics: false` (e.g. non-diagnostics and diagnostics
+    // builds translating a container whose output does not differ by
+    // diagnostics) must share the exact same on-disk entry.
+    let reopened = Cache::open(&dir.0).expect("reopen cache");
+    let (hits_before, misses_before) = counts();
+    let shared_non_diag = cached(
+        &reopened,
+        base_id,
+        &base_build,
+        base_wave32,
+        false,
+        &base_rules,
+        &base_container,
+        |_| panic!("second `diagnostics: false` lookup must hit shared on-disk entry"),
+    )
+    .expect("shared `diagnostics: false` warm hit");
+    assert_eq!(shared_non_diag, base_shader);
+    assert_eq!(counts(), (hits_before + 1, misses_before));
+    assert_eq!(cached_files(&dir.0).len(), 1);
 
     let mut alt_build = base_build;
     alt_build[0] ^= 1;
