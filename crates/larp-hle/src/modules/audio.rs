@@ -90,11 +90,50 @@ impl Drop for HeapBlock {
     }
 }
 
+/// A [`HeapView`]'s hold on its block. When a concurrent `ApuFree` has
+/// already taken the block out of the heap, the view's pin can be the last
+/// one, and its holder is often the XMA decoder: dropping it there would run
+/// `VirtualUnlock` and `dealloc` on the real-time thread. So the last pin
+/// does not free the block: [`Arc::into_inner`] tells, without a race,
+/// whether this was the last one, and that block is put on [`RETIRED`], which
+/// the title's next `heap_alloc` or `heap_free` frees.
+struct BlockPin(Option<Arc<HeapBlock>>);
+
+impl BlockPin {
+    #[cfg(test)]
+    fn arc(&self) -> &Arc<HeapBlock> {
+        self.0
+            .as_ref()
+            .expect("a pin holds its block until dropped")
+    }
+}
+
+impl Drop for BlockPin {
+    fn drop(&mut self) {
+        if let Some(block) = self.0.take().and_then(Arc::into_inner) {
+            lock(&RETIRED).push(block);
+        }
+    }
+}
+
+/// Blocks whose last pin was a [`HeapView`]'s, freed on a title thread by
+/// [`free_retired`].
+static RETIRED: Mutex<Vec<HeapBlock>> = Mutex::new(Vec::new());
+
+/// Frees the blocks whose last pin a view dropped. Called by `heap_alloc` and
+/// `heap_free` (title threads), outside `HEAP`; the blocks are dropped
+/// after `RETIRED`'s lock is let go, so a pin dropping meanwhile never waits
+/// on an unlock or a `dealloc`.
+fn free_retired() {
+    let retired = std::mem::take(&mut *lock(&RETIRED));
+    drop(retired);
+}
+
 /// A bounds-checked slice inside a live APU heap block, pinning the host
 /// allocation alive via `Arc<HeapBlock>` so a concurrent `ApuFree` cannot
 /// deallocate memory out from under an in-flight XMA decode or notification.
 struct HeapView {
-    _block: Arc<HeapBlock>,
+    _block: BlockPin,
     ptr: *mut u8,
     len: usize,
 }
@@ -227,6 +266,7 @@ impl HeapRefusal {
 
 /// Zeroed host memory and its device address.
 fn heap_alloc(size: usize, align: usize, non_cached: bool) -> Result<(*mut u8, u32), HeapRefusal> {
+    free_retired();
     let fit = {
         let mut heap = heap_write();
         Layout::from_size_align(size.max(1), align.max(16))
@@ -287,8 +327,10 @@ fn heap_free(ptr: *mut u8) {
         block
     };
     // Dropping `block` outside `HEAP` unlocks/deallocates immediately when no
-    // `HeapView` pins it, or defers until the last in-flight view drops.
+    // `HeapView` pins it. Otherwise the last view's pin puts it on `RETIRED`,
+    // freed here or in `heap_alloc` the next time, never on the view's thread.
     drop(block);
+    free_retired();
 }
 
 
@@ -463,7 +505,7 @@ fn heap_view(apu: u32, len: usize) -> Option<HeapView> {
     let block = heap.blocks.get(&host)?;
     let offset = (apu - start) as usize;
     heap_range_fits(block.size, offset, len).then(|| HeapView {
-        _block: Arc::clone(block),
+        _block: BlockPin(Some(Arc::clone(block))),
         ptr: (host + offset) as *mut u8,
         len,
     })
@@ -2764,13 +2806,13 @@ mod tests {
         assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
         let mut view = heap_view(apu, 256).expect("live view");
         view.as_mut_slice().fill(0x5A);
-        assert_eq!(Arc::strong_count(&view._block), 2);
+        assert_eq!(Arc::strong_count(view._block.arc()), 2);
 
         // Free removes the block from the heap tables immediately, but the
         // pinned `HeapView` keeps the host allocation alive until drop.
         ApuFree(ptr);
         assert!(heap_view(apu, 256).is_none());
-        assert_eq!(Arc::strong_count(&view._block), 1);
+        assert_eq!(Arc::strong_count(view._block.arc()), 1);
         assert!(view.as_slice().iter().all(|&b| b == 0x5A));
         view.as_mut_slice()[0] = 0xA5;
         assert_eq!(view.as_slice()[0], 0xA5);
@@ -2789,9 +2831,40 @@ mod tests {
         block.as_mut_slice().fill(0x3C);
         ApuFree(ptr);
         // The narrowed view still holds the block after the free.
-        assert_eq!(Arc::strong_count(&block._block), 1);
+        assert_eq!(Arc::strong_count(block._block.arc()), 1);
         assert!(block.as_slice().iter().all(|&b| b == 0x3C));
         drop(block);
+    }
+
+    #[test]
+    fn last_pin_dropped_by_a_view_retires_the_block_for_a_title_thread() {
+        let _serial = lock(&CONTEXT_TESTS);
+        free_retired();
+        let retired_at =
+            |ptr: *mut c_void| lock(&RETIRED).iter().any(|b| b.ptr == ptr.cast::<u8>());
+
+        // A view outlives `ApuFree`; its drop on another thread (as the
+        // decoder's would) is the last pin: the block is retired, not freed there.
+        let (mut ptr, mut apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut ptr, &mut apu, 256, 64, 1), S_OK);
+        let view = heap_view(apu, 256).expect("live view");
+        ApuFree(ptr);
+        assert!(!retired_at(ptr), "the view still pins it");
+        let pin = view._block;
+        std::thread::spawn(move || drop(pin)).join().unwrap();
+        assert!(retired_at(ptr), "the view's thread must not free the block");
+
+        // The title's next allocation frees it.
+        let (mut other, mut other_apu) = (std::ptr::null_mut(), 0);
+        assert_eq!(ApuAlloc(&mut other, &mut other_apu, 64, 64, 1), S_OK);
+        assert!(lock(&RETIRED).is_empty());
+
+        // A view that is not the last pin retires nothing: `ApuFree` frees.
+        let view = heap_view(other_apu, 64).expect("live view");
+        drop(view);
+        assert!(lock(&RETIRED).is_empty());
+        ApuFree(other);
+        assert!(lock(&RETIRED).is_empty());
     }
 
     #[test]
