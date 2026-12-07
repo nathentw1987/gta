@@ -8332,26 +8332,112 @@ mod lasts_tests {
             bind_before_ns / bind_after_ns.max(1.0),
         );
 
-        // 2) Single-pass record_from_words decode throughput.
+        // 2) Isolated single-pass `record_from_words` A/B comparator (before: `stand()` read
+        //    the 32-byte slot once, then `bytes_word` and `list_entry` each called
+        //    `staged_record(handle)`; after: one 32-byte slot read + `record_from_words`).
         const DECODES: u64 = 2_000_000;
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
         let tag = u32::from_le_bytes(*b"vVIE");
+        let slot = Box::new(AlignedSlot([tag, 7, 42, 1, 2, 3, 4, 5]));
+        let handle = &raw const slot.0 as u64;
+
+        let t_dec_before = Instant::now();
+        let mut before_ok = 0u64;
+        for _ in 0..DECODES {
+            let _raw: [u32; 8] = crate::descriptor::read_record::<8>(black_box(handle));
+            let _bw = crate::descriptor::staged_record(black_box(handle));
+            if let Some(rec) = crate::descriptor::staged_record(black_box(handle)) {
+                before_ok = before_ok.wrapping_add(u64::from(rec.i));
+            }
+        }
+        let dec_before_ns = t_dec_before.elapsed().as_nanos() as f64;
+        black_box(before_ok);
+
+        let t_dec_after = Instant::now();
+        let mut after_ok = 0u64;
+        for _ in 0..DECODES {
+            let raw: [u32; 8] = crate::descriptor::read_record::<8>(black_box(handle));
+            // SAFETY: `[u32; 8]` is 32 bytes matching `[u64; 4]`.
+            let words: [u64; 4] = unsafe { std::mem::transmute(raw) };
+            if let Some(crate::descriptor::DecodedRecord::Staged(rec)) = crate::descriptor::record_from_words(words) {
+                after_ok = after_ok.wrapping_add(u64::from(rec.i));
+            }
+        }
+        let dec_after_ns = t_dec_after.elapsed().as_nanos() as f64;
+        black_box(after_ok);
+
+        let td = Instant::now();
         let w0 = u64::from(tag) | (7u64 << 32);
         let words = [w0, 42u64, 0u64, 0u64];
-        let td = Instant::now();
-        let mut ok = 0u64;
+        let mut pure_ok = 0u64;
         for i in 0..DECODES {
             let mut w = words;
             w[0] ^= (i & 0) as u64;
             if crate::descriptor::record_from_words(black_box(w)).is_some() {
-                ok += 1;
+                pure_ok += 1;
             }
         }
-        let dec_ns = td.elapsed().as_nanos() as f64;
-        black_box(ok);
+        let pure_dec_ns = td.elapsed().as_nanos() as f64;
+        black_box(pure_ok);
+
         println!(
-            "record_from_words ({DECODES} iters): {:.2} ms ({:.2} ns/decode)",
-            dec_ns / 1e6,
-            dec_ns / DECODES as f64,
+            "record_from_words ({DECODES} iters): multi_read_before={:.2} ms ({:.2} ns/entry), single_pass_after={:.2} ms ({:.2} ns/entry, {:.2}x), pure_decode={:.2} ms ({:.2} ns/decode)",
+            dec_before_ns / 1e6,
+            dec_before_ns / DECODES as f64,
+            dec_after_ns / 1e6,
+            dec_after_ns / DECODES as f64,
+            dec_before_ns / dec_after_ns.max(1.0),
+            pure_dec_ns / 1e6,
+            pure_dec_ns / DECODES as f64,
+        );
+
+        // 3) Per-State `BuiltPool` & zero-sentinel record retained-byte comparator.
+        const TABLES: usize = 64;
+        let old_record_vec_bytes_1024 = 1024usize * std::mem::size_of::<Option<[u64; 4]>>();
+        let new_record_vec_bytes_1024 = 1024usize * std::mem::size_of::<[u64; 4]>();
+        let mut unbudgeted_items: Vec<Box<Built>> = Vec::new();
+        let mut pool = BuiltPool::default();
+        for _ in 0..TABLES {
+            let mut old_b = Box::new(Built::default());
+            old_b.entries.reserve(1024);
+            old_b.words.reserve(1024);
+            old_b.records.reserve(128);
+            old_b.before.reserve(1024);
+            old_b.owing.reserve(512);
+            old_b.at.reserve(2048);
+            old_b.found.reserve(512);
+            old_b.bytes.reserve(512);
+            old_b.before_bytes.reserve(512);
+            old_b.reuse();
+            if unbudgeted_items.len() < BUILT_POOL_MOST {
+                unbudgeted_items.push(old_b);
+            }
+
+            let mut new_b = Box::new(Built::default());
+            new_b.entries.reserve(1024);
+            new_b.words.reserve(1024);
+            new_b.records.reserve(128);
+            new_b.before.reserve(1024);
+            new_b.owing.reserve(512);
+            new_b.at.reserve(2048);
+            new_b.found.reserve(512);
+            new_b.bytes.reserve(512);
+            new_b.before_bytes.reserve(512);
+            pool.recycle(new_b);
+        }
+        let unbudgeted_bytes: usize = unbudgeted_items.iter().map(|b| b.retained_bytes()).sum();
+        println!(
+            "built_pool_retained_bytes ({TABLES} recycled max-vec tables, per State): record_1024_before={} B record_1024_after={} B (-{} B/table) | pool_unbudgeted_{}={} B pool_budgeted={} B (len={}/{}, cap={} B)",
+            old_record_vec_bytes_1024,
+            new_record_vec_bytes_1024,
+            old_record_vec_bytes_1024 - new_record_vec_bytes_1024,
+            BUILT_POOL_MOST,
+            unbudgeted_bytes,
+            pool.bytes(),
+            pool.len(),
+            BUILT_POOL_MOST,
+            BUILT_POOL_BUDGET_BYTES,
         );
     }
 }
