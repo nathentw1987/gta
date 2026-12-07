@@ -576,6 +576,22 @@ fn emit_forms(
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && host_uses_wave32() {
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
+        // `LARP_SHADER_NV_WAVE64=1`: before every other form, the program as the console runs
+        // it, its skips kept, the branches around its cross-lane code the console wave's and the
+        // two host waves exchanging there ([`widen`] on `p` itself, as `Rule::WaveWide` /
+        // `WaveWideMade` do for named programs). Not on a form with skips left out: there a
+        // host wave with no lane in EXEC can enter a loop only a lane in EXEC leaves, with its
+        // group barriers inside (the card losses `by_hash::Rule::WaveWideMade` names).
+        if crate::nv_wave64() {
+            let again = widen(c, native, p, false, None);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+            let again = lower::with_made(|| widen(c, native, p, false, None));
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
