@@ -80,6 +80,10 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// IR blocks of the group barriers the lowering made (`Lower::meets`), and whether each
+    /// host wave was lowered as a wave of its own: for `super::barrier_loops`.
+    pub meets: Vec<usize>,
+    pub local_waves: bool,
 }
 
 pub(crate) struct Parts<'a> {
@@ -2428,6 +2432,11 @@ pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
+/// Whether the lowering in progress is the lane-pairs form ([`with_lane_pairs`]).
+pub(super) fn in_lane_pairs() -> bool {
+    LANE_PAIRS.get()
+}
+
 /// Whether an instruction of this name samples with implicit derivatives, which the console
 /// takes from the lanes of a quad (in a compute program: [`Lower::quad_lanes`]).
 fn implicit_derivatives(name: &str) -> bool {
@@ -3832,6 +3841,8 @@ impl<'a> Lower<'a> {
             #[cfg(all(test, windows))]
             typed_buffer_accesses,
             wave_size,
+            meets: std::mem::take(&mut self.meets),
+            local_waves: self.local,
             cmp_samplers,
             root_cbvs,
             root_srvs,
