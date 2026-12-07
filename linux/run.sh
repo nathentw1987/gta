@@ -9,6 +9,12 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+# launch.ini holds the LARP_* tuning switches, each explained in the file. A
+# copy next to linux.env (the user's) wins over the one shipped in linux/;
+# linux.env and the environment win over both.
+larp_config_dir="$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")"
+larp_load_launch_ini "$larp_config_dir/launch.ini" "$SCRIPT_DIR/launch.ini"
+
 DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
@@ -31,6 +37,9 @@ Options:
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
+
+Settings: edit linux/launch.ini (or ~/.config/larp/launch.ini, which survives
+package updates) for the LARP_* switches. Every switch is explained there.
 EOF
 }
 
@@ -294,6 +303,11 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
+LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
+LARP_QUAD_VARIANT_WAIT:       ${LARP_QUAD_VARIANT_WAIT:-}
+LARP_PIPELINE_WAIT_MS:        ${LARP_PIPELINE_WAIT_MS:-}
+LARP_KEEP_WORLD_LOAD:         ${LARP_KEEP_WORLD_LOAD:-}
+LARP_GUARD_HOT:               ${LARP_GUARD_HOT:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN

@@ -108,6 +108,55 @@ larp_load_config() {
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
+# Exports the `LARP_*` switches from launch.ini files: `key = value` lines,
+# `;` starts a comment, spaces around the `=` and at the ends of the value are
+# not part of it, and a file copied from a Windows install keeps its CRLF line
+# ends. Values already set in the environment, or by linux.env, win; the files
+# are read in the order given, so a key set by an earlier file wins over a
+# later one. This is a parser, not `source`: the file cannot run code.
+larp_load_launch_ini() {
+  local file line key value n
+  local -A chosen=()
+  for file in "$@"; do
+    [[ -f "$file" ]] || continue
+    local -A vals=()
+    n=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      n=$((n + 1))
+      line="${line%$'\r'}"
+      line="${line#"${line%%[![:space:]]*}"}"
+      case "$line" in
+        ''|';'*) continue ;;
+      esac
+      line="${line%%;*}"
+      line="${line%"${line##*[![:space:]]}"}"
+      if [[ "$line" != *=* ]]; then
+        printf 'warning: %s:%s: expected `key = value`, not "%s"; ignored.\n' \
+          "$file" "$n" "$line" >&2
+        continue
+      fi
+      key="${line%%=*}"
+      value="${line#*=}"
+      key="${key%"${key##*[![:space:]]}"}"
+      value="${value#"${value%%[![:space:]]*}"}"
+      value="${value%"${value##*[![:space:]]}"}"
+      if [[ ! "$key" =~ ^LARP_[A-Z0-9_]+$ ]]; then
+        printf 'warning: %s:%s: "%s" is not a LARP_* switch; ignored.\n' \
+          "$file" "$n" "$key" >&2
+        continue
+      fi
+      vals["$key"]="$value"
+    done < "$file"
+    for key in "${!vals[@]}"; do
+      [[ -n "${chosen[$key]:-}" ]] && continue
+      chosen["$key"]=1
+      # An explicit value from the environment or linux.env wins over the file.
+      [[ -v "$key" ]] && continue
+      export "$key=${vals[$key]}"
+    done
+  done
+}
+
 larp_find_proton() {
   if [[ -n "${PROTONPATH:-}" ]]; then
     if [[ -f "$PROTONPATH/proton" ]]; then

@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Tests larp_load_launch_ini (linux/common.sh), the reader run.sh takes the
+# LARP_* switches from launch.ini with. Needs no title, no Proton and no
+# network.
+#
+#   ./linux/tests/launch-ini.sh
+#
+# No `set -e`: a failed assertion must not stop the ones after it.
+set -uo pipefail
+
+TESTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+COMMON_SH="$TESTS_DIR/../common.sh"
+
+WORK="$(cd "$(mktemp -d)" && pwd -P)"
+trap 'rm -rf "$WORK"' EXIT
+
+# shellcheck source=/dev/null
+source "$COMMON_SH"
+
+FAILED=0
+
+fail() {
+  printf 'FAIL: %s\n' "$1" >&2
+  FAILED=1
+}
+
+assert_eq() {
+  local what="$1" expected="$2" actual="$3"
+  if [[ "$expected" == "$actual" ]]; then
+    printf 'ok: %s\n' "$what"
+  else
+    fail "$what"
+    printf '  expected: %s\n  actual:   %s\n' "$expected" "$actual" >&2
+  fi
+}
+
+# The value larp_load_launch_ini leaves in $key for the given files, with the
+# caller's own value for that key out of the way so the file is what is read.
+value_of() {
+  local key="$1"
+  shift
+  (
+    unset "$key"
+    larp_load_launch_ini "$@" 2>/dev/null
+    if [[ -v "$key" ]]; then
+      printf '%s' "${!key}"
+    else
+      printf '<unset>'
+    fi
+  )
+}
+
+# The package's own launch.ini, as the launchers ship it: every switch is
+# commented out, and the ones a user turns on keep the spacing and comments
+# around them.
+cat > "$WORK/launch.ini" <<'EOF'
+; Linux launch settings for larp: read by linux/run.sh at each launch.
+
+; The cheapest large win on a card short of GPU time.
+; LARP_UPSCALER_SCALE = performance
+
+; Streamed textures one or two levels coarser than the title asks for.
+LARP_TEXTURE_DETAIL = 1 level down
+
+; A switch that has a comment after it.
+LARP_FRAME_RATE = 40 ; the menu's 40, not 60
+
+; A switch that is on, and one left empty on purpose.
+LARP_NO_TEARING = 1
+LARP_DISPLAY_MODE =
+EOF
+
+assert_eq "a commented-out switch stays unset" "<unset>" \
+  "$(value_of LARP_UPSCALER_SCALE "$WORK/launch.ini")"
+assert_eq "spaces around the =" "1 level down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/launch.ini")"
+assert_eq "a comment after the value" "40" \
+  "$(value_of LARP_FRAME_RATE "$WORK/launch.ini")"
+assert_eq "a switch that is on" "1" \
+  "$(value_of LARP_NO_TEARING "$WORK/launch.ini")"
+assert_eq "a switch left empty is empty, not unset" "" \
+  "$(value_of LARP_DISPLAY_MODE "$WORK/launch.ini")"
+
+# The last line without a newline is still read.
+printf 'LARP_GUARD_HOT = 40' > "$WORK/last.ini"
+assert_eq "last line without a newline" "40" \
+  "$(value_of LARP_GUARD_HOT "$WORK/last.ini")"
+
+# A file copied from a Windows install keeps its CRLF line ends.
+printf 'LARP_FRAME_RATE = 60\r\nLARP_TEXTURE_DETAIL = 2 levels down\r\n' > "$WORK/crlf.ini"
+assert_eq "CRLF: first key" "60" \
+  "$(value_of LARP_FRAME_RATE "$WORK/crlf.ini")"
+assert_eq "CRLF: second key" "2 levels down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/crlf.ini")"
+
+# A key named twice in one file: the later line wins, as in the other ini
+# files here.
+printf 'LARP_UPSCALER = dlss\nLARP_UPSCALER = fsr\n' > "$WORK/twice.ini"
+assert_eq "a key named twice: the last wins" "fsr" \
+  "$(value_of LARP_UPSCALER "$WORK/twice.ini")"
+
+# The files are read in the order given: the user's copy wins over the
+# package's.
+printf 'LARP_UPSCALER = fsr\n' > "$WORK/user.ini"
+printf 'LARP_UPSCALER = dlss\n' > "$WORK/package.ini"
+assert_eq "the earlier file wins" "fsr" \
+  "$(value_of LARP_UPSCALER "$WORK/user.ini" "$WORK/package.ini")"
+
+# A value from the environment (or linux.env) wins over the file, even when
+# the file names it.
+assert_eq "the environment wins over the file" "dlss" \
+  "$(
+    LARP_UPSCALER=dlss
+    export LARP_UPSCALER
+    larp_load_launch_ini "$WORK/package.ini" 2>/dev/null
+    printf '%s' "$LARP_UPSCALER"
+  )"
+
+# A file that is not there is not an error.
+assert_eq "a missing file is skipped" "<unset>" \
+  "$(value_of LARP_UPSCALER "$WORK/not-there.ini")"
+
+# A key that is not a LARP_* switch, and a line without an `=`, are named in a
+# warning and skipped rather than exported.
+cat > "$WORK/typo.ini" <<'EOF'
+frame_rate = 60
+LARP_FRAME_RATE 60
+LARP_TEXTURE_DETAIL = 1 level down
+EOF
+warnings="$(larp_load_launch_ini "$WORK/typo.ini" 2>&1 >/dev/null)"
+assert_eq "a non-LARP key is skipped" "<unset>" \
+  "$(value_of frame_rate "$WORK/typo.ini")"
+assert_eq "the good line after a typo is still read" "1 level down" \
+  "$(value_of LARP_TEXTURE_DETAIL "$WORK/typo.ini")"
+case "$warnings" in
+  *'is not a LARP_* switch'*) printf 'ok: a non-LARP key warns\n' ;;
+  *) fail "a non-LARP key warns"; printf '  stderr: %s\n' "$warnings" >&2 ;;
+esac
+case "$warnings" in
+  *'expected `key = value`'*) printf 'ok: a line without = warns\n' ;;
+  *) fail "a line without = warns"; printf '  stderr: %s\n' "$warnings" >&2 ;;
+esac
+
+# The package's launch.ini must stay a file of commented-out defaults: an
+# untouched copy changes nothing.
+package_ini="$TESTS_DIR/../launch.ini"
+if [[ -f "$package_ini" ]]; then
+  assert_eq "the shipped launch.ini sets nothing by itself" "<unset>" \
+    "$(value_of LARP_TEXTURE_DETAIL "$package_ini")"
+else
+  fail "the shipped linux/launch.ini is there"
+fi
+
+if [[ "$FAILED" -eq 0 ]]; then
+  printf 'All launch.ini tests passed.\n'
+fi
+exit "$FAILED"
