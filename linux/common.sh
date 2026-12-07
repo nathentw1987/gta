@@ -41,73 +41,6 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
-# Sources linux.env (variables already set in the environment keep their
-# values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
-# unset. One function, so that a `declare` in linux.env reaches the defaults.
-larp_load_dirs() {
-  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
-  local -a saved_names=()
-  local -A saved_vals=()
-  local var
-
-  # Preserve caller-provided environment overrides when sourcing linux.env defaults.
-  while IFS= read -r var; do
-    [[ -n "$var" ]] || continue
-    if [[ -n "${!var+x}" ]]; then
-      saved_names+=("$var")
-      saved_vals["$var"]="${!var}"
-    fi
-  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
-
-  if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
-    local allexport_was=0
-    [[ $- == *a* ]] && allexport_was=1
-    set -a
-    # shellcheck source=/dev/null
-    source "$cfg"
-    if [[ "$allexport_was" -eq 0 ]]; then
-      set +a
-    fi
-  fi
-
-  for var in "${saved_names[@]}"; do
-    export "$var=${saved_vals[$var]}"
-  done
-
-  if [[ -n "${LARP_HOME:-}" ]]; then
-    LARP_LINUX_DATA="${LARP_LINUX_DATA:-$LARP_HOME}"
-    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-$LARP_HOME/cache}"
-  else
-    LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
-    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}"
-  fi
-}
-
-larp_load_config() {
-  local repo_root="$1"
-  larp_load_dirs
-
-  if larp_is_inside_repo "$LARP_LINUX_DATA" "$repo_root"; then
-    printf 'error: LARP_LINUX_DATA (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$LARP_LINUX_DATA" "$repo_root" >&2
-    return 1
-  fi
-  if larp_is_inside_repo "$LARP_LINUX_CACHE" "$repo_root"; then
-    printf 'error: LARP_LINUX_CACHE (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$LARP_LINUX_CACHE" "$repo_root" >&2
-    return 1
-  fi
-
-  export WINEPREFIX="${WINEPREFIX:-$LARP_LINUX_DATA/pfx}"
-  if larp_is_inside_repo "$WINEPREFIX" "$repo_root"; then
-    printf 'error: WINEPREFIX (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$WINEPREFIX" "$repo_root" >&2
-    return 1
-  fi
-
-  export LARP_LINUX_DATA
-  export LARP_LINUX_CACHE
-  export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
-  export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
-}
-
 # The switches launch.ini may set: the tuning knobs docs/environment-variables.md
 # describes and linux/launch.ini explains. Loader and path variables are
 # deliberately not here: `LARP_SDL_PATH` reaches `LoadLibraryW`,
@@ -216,6 +149,73 @@ larp_load_launch_ini() {
       export "$key=${vals[$key]}"
     done
   done
+}
+
+# Sources linux.env (variables already set in the environment keep their
+# values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
+# unset. One function, so that a `declare` in linux.env reaches the defaults.
+larp_load_dirs() {
+  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  local -a saved_names=()
+  local -A saved_vals=()
+  local var
+
+  # Preserve caller-provided environment overrides when sourcing linux.env defaults.
+  while IFS= read -r var; do
+    [[ -n "$var" ]] || continue
+    if [[ -n "${!var+x}" ]]; then
+      saved_names+=("$var")
+      saved_vals["$var"]="${!var}"
+    fi
+  done < <(compgen -e LARP_ || true; printf '%s\n' WINEPREFIX PROTONPATH GAMEID VKD3D_CONFIG RADV_EXPERIMENTAL)
+
+  if [[ -f "$cfg" && "$cfg" != "/dev/null" ]]; then
+    local allexport_was=0
+    [[ $- == *a* ]] && allexport_was=1
+    set -a
+    # shellcheck source=/dev/null
+    source "$cfg"
+    if [[ "$allexport_was" -eq 0 ]]; then
+      set +a
+    fi
+  fi
+
+  for var in "${saved_names[@]}"; do
+    export "$var=${saved_vals[$var]}"
+  done
+
+  if [[ -n "${LARP_HOME:-}" ]]; then
+    LARP_LINUX_DATA="${LARP_LINUX_DATA:-$LARP_HOME}"
+    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-$LARP_HOME/cache}"
+  else
+    LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
+    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}"
+  fi
+}
+
+larp_load_config() {
+  local repo_root="$1"
+  larp_load_dirs
+
+  if larp_is_inside_repo "$LARP_LINUX_DATA" "$repo_root"; then
+    printf 'error: LARP_LINUX_DATA (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$LARP_LINUX_DATA" "$repo_root" >&2
+    return 1
+  fi
+  if larp_is_inside_repo "$LARP_LINUX_CACHE" "$repo_root"; then
+    printf 'error: LARP_LINUX_CACHE (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$LARP_LINUX_CACHE" "$repo_root" >&2
+    return 1
+  fi
+
+  export WINEPREFIX="${WINEPREFIX:-$LARP_LINUX_DATA/pfx}"
+  if larp_is_inside_repo "$WINEPREFIX" "$repo_root"; then
+    printf 'error: WINEPREFIX (%s) must be outside the larp repo (%s) because of .larp-root.\n' "$WINEPREFIX" "$repo_root" >&2
+    return 1
+  fi
+
+  export LARP_LINUX_DATA
+  export LARP_LINUX_CACHE
+  export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
 larp_find_proton() {
