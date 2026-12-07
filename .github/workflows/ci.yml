@@ -121,6 +121,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test Defender exclusion launcher
+        shell: powershell
+        run: ./docs/launchers/tests/test-defender-exclusion-launcher.ps1
+
       - name: Detect docs/locales-only PR (fast path)
         id: filter
         shell: bash
