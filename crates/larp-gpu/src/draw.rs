@@ -1821,14 +1821,26 @@ impl Picks {
 /// `ranges` in order, those that meet joined.
 fn joined(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.sort_unstable();
-    let mut out: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
+    ranges
+}
+
+#[test]
+fn joined_reuses_the_input_and_preserves_gaps() {
+    let input = vec![(20, 25), (3, 4), (8, 12), (2, 8), (20, 25), (22, 27)];
+    let storage = input.as_ptr();
+    let merged = joined(input);
+    assert_eq!(merged, [(2, 12), (20, 27)]);
+    assert_eq!(merged.as_ptr(), storage);
+    assert!(!meets(&merged, (12, 20)));
+    assert!(meets(&merged, (11, 13)));
+    assert!(joined(Vec::new()).is_empty());
 }
 
 /// Whether one of the ranges of [`joined`] meets `[start, end)`.
