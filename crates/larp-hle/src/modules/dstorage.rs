@@ -135,7 +135,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     if path.is_null() {
         return E_INVALIDARG;
     }
-    let flags = if hdd_override() == Some(true) {
+    let flags = if hdd_policy() == HddPolicy::On {
         HDD_OPEN_FLAGS
     } else {
         0
@@ -387,9 +387,11 @@ const STAGING: u64 = 32 << 20;
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
 
-// Rotational-storage (HDD) optimizations, applied per backing file/volume when
-// `IOCTL_STORAGE_QUERY_PROPERTY` reports seek penalties for that volume (or
-// overridden via `LARP_DSTORAGE_HDD`). Non-rotational files stay untouched.
+// Rotational-storage (HDD) optimizations are opt-in by default (`HddPolicy::Off`)
+// until full SSD/HDD A/B soak data is collected. Set `LARP_DSTORAGE_HDD=auto` for
+// per-volume `IOCTL_STORAGE_QUERY_PROPERTY` seek-penalty detection, or
+// `LARP_DSTORAGE_HDD=1` to force on. Unset or `0` leaves every file on the
+// untouched default path.
 const HDD_CONCURRENCY: usize = 4;
 const HDD_MERGE_GAP_BYTES: u64 = 256 << 10;
 const HDD_MERGE_MAX_SPAN: u64 = 8 << 20;
@@ -399,23 +401,32 @@ const HDD_STAGING: u64 = 64 << 20;
 const HDD_OPEN_FLAGS: u32 = 0x0800_0000; // FILE_FLAG_SEQUENTIAL_SCAN
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 
-fn parse_hdd_override(raw: Option<&str>) -> Option<bool> {
-    let trimmed = raw?.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        return None;
-    }
-    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") {
-        return Some(true);
-    }
-    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") {
-        return Some(false);
-    }
-    None
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HddPolicy {
+    Off,
+    Auto,
+    On,
 }
 
-fn hdd_override() -> Option<bool> {
-    static OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
-    *OVERRIDE.get_or_init(|| parse_hdd_override(std::env::var("LARP_DSTORAGE_HDD").ok().as_deref()))
+fn parse_hdd_policy(raw: Option<&str>) -> HddPolicy {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HddPolicy::Off;
+    };
+    if trimmed.eq_ignore_ascii_case("auto") {
+        return HddPolicy::Auto;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on") {
+        return HddPolicy::On;
+    }
+    if matches!(trimmed.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off") {
+        return HddPolicy::Off;
+    }
+    HddPolicy::Off
+}
+
+fn hdd_policy() -> HddPolicy {
+    static POLICY: OnceLock<HddPolicy> = OnceLock::new();
+    *POLICY.get_or_init(|| parse_hdd_policy(std::env::var("LARP_DSTORAGE_HDD").ok().as_deref()))
 }
 
 fn request_is_rotational(request: &Request) -> bool {
@@ -542,16 +553,17 @@ fn volume_incurs_seek_penalty(volume_device: &str) -> Option<bool> {
 
 fn classify_path_rotational(
     final_path: Option<&str>,
-    override_flag: Option<bool>,
+    policy: HddPolicy,
     probe: impl FnOnce(&str) -> Option<bool>,
 ) -> bool {
-    if let Some(forced) = override_flag {
-        return forced;
+    match policy {
+        HddPolicy::Off => false,
+        HddPolicy::On => true,
+        HddPolicy::Auto => final_path
+            .and_then(volume_device_path_from_file_path)
+            .and_then(|vol| probe(&vol))
+            .unwrap_or(false),
     }
-    final_path
-        .and_then(volume_device_path_from_file_path)
-        .and_then(|vol| probe(&vol))
-        .unwrap_or(false)
 }
 
 fn open_overlapped_file(path: &str) -> Option<std::fs::File> {
@@ -564,14 +576,14 @@ fn open_overlapped_file(path: &str) -> Option<std::fs::File> {
 }
 
 fn configure_hdd_on_open(file: &std::fs::File, name: &str) -> (bool, Option<std::fs::File>) {
-    let override_flag = hdd_override();
-    if override_flag == Some(false) {
+    let policy = hdd_policy();
+    if policy == HddPolicy::Off {
         return (false, None);
     }
     let final_path = final_path_from_handle(file);
     let rotational = classify_path_rotational(
         final_path.as_deref(),
-        override_flag,
+        policy,
         volume_incurs_seek_penalty,
     );
     if !rotational {
@@ -2460,7 +2472,7 @@ mod queue_tests {
         }
         assert_eq!(lanes.next_seq, 12);
         let mut reads: Vec<_> = lanes.lanes.values().flat_map(|lane| {
-            lane.reads.iter().map(|(seq, request, _, _)| (*seq, request.tag))
+            lane.reads.iter().map(|qr| (qr.seq, qr.request.tag))
         }).collect();
         reads.sort_unstable();
         assert_eq!(reads, (0..12).map(|n| (n, n)).collect::<Vec<_>>());
@@ -2864,18 +2876,24 @@ mod queue_tests {
     }
 
     #[test]
-    fn parse_hdd_override_handles_auto_enable_and_disable() {
-        assert_eq!(parse_hdd_override(None), None);
-        assert_eq!(parse_hdd_override(Some("")), None);
-        assert_eq!(parse_hdd_override(Some("auto")), None);
-        assert_eq!(parse_hdd_override(Some("AUTO")), None);
-        assert_eq!(parse_hdd_override(Some("garbage")), None);
-        assert_eq!(parse_hdd_override(Some("1")), Some(true));
-        assert_eq!(parse_hdd_override(Some("true")), Some(true));
-        assert_eq!(parse_hdd_override(Some("yes")), Some(true));
-        assert_eq!(parse_hdd_override(Some("0")), Some(false));
-        assert_eq!(parse_hdd_override(Some("false")), Some(false));
-        assert_eq!(parse_hdd_override(Some("off")), Some(false));
+    fn parse_hdd_policy_defaults_off_and_supports_auto_and_on() {
+        assert_eq!(parse_hdd_policy(None), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("0")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("false")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("off")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("garbage")), HddPolicy::Off);
+        assert_eq!(parse_hdd_policy(Some("auto")), HddPolicy::Auto);
+        assert_eq!(parse_hdd_policy(Some("AUTO")), HddPolicy::Auto);
+        assert_eq!(parse_hdd_policy(Some("1")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("true")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("yes")), HddPolicy::On);
+        assert_eq!(parse_hdd_policy(Some("on")), HddPolicy::On);
+        assert!(!classify_path_rotational(
+            Some(r"\\?\F:\pack.rpf"),
+            HddPolicy::Off,
+            |_| panic!("probe must not run when policy is Off"),
+        ));
     }
 
     #[test]
@@ -3107,7 +3125,7 @@ mod queue_tests {
 
         let open_classified = |real_path: &std::path::Path, virtual_final_path: &str| {
             let file = std::fs::File::open(real_path).unwrap();
-            let rotational = classify_path_rotational(Some(virtual_final_path), None, probe_volume);
+            let rotational = classify_path_rotational(Some(virtual_final_path), HddPolicy::Auto, probe_volume);
             let overlapped = rotational
                 .then(|| open_overlapped_file(real_path.to_str().unwrap()))
                 .flatten();
@@ -3246,5 +3264,92 @@ mod queue_tests {
                 (2, 50, false),
             ]
         );
+    }
+
+    #[test]
+    fn ncq_overlapped_read_roundtrips_real_file_and_handles_eof() {
+        let dir = std::env::temp_dir().join(format!(
+            "larp_dstorage_ncq_io_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ncq_fixture.bin");
+        let payload: Vec<u8> = (0usize..(512 << 10))
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+            .collect();
+        std::fs::write(&path, &payload).unwrap();
+
+        let sync_file = std::fs::File::open(&path).unwrap();
+        let ov_file = open_overlapped_file(path.to_str().unwrap())
+            .expect("overlapped file handle must open for real test fixture");
+
+        // Concurrent out-of-order overlapped reads with mixed urgent/non-urgent flags.
+        let jobs = [
+            (384usize << 10, 64usize << 10, false),
+            (4096, 32 << 10, true),
+            (256 << 10, 48 << 10, false),
+            (64 << 10, 16 << 10, true),
+            (192 << 10, 24 << 10, false),
+            (512, 8192, true),
+        ];
+        std::thread::scope(|s| {
+            for &(offset, len, urgent) in &jobs {
+                let sync_ref = &sync_file;
+                let ov_ref = &ov_file;
+                let expected = &payload[offset..offset + len];
+                s.spawn(move || {
+                    let mut buf = vec![0u8; len];
+                    read_raw_range(sync_ref, Some(ov_ref), true, offset as u64, &mut buf, urgent)
+                        .expect("overlapped NCQ read must succeed");
+                    assert_eq!(buf, expected, "mismatch at offset={offset} len={len}");
+                });
+            }
+        });
+
+        // MergedRead backed by a real overlapped File instance.
+        let file_obj = Instance::create(
+            Object::new("dstorage file", &FILE_VTABLE),
+            File {
+                file: std::fs::File::open(&path).unwrap(),
+                rotational: true,
+                overlapped: Some(
+                    open_overlapped_file(path.to_str().unwrap())
+                        .expect("second overlapped handle must open"),
+                ),
+                id: None,
+            },
+        );
+        let merged = MergedRead::new(file_obj as usize, 1024, 96 << 10);
+        let slice_a = merged.slice(1024, 4096, true).expect("leading merged slice");
+        let slice_b = merged
+            .slice((1024 + (64 << 10)) as u64, 8192, false)
+            .expect("trailing merged slice");
+        assert_eq!(slice_a, &payload[1024..1024 + 4096]);
+        assert_eq!(slice_b, &payload[(1024 + (64 << 10))..(1024 + (64 << 10) + 8192)]);
+
+        // Out-of-bounds read past EOF must return END_OF_FILE via the overlapped path.
+        let mut eof_buf = [0u8; 64];
+        assert_eq!(
+            read_raw_range(
+                &sync_file,
+                Some(&ov_file),
+                true,
+                (payload.len() + 64) as u64,
+                &mut eof_buf,
+                false,
+            ),
+            Err(END_OF_FILE)
+        );
+
+        // Non-rotational read uses sync path directly without overlapped handle.
+        let mut non_rot_buf = vec![0u8; 4096];
+        read_raw_range(&sync_file, None, false, 1234, &mut non_rot_buf, false)
+            .expect("non-rotational sync read must succeed");
+        assert_eq!(non_rot_buf, payload[1234..1234 + 4096]);
+
+        release(file_obj.cast::<Instance<File>>());
+        drop(ov_file);
+        drop(sync_file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
