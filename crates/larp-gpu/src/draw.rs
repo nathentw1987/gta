@@ -971,7 +971,8 @@ struct Built {
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
     /// list was built from, and by entry the 32 bytes of the record its
-    /// word was found from (`[0; 4]` for none / past the heap's end).
+    /// word was found from (`[0; 4]` for an empty slot or past the heap's
+    /// end; carry-forward distinguishes the two with `has_title`).
     prior: bool,
     layout: u64,
     records: Vec<[u64; 4]>,
@@ -5661,7 +5662,7 @@ impl State {
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && has_title && record != [0; 4] && built.records[i] == record).then(|| built.before[i]);
+                let before = built.carried_entry(from_before, has_title, i, record);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -7369,6 +7370,15 @@ impl Built {
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
+
+    /// Returns the previous built entry at `i` when carrying forward from a
+    /// prior transient-table build, the slot lies inside the title heap
+    /// (`has_title`), and its 32-byte record is unchanged (including unchanged
+    /// all-zero empty slots).
+    #[inline]
+    fn carried_entry(&self, from_before: bool, has_title: bool, i: usize, record: [u64; 4]) -> Option<u32> {
+        (from_before && has_title && self.records[i] == record).then(|| self.before[i])
+    }
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed
@@ -8194,6 +8204,60 @@ mod lasts_tests {
         }
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn transient_table_carry_reuses_unchanged_empty_slot_across_builds() {
+        use super::{Entry, Own, walked};
+
+        let non_zero_rec = [0x5649_4557_0000_0001u64, 0x100, 0x200, 0x300];
+        let empty_rec = [0u64; 4];
+        let null_word = 0x7FFF_u32;
+
+        // First transient-table build (from_before = false) populates:
+        //   slot 0: in-heap non-zero record
+        //   slot 1: in-heap empty `[0; 4]` record (resolved to null entry)
+        //   slot 2: in-heap empty `[0; 4]` record (later mutated to non-zero)
+        //   slot 3: past-the-heap slot (`has_title = false`, `[0; 4]`)
+        let mut built = Built::default();
+        built.words.resize(4, null_word);
+        built.records.resize(4, [0; 4]);
+        built.entries = vec![0, 1, 2, 3];
+
+        let build1_records = [non_zero_rec, empty_rec, empty_rec, empty_rec];
+        let build1_has_title = [true, true, true, false];
+        for i in 0..4 {
+            assert_eq!(built.carried_entry(false, build1_has_title[i], i, build1_records[i]), None);
+            let entry = if i == 0 {
+                Entry { word: 42, owed: false, lasts: Lasts::Buffers, own: Own::None }
+            } else {
+                Entry { word: null_word, owed: false, lasts: Lasts::List, own: Own::None }
+            };
+            built.words[i] = entry.word;
+            built.records[i] = build1_records[i];
+            built.entries[i] = walked(built.entries[i], &entry);
+        }
+
+        // Second transient-table build (from_before = true) swaps `entries` -> `before`.
+        let prev_entries = built.entries.clone();
+        std::mem::swap(&mut built.entries, &mut built.before);
+        built.entries = vec![0, 1, 2, 3];
+
+        let mutated_rec = [0x5649_4557_0000_0002u64, 0x400, 0, 0];
+        let build2_records = [non_zero_rec, empty_rec, mutated_rec, empty_rec];
+
+        // 1) In-heap unchanged non-zero record carries forward.
+        assert_eq!(built.carried_entry(true, true, 0, build2_records[0]), Some(prev_entries[0]));
+        // 2) In-heap unchanged empty `[0; 4]` slot MUST also carry forward (regression fix).
+        let carried_empty = built.carried_entry(true, true, 1, build2_records[1]);
+        assert_eq!(carried_empty, Some(prev_entries[1]));
+        assert!(Own::of(carried_empty.unwrap()) == Own::None);
+        assert_eq!(Lasts::of(carried_empty.unwrap()), Lasts::List);
+        assert_eq!(built.words[1], null_word);
+        // 3) Mutated slot does not carry forward.
+        assert_eq!(built.carried_entry(true, true, 2, build2_records[2]), None);
+        // 4) Past-the-heap slot (`has_title = false`) never carries forward.
+        assert_eq!(built.carried_entry(true, false, 3, build2_records[3]), None);
     }
 
     #[test]
