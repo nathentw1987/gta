@@ -1,17 +1,19 @@
 @echo off
+set "LARP_PAUSE=pause"
+if defined LARP_NOPAUSE set "LARP_PAUSE=rem"
 setlocal
 title Larp - Step 2: Fix NVIDIA Shader Heap (Run as Administrator)
 set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
-net session >nul 2>&1
+fltmc >nul 2>&1
 if errorlevel 1 (
     echo ====================================================================
     echo  ERROR: Please right-click this file and choose:
     echo         "Run as administrator"
     echo ====================================================================
     echo.
-    pause
+    %LARP_PAUSE%
     exit /b 1
 )
 
@@ -32,11 +34,24 @@ if errorlevel 2 (
 
 echo.
 echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LARP_ROOT%\bin\larp.exe"...
+if not exist "%LARP_ROOT%\bin\larp.exe" (
+    echo ERROR: bin\larp.exe not found. Copy ALL the .bat files into the root of the Larp folder.
+    %LARP_PAUSE%
+    exit /b 12
+)
 "%LARP_ROOT%\bin\larp.exe" nv-profile --mb %HEAP_MB%
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
+    echo.
+    echo ERROR: nv-profile failed with code %RC%. The shader heap was NOT changed.
+    %LARP_PAUSE%
+    exit /b %RC%
+)
 echo.
 echo Verifying current status:
 "%LARP_ROOT%\bin\larp.exe" nv-profile
 echo.
 echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
 echo.
-pause
+%LARP_PAUSE%
+exit /b 0
