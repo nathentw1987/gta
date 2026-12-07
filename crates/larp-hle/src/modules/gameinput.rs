@@ -5,7 +5,9 @@
 //! stand-in gamepad (`FALLBACK_BUTTONS`). The keyboard is a device of its own
 //! too. A poll thread turns host state into readings (a new one per change)
 //! and runs device callbacks on connect and disconnect. `LARP_INPUT_SCRIPT`
-//! plays a script of presses on host slot 0 (`script`).
+//! plays a script of presses on host slot 0 (`script`). A pad with two
+//! touchpads (the Steam Controller) has them turn the camera and press the
+//! d-pad (`touchpad`), read by SDL.
 #![allow(non_snake_case)]
 // Title code calls these through the objects, passing pointers the real API
 // would trust.
@@ -32,6 +34,7 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod touchpad;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -330,6 +333,11 @@ trait Source: Send {
     fn pad(&mut self, slot: usize) -> Option<PadState>;
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
+    /// The two touchpads of the pad in host slot `slot`, when the source
+    /// sees a pad with two there (`touchpad`).
+    fn touchpads(&mut self, _slot: usize) -> Option<touchpad::Touchpads> {
+        None
+    }
     /// What sets a pad's motor speeds on the host (slot; low frequency,
     /// left; high frequency, right). Apart from the source: the host's call
     /// can block, and must not hold up the readings.
@@ -793,6 +801,8 @@ impl Hub {
             let mut source = lock(&self.source);
             let wait = asked.elapsed();
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let touch: [_; PADS] = std::array::from_fn(|slot| source.touchpads(slot));
+            touchpad::apply(&mut pads, &touch);
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
@@ -937,6 +947,17 @@ impl State {
             );
         }
     }
+}
+
+/// Sets how fast a touchpad turns the camera (the settings' `touchpad_speed`).
+pub fn set_touchpad_speed(speed: f64) {
+    touchpad::set_speed(speed);
+}
+
+/// Sets the factor on that speed while aiming (the settings'
+/// `touchpad_aim_speed`).
+pub fn set_touchpad_aim_speed(speed: f64) {
+    touchpad::set_aim_speed(speed);
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the

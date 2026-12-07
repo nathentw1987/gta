@@ -233,6 +233,12 @@ fn env(s: &Setting) -> Option<(String, f64)> {
                 .map(|c| c.value)
                 .or_else(|| trimmed.parse::<f64>().ok().filter(|v| (0.33..=1.0).contains(v)))
         }
+        // Any factor from 0.05 to 20, not only the menu's.
+        Target::TouchpadSpeed | Target::TouchpadAimSpeed => text
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.05..=20.0).contains(v)),
         Target::Field { .. } => text
             .trim()
             .parse::<u32>()
@@ -333,6 +339,12 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::TouchpadSpeed => {
+            crate::modules::gameinput::set_touchpad_speed(value.unwrap_or(1.0))
+        }
+        Target::TouchpadAimSpeed => {
+            crate::modules::gameinput::set_touchpad_aim_speed(value.unwrap_or(2.0))
+        }
         Target::Language => {
             const LANG_TAGS: [&str; 9] =
                 ["en", "de", "fr", "pl", "tr", "zh-CN", "zh-TW", "es", "pt-BR"];
@@ -386,7 +398,12 @@ fn ours_status(target: Target) -> String {
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
-        Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
+        Target::Language
+        | Target::FirstPerson
+        | Target::TouchpadSpeed
+        | Target::TouchpadAimSpeed
+        | Target::Field { .. }
+        | Target::OutputSize { .. } => String::new(),
     }
 }
 
@@ -799,6 +816,8 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::TouchpadSpeed
+            | Target::TouchpadAimSpeed
             | Target::Language => None,
         }
     }
@@ -845,6 +864,8 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::TouchpadSpeed
+            | Target::TouchpadAimSpeed
             | Target::Language => {}
         }
     }
