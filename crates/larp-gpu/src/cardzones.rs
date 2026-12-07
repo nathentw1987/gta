@@ -219,7 +219,7 @@ pub(crate) struct OnList {
     key: AtomicU64,
     marks: Mutex<Marks>,
     /// The named range open on the list (`LARP_GPU_MARKERS`).
-    event: crate::gpumarks::Open,
+    pub(crate) event: crate::gpumarks::Open,
 }
 
 impl OnList {
@@ -301,7 +301,7 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
     }
     let name = name();
     if event {
-        crate::gpumarks::mark(&list.list, &list.zones.event, key, scope, &name);
+        crate::gpumarks::mark(list, key, scope, &name);
     }
     if zone {
         marked(&list.list, &list.zones, key, scope, name);
@@ -348,10 +348,9 @@ fn marked(
 
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
+/// (The GPU markers' range is closed later, with the title's PIX events:
+/// `HostList::close`.)
 pub(crate) fn close(list: &HostList) {
-    if crate::gpumarks::on() {
-        crate::gpumarks::close(&list.list, &list.zones.event);
-    }
     if !on() {
         return;
     }
