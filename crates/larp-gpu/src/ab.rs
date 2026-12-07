@@ -98,9 +98,22 @@ thread_local! {
 /// first present, so that a present with it unset costs one relaxed load.
 static AB_ON: AtomicBool = AtomicBool::new(false);
 
-/// Reads `LARP_AB` once, at startup before any present.
+/// Reads `LARP_AB` once, at startup before any present, and starts the
+/// thread that sums up the phases ([`reporter`]). Without that thread the
+/// experiment stays off: a phase is never summed up on the present thread.
 pub(crate) fn init() {
-    AB_ON.store(asked().is_some(), Relaxed);
+    AB_ON.store(ab_on(asked(), |a| reporter(a).is_some()), Relaxed);
+}
+
+/// Whether the phases run: `LARP_AB` asked for them and their reporter
+/// thread started. A reporter that cannot start is logged once.
+fn ab_on<A>(asked: Option<A>, start_reporter: impl FnOnce(A) -> bool) -> bool {
+    let Some(asked) = asked else { return false };
+    let started = start_reporter(asked);
+    if !started {
+        tracing::warn!("A/B test: no thread to sum up the phases (LARP_AB): the test is off");
+    }
+    started
 }
 
 /// The switches that are on now, a bit each.
@@ -272,8 +285,8 @@ fn report(switches: &[String], mut e: Ended) {
     );
 }
 
-/// The thread that sums up the phases that end, started with the first
-/// phase (whose first second is not counted), so no present waits for it.
+/// The thread that sums up the phases that end, started by [`init`] before
+/// the first present, so no present waits for it.
 fn reporter(asked: &'static Asked) -> &'static Option<std::sync::mpsc::Sender<Ended>> {
     static TO: OnceLock<Option<std::sync::mpsc::Sender<Ended>>> = OnceLock::new();
     TO.get_or_init(|| {
@@ -308,18 +321,15 @@ fn phases() {
     let drawn = crate::draw::drawn();
     let ended = {
         let mut phase = PHASE.lock().unwrap_or_else(|e| e.into_inner());
-        let p = phase.get_or_insert_with(|| {
-            reporter(asked);
-            Phase {
-                started: now,
-                number: 0,
-                began: now,
-                last: now,
-                drawn,
-                frames: Vec::new(),
-                draws: 0,
-                cpu_from: None,
-            }
+        let p = phase.get_or_insert_with(|| Phase {
+            started: now,
+            number: 0,
+            began: now,
+            last: now,
+            drawn,
+            frames: Vec::new(),
+            draws: 0,
+            cpu_from: None,
         });
         step(
             p,
@@ -331,14 +341,12 @@ fn phases() {
             crate::queue::presented,
         )
     };
-    if let Some(e) = ended {
-        match reporter(asked) {
-            Some(to) => {
-                // The thread only ends with the process.
-                let _ = to.send(e);
-            }
-            None => report(&asked.switches, e),
-        }
+    // [`init`] turned the test on only with the reporter running; the
+    // thread only ends with the process.
+    if let Some(e) = ended
+        && let Some(to) = reporter(asked)
+    {
+        let _ = to.send(e);
     }
 }
 
@@ -478,5 +486,12 @@ mod tests {
             presented();
         }
         assert_eq!(ASKS.with(std::cell::Cell::get), before);
+    }
+
+    #[test]
+    fn a_reporter_that_cannot_start_keeps_the_test_off() {
+        assert!(!ab_on(Some(()), |()| false));
+        assert!(ab_on(Some(()), |()| true));
+        assert!(!ab_on(None::<()>, |()| unreachable!()));
     }
 }

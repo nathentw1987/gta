@@ -4,6 +4,9 @@ says what each flag gained.
 
 Usage: python3 -I tools/ab.py LOG [MIN_DRAWS_A_FRAME]
 
+LOG is UTF-8 (logs/play.log) or, with its byte order mark, UTF-16 (a launcher's
+Tee-Object log). A log with no phase in it is an error.
+
 Each phase "bits B" is paired with the phase of the same cycle whose bits differ
 by that flag only (the one next to it, a few seconds away, in the same scene).
 For every flag, over the pairs:
@@ -12,12 +15,14 @@ For every flag, over the pairs:
     interval (bootstrap over the pairs);
   - the same for the process's CPU time a frame.
 Pairs whose draws a frame differ by more than 15 % (the scene moved) or that hold
-fewer than 5 frames are left out. MIN_DRAWS_A_FRAME keeps the heavy scenes only.
+fewer than 5 frames are left out. Pairs whose two sides are equal are ties: they
+are counted apart and left out of the sign test. MIN_DRAWS_A_FRAME keeps the heavy scenes only.
 
 A state that lasts longer than a phase (caches, residency) can run over into the
 next phase: that brings the two sides closer (the gain is under-stated), it does
 not make one up. For such a flag use phases of 10 to 12 s.
 """
+import codecs
 import math
 import random
 import re
@@ -30,9 +35,16 @@ LINE = re.compile(
 )
 
 
+def encoding(path):
+    """UTF-16 when the log starts with its byte order mark, else UTF-8."""
+    with open(path, "rb") as log:
+        head = log.read(2)
+    return "utf-16" if head in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE) else "utf-8"
+
+
 def read(path):
     phases = {}
-    with open(path, errors="replace") as log:
+    with open(path, encoding=encoding(path), errors="replace") as log:
         for raw in log:
             if "A/B test: phase" not in raw:
                 continue
@@ -50,7 +62,8 @@ def read(path):
 
 
 def sign_test(n, fewer):
-    """Two-sided sign test: p of a split at least as lopsided as `fewer` of `n`."""
+    """Two-sided sign test: p of a split at least as lopsided as `fewer` of `n`
+    pairs that are not ties."""
     return min(1.0, 2 * sum(math.comb(n, i) for i in range(max(fewer, n - fewer), n + 1)) / 2**n)
 
 
@@ -65,6 +78,8 @@ def main():
     path = sys.argv[1]
     least = float(sys.argv[2]) if len(sys.argv) > 2 else 0
     phases = read(path)
+    if not phases:
+        sys.exit("%s: no A/B test phase found (LARP_AB set? a UTF-16 log needs its byte order mark)" % path)
     names = {}
     for p in phases.values():
         b = p["bits"]
@@ -92,18 +107,22 @@ def main():
         median = statistics.median(image)
         low, high = interval(image, rng)
         faster = sum(1 for x in image if x < 1)
+        untied = sum(1 for x in image if x != 1)
         print(
-            "%-28s %3d pairs; frames a second %+.1f %% (95 %% interval %+.1f to %+.1f %%); on faster in %d of %d, sign test p = %.4f"
+            "%-28s %3d pairs; frames a second %+.1f %% (95 %% interval %+.1f to %+.1f %%); on faster in %d of %d "
+            "(%d ties), sign test p = %.4f"
             % (name, len(image), (1 / median - 1) * 100, (1 / high - 1) * 100, (1 / low - 1) * 100,
-               faster, len(image), sign_test(len(image), faster))
+               faster, untied, len(image) - untied, sign_test(untied, faster))
         )
         if len(cpu) >= 5:
             low, high = interval(cpu, rng)
             lower = sum(1 for x in cpu if x < 1)
+            untied = sum(1 for x in cpu if x != 1)
             print(
-                "%-28s     CPU a frame %+.1f %% (95 %% interval %+.1f to %+.1f %%); on uses less in %d of %d, sign test p = %.4f"
+                "%-28s     CPU a frame %+.1f %% (95 %% interval %+.1f to %+.1f %%); on uses less in %d of %d "
+                "(%d ties), sign test p = %.4f"
                 % ("", (statistics.median(cpu) - 1) * 100, (low - 1) * 100, (high - 1) * 100,
-                   lower, len(cpu), sign_test(len(cpu), lower))
+                   lower, untied, len(cpu) - untied, sign_test(untied, lower))
             )
 
 
