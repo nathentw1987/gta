@@ -205,7 +205,35 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
+# The frame-rate cap and the stream budget from options.ini, as the Windows
+# launchers take them. LARP_FRAME_RATE still wins over the file; the budget
+# becomes --stream-budget unless the caller passes one of their own.
+OPTIONS_FRAME_RATE="$(larp_options_ini "$REPO_ROOT" frame_rate)"
+if [[ -n "$OPTIONS_FRAME_RATE" && -z "${LARP_FRAME_RATE:-}" ]]; then
+  case "$OPTIONS_FRAME_RATE" in
+    30|40|60) LARP_FRAME_RATE="$OPTIONS_FRAME_RATE" ;;
+    *)
+      printf 'warning: %s: frame_rate is 30, 40 or 60, not "%s"; using 60.\n' \
+        "$REPO_ROOT/options.ini" "$OPTIONS_FRAME_RATE" >&2
+      ;;
+  esac
+fi
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+
+OPTIONS_STREAM_BUDGET="$(larp_options_ini "$REPO_ROOT" stream_budget)"
+STREAM_BUDGET_ARGS=()
+case "$OPTIONS_STREAM_BUDGET" in
+  ''|default) ;;
+  *)
+    if [[ "$OPTIONS_STREAM_BUDGET" =~ ^[1-9][0-9]{0,6}$ ]]; then
+      STREAM_BUDGET_ARGS=(--stream-budget "$OPTIONS_STREAM_BUDGET")
+    else
+      printf 'warning: %s: stream_budget is default or a number of MB (as 2000), not "%s".\n' \
+        "$REPO_ROOT/options.ini" "$OPTIONS_STREAM_BUDGET" >&2
+    fi
+    ;;
+esac
+
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
@@ -274,7 +302,13 @@ RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
-RUN_ARGS+=("${PASS_ARGS[@]}")
+# options.ini's budget, unless the caller passed one: clap takes it once.
+for arg in "${PASS_ARGS[@]}"; do
+  if [[ "$arg" == "--stream-budget" ]]; then
+    STREAM_BUDGET_ARGS=()
+  fi
+done
+RUN_ARGS+=("${STREAM_BUDGET_ARGS[@]}" "${PASS_ARGS[@]}")
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
