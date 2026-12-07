@@ -12,6 +12,63 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
+### Enabling the Direct Mouse Camera
+
+The optional direct camera sends mouse movement to the game's camera instead of
+emulating the right stick, without stick dead zones, smoothing, or acceleration.
+It supports game build 1.0.2.1 and is enabled by default in current builds;
+`LARP_MOUSE_CAMERA=stick` opts out.
+
+For a packaged runtime using `Larp\bin\launch.ps1`, add these assignments to its
+environment-variable block, **after** any code that clears `LARP_*` variables and
+**before** `Start-Process` starts `larp.exe`. Replace existing assignments for the
+same variables so they are not overwritten later:
+
+```powershell
+$env:LARP_CONTROLS = 'mnk'
+$env:LARP_MOUSE_CAMERA = 'direct'
+$env:LARP_PROMPTS = 'keys'
+```
+
+Restart the game, then click inside its window to capture the mouse. The startup
+log confirms activation with `mouse camera: direct 1:1 camera hook installed`.
+If the game's camera function does not match the supported build, the log warns
+that the mouse stays on the right stick.
+
+For W/S gas and brake as well, enable keyboard driving as described below. An
+existing `keyboard_driving` entry in `controls.ini` overrides
+`LARP_KEYBOARD_DRIVING`, so set that entry to `1` if present.
+
+Alternatively, the [Windows launcher templates](launchers/README.md) include
+`3-Play-SeriesX-KBM.bat` and `3-Play-SeriesS-KBM.bat`, which already enable the
+direct camera, keyboard driving, and PC key prompts.
+
+### Selection Wheels While Driving
+
+With `LARP_MOUSE_CAMERA=direct`, opening the weapon, equipment, or radio wheel
+restores the profile's normal button bindings (including Shift, Ctrl, and Space) and
+pauses vehicle lean while keyboard driving is enabled. W/S still control gas/brake;
+closing the wheel restores the driving bindings automatically, without toggling F5.
+Dedicated horn, radio / vehicle menu, and headlights bindings stay active in the
+vehicle, including the key used to hold the radio wheel open.
+
+### Vehicle Actions and Workshop Menus
+
+Keyboard driving no longer reserves Shift/Ctrl for lean. Their configured pad
+buttons remain available while driving (Modern PC: Shift = A, Ctrl = L3), so
+prompted boost/nitro and confirm actions can reach the game. The game determines
+what each pad button does; this does not add nitro to vehicles without it.
+
+Leaning instead uses **Num8 / Num2** (NumLock on), configurable as
+`lean_forward` / `lean_backward` in F10 Controls or `controls.ini`; `none`
+disables either binding. Explicitly rebinding lean to Shift/Ctrl restores the
+old conflict during ordinary driving, so use separate keys for both actions.
+Lean keys pause in selection wheels. While the supported build's shop HUD is
+visible, all keyboard-driving overrides pause automatically, including handbrake
+and vehicle shortcuts, so the active profile's menu bindings work in the tuning
+workshop. Closing the shop restores driving controls without F5. On-foot and
+pilot-seat controls retain their existing bindings.
+
 ### Default PC Keyboard & Mouse Bindings
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
@@ -48,7 +105,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 `F10` → Picture → **Export settings** writes every `F10` setting to `larp-settings-export.ini` beside `settings.ini` and shows it in Explorer; **Import settings** (same tab; `F10` → Display → Menu in the new look) reads such a file chosen in the Windows file dialog and applies it through the menu's own save. The file has `[larp-settings]` (`format`, `version = 1`), `[settings]` (the `settings.ini` options), `[menu]` (the menu's own options and start options) and `[controls]` (profile, mouse options, keyboard driving and, for a Custom profile, every binding). Unknown keys are ignored; invalid values are skipped, and the result line says how many were applied, skipped and ignored and whether some wait for the next start. Never exported or imported: folders and paths (`pipeline_cache_dir`, anything `*_dir` / path / DLL / device-like), and the memory budgets (`stream_budget`, `card_budget`), which depend on the machine. An option fixed by an environment variable or the command line is skipped.
 
 ### Vehicle Controls
-- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Num8` / `Num2` lean (NumLock on, rebindable with `lean_forward` / `lean_backward`). Shift/Ctrl keep the active profile's normal button actions.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.

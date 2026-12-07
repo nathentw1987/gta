@@ -303,6 +303,22 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
+/// Whether a shop (including vehicle tuning) currently owns the controls.
+/// Uses the same validated HUD table/state as selection-wheel detection.
+pub fn is_shop_menu_active() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
+    // SAFETY: BASE is set only for the supported build. hud_table and
+    // hud_comp_visible perform the existing pointer/count/state checks.
+    unsafe {
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+        })
+    }
+}
+
 /// Whether the title shows its weapon / equipment / radio wheel
 /// (`hud_quick_select`), and no pause or shop menu.
 pub fn is_radial_wheel_active() -> bool {
@@ -374,7 +390,30 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::*;
+
+    #[test]
+    fn shop_hud_detection_checks_visibility_hash_and_component_state() {
+        let base = 0x1_4000_0000usize;
+        let mut vtable = [0u64; 6];
+        vtable[5] = (base + HUD_STD_STATE_VFN) as u64;
+        let mut component = [0u64; 8];
+        component[0] = vtable.as_ptr() as u64;
+        let entries = [HUD_SHOP_MENU as u64, component.as_ptr() as u64];
+        // SAFETY: aligned arrays cover the HUD entry, component and vtable fields.
+        unsafe {
+            let bytes = component.as_mut_ptr().cast::<u8>();
+            bytes.add(0x3a).write(2);
+            assert!(hud_comp_visible(base, entries.as_ptr() as u64, 1, HUD_SHOP_MENU));
+            assert!(!hud_comp_visible(base, entries.as_ptr() as u64, 1, HUD_QUICK_SELECT));
+            bytes.add(0x34).cast::<u32>().write(1); // hidden
+            assert!(!hud_comp_visible(base, entries.as_ptr() as u64, 1, HUD_SHOP_MENU));
+            bytes.add(0x34).cast::<u32>().write(2); // visible
+            assert!(hud_comp_visible(base, entries.as_ptr() as u64, 1, HUD_SHOP_MENU));
+            bytes.add(0x38).cast::<u16>().write(1); // blocked state
+            assert!(!hud_comp_visible(base, entries.as_ptr() as u64, 1, HUD_SHOP_MENU));
+        }
+    }
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {

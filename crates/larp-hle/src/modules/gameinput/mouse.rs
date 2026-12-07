@@ -336,6 +336,20 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "Space",
     },
     ControlMeta {
+        key: "lean_forward",
+        aliases: &[],
+        label: "Vehicle lean forward",
+        about: "Keyboard driving: left stick up. Separate from Shift's normal action; inactive in selection wheels and shop menus. NumLock must be on for numpad keys.",
+        default_text: "Num8",
+    },
+    ControlMeta {
+        key: "lean_backward",
+        aliases: &[],
+        label: "Vehicle lean backward",
+        about: "Keyboard driving: left stick down. Separate from Ctrl's normal action (horn/boost); inactive in selection wheels and shop menus. NumLock must be on for numpad keys.",
+        default_text: "Num2",
+    },
+    ControlMeta {
         key: "right_stick_mouse",
         aliases: &["rightstickmouse"],
         label: "Mouse -> Right stick",
@@ -523,6 +537,9 @@ struct Bindings {
     /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
     /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
     handbrake_vk: u8,
+    /// Dedicated vehicle lean keys; do not consume the profile's Shift/Ctrl actions.
+    lean_forward_vks: Vec<u8>,
+    lean_backward_vks: Vec<u8>,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
@@ -902,6 +919,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_left: single_key(&["moveleft", "move_left"], b'A'),
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
+        lean_forward_vks: key_for(&["lean_forward"], 0x68),
+        lean_backward_vks: key_for(&["lean_backward"], 0x62),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
         walk_vks: walk_keys(custom),
         horn_vks: optional_keys(&["horn"]),
@@ -2477,13 +2496,28 @@ fn eval_buttons(
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
+    eval_buttons_with_radial(cfg, keys, mb, driving, cinematic, direct_active, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_buttons_with_radial(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    driving: bool,
+    cinematic: bool,
+    direct_active: bool,
+    radial_wheel_active: bool,
+) -> u32 {
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     let in_vehicle = driving;
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
+    // Restore the active profile's wheel actions without releasing dedicated vehicle keys.
+    let driving = driving && !radial_wheel_active;
+    // Dedicated lean keys own their inputs; the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
     // enables/disables Auto Drive as prompted on screen.
-    let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
+    let lean_key = |vk: u8| cfg.lean_forward_vks.contains(&vk) || cfg.lean_backward_vks.contains(&vk);
     let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
@@ -2523,6 +2557,7 @@ fn eval_buttons(
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
+            || (driving && lean_key(vk))
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
@@ -2564,7 +2599,7 @@ fn apply_driving_overrides(
             0.0
         }
     };
-    // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
+    // Move up / down are gas / brake, dedicated keys lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
@@ -2578,7 +2613,13 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // Wheel actions must not also lean a vehicle forward/backward.
+    *left_y = if radial_wheel_active {
+        0.0
+    } else {
+        f32::from(any_bound_vk_held(keys, mb, &cfg.lean_forward_vks))
+            - f32::from(any_bound_vk_held(keys, mb, &cfg.lean_backward_vks))
+    };
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -2737,7 +2778,10 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    // A workshop leaves the player seated, but expects normal menu input.
+    let driving = crate::vehicle::keyboard_driving()
+        && seat == crate::vehicle::Seat::Driver
+        && !crate::mousehook::is_shop_menu_active();
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -2766,7 +2810,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons_with_radial(&cfg, keys, mb, driving, cinematic, direct_active, wheel_open)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -2910,6 +2954,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_y: ry,
     }
 }
+
+#[cfg(test)]
+mod radial_wheel_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3274,6 +3321,8 @@ mod tests {
             move_left: b'A',
             move_right: b'D',
             handbrake_vk: 0x20,
+            lean_forward_vks: vec![0x68],
+            lean_backward_vks: vec![0x62],
             right_stick_mouse_vk: 0x12,
             walk_vks: Vec::new(),
             horn_vks: Vec::new(),
@@ -3463,12 +3512,12 @@ mod tests {
     #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
-        let keys = [ks(b'W'), ks(0xA0)];
+        let keys = [ks(b'W'), ks(0x68)];
         let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
-        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+        assert_eq!(buttons & A, 0, "Dedicated lean must not press A");
     }
 
     #[test]
