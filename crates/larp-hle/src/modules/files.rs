@@ -23,6 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::{HleExport, HleModule, hle_export};
 
+mod opens;
+
 /// The host's own function: what the import would have been bound to.
 macro_rules! host {
     ($dll:literal, $name:literal: $ty:ty) => {{
@@ -253,7 +255,49 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+// The title's opens take their flags from `opens::flags_for`
+// (`LARP_FILES_BUFFERED`); the `buffered` argument of the inner functions is
+// that switch, kept apart so the tests can open both ways in one process.
+
 pub extern "system" fn CreateFileW(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+) -> Handle {
+    create_file_w(
+        path,
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+        opens::buffered(),
+    )
+}
+
+fn create_file_w(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    open_w_as_given(path, access, share, security, disposition, given, template)
+}
+
+/// `CreateFileW` with the flags as given, never rewritten: for our own
+/// opens (DirectStorage's), which are not the title's to buffer.
+pub(crate) fn open_w_as_given(
     path: *const u16,
     access: u32,
     share: u32,
@@ -283,6 +327,31 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
+    create_file_a(
+        path,
+        access,
+        share,
+        security,
+        disposition,
+        flags,
+        template,
+        opens::buffered(),
+    )
+}
+
+fn create_file_a(
+    path: *const c_char,
+    access: u32,
+    share: u32,
+    security: *const c_void,
+    disposition: u32,
+    flags: u32,
+    template: Handle,
+    buffered: bool,
+) -> Handle {
+    let given = opens::flags_for(access, flags, buffered);
+    opens::note(access, flags, given);
+    let flags = given;
     match narrow(path) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
@@ -317,6 +386,44 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
+    create_file2(path, access, share, disposition, params, opens::buffered())
+}
+
+/// The flags are the params' `dwFileFlags` (none without params). Other
+/// flags go in a copy of the params; the title's are left as they were.
+fn create_file2(
+    path: *const u16,
+    access: u32,
+    share: u32,
+    disposition: u32,
+    params: *const c_void,
+    buffered: bool,
+) -> Handle {
+    use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+    const SIZE: usize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>();
+    // SAFETY: the title's params begin with their size. Only params of the
+    // size we know are copied (a copy of others would lose or invent bytes).
+    let whole =
+        !params.is_null() && unsafe { params.cast::<u32>().read_unaligned() } as usize == SIZE;
+    let mut own = None;
+    if whole {
+        // SAFETY: the title's params, a struct of this layout and size.
+        let mut copy = unsafe {
+            params
+                .cast::<CREATEFILE2_EXTENDED_PARAMETERS>()
+                .read_unaligned()
+        };
+        let flags = copy.dwFileFlags;
+        let given = opens::flags_for(access, flags, buffered);
+        opens::note(access, flags, given);
+        if given != flags {
+            copy.dwFileFlags = given;
+            own = Some(copy);
+        }
+    }
+    let params = own
+        .as_ref()
+        .map_or(params, |c| std::ptr::from_ref(c).cast());
     let p = wide(path);
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
@@ -815,5 +922,291 @@ pub(crate) fn module() -> HleModule {
                 address: fiopen_wide as *const () as usize,
             },
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `LARP_FILES_BUFFERED` (`opens`): the opens both ways in one process.
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_SHARE_READ: u32 = 1;
+
+    /// A file of `bytes` in the system's temporary folder, removed on drop.
+    struct Temp(std::path::PathBuf);
+
+    impl Temp {
+        fn new(name: &str, bytes: &[u8]) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("larp-files-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Self(path)
+        }
+
+        fn wide(&self) -> Vec<u16> {
+            self.0.as_os_str().encode_wide().chain([0]).collect()
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn close(h: Handle) {
+        host!("kernel32.dll", "CloseHandle": extern "system" fn(Handle) -> i32)(h);
+    }
+
+    /// The handle's mode as the file system holds it (`FileModeInformation`):
+    /// whether it reads past the cache and whether it reads in order.
+    fn mode(h: Handle) -> (bool, bool) {
+        const FILE_MODE_INFORMATION: u32 = 16;
+        const FILE_SEQUENTIAL_ONLY: u32 = 0x4;
+        const FILE_NO_INTERMEDIATE_BUFFERING: u32 = 0x8;
+        let query = host!("ntdll.dll", "NtQueryInformationFile": extern "system" fn(Handle, *mut [usize; 2], *mut u32, u32, u32) -> i32);
+        let (mut status, mut mode) = ([0usize; 2], 0u32);
+        assert_eq!(
+            query(h, &mut status, &mut mode, 4, FILE_MODE_INFORMATION),
+            0
+        );
+        (
+            mode & FILE_NO_INTERMEDIATE_BUFFERING != 0,
+            mode & FILE_SEQUENTIAL_ONLY != 0,
+        )
+    }
+
+    fn params(
+        flags: u32,
+    ) -> windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS {
+        use windows_sys::Win32::Storage::FileSystem::CREATEFILE2_EXTENDED_PARAMETERS;
+        // SAFETY: plain data, all zero is valid.
+        let mut params: CREATEFILE2_EXTENDED_PARAMETERS = unsafe { std::mem::zeroed() };
+        params.dwSize = size_of::<CREATEFILE2_EXTENDED_PARAMETERS>() as u32;
+        params.dwFileFlags = flags;
+        params
+    }
+
+    /// An unbuffered open for reading: buffered, a read of 10 bytes (no
+    /// multiple of any sector) into an unaligned buffer reads them; not, it
+    /// fails as the host's unbuffered read does. Through all three opens.
+    #[test]
+    fn unbuffered_opens_for_reading_are_buffered_with_the_switch_only() {
+        let file = Temp::new("unaligned.bin", b"0123456789");
+        let narrow: Vec<u8> = file.0.to_string_lossy().bytes().chain([0]).collect();
+        let path = file.wide();
+        let null = std::ptr::null_mut();
+        let read = |h: Handle| {
+            assert_ne!(h as isize, -1);
+            let (mut out, mut n) = ([0u8; 17], 0);
+            let done = ReadFile(h, out[1..].as_mut_ptr(), 10, &mut n, null);
+            close(h);
+            (done != 0).then(|| out[1..11].to_vec())
+        };
+        let flags = opens::NO_BUFFERING;
+        for buffered in [false, true] {
+            let expected = buffered.then(|| b"0123456789".to_vec());
+            let h = create_file_w(
+                path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null,
+                OPEN_EXISTING,
+                flags,
+                null,
+                buffered,
+            );
+            assert_eq!(read(h), expected, "CreateFileW, buffered {buffered}");
+            let h = create_file_a(
+                narrow.as_ptr().cast(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                null,
+                OPEN_EXISTING,
+                flags,
+                null,
+                buffered,
+            );
+            assert_eq!(read(h), expected, "CreateFileA, buffered {buffered}");
+            let params = params(flags);
+            let at = std::ptr::from_ref(&params).cast();
+            let h = create_file2(
+                path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                OPEN_EXISTING,
+                at,
+                buffered,
+            );
+            assert_eq!(read(h), expected, "CreateFile2, buffered {buffered}");
+            assert_eq!(
+                params.dwFileFlags, flags,
+                "the title's params are left as they were"
+            );
+        }
+    }
+
+    /// What the file system was given, by the handle's mode: reads lose
+    /// `NO_BUFFERING` and gain `SEQUENTIAL_SCAN` with the switch only; opens
+    /// that write, and DirectStorage's own, keep what they asked for.
+    #[test]
+    fn the_handles_mode_follows_the_switch_for_reads_only() {
+        let file = Temp::new("mode.bin", &[7u8; 8192]);
+        let path = file.wide();
+        let null = std::ptr::null_mut();
+        let open = |access: u32, flags: u32, buffered: bool| {
+            let h = create_file_w(
+                path.as_ptr(),
+                access,
+                FILE_SHARE_READ,
+                null,
+                OPEN_EXISTING,
+                flags,
+                null,
+                buffered,
+            );
+            assert_ne!(h as isize, -1);
+            let m = mode(h);
+            close(h);
+            m
+        };
+        let unbuffered = opens::NO_BUFFERING;
+        // (past the cache, in order)
+        assert_eq!(open(GENERIC_READ, unbuffered, false), (true, false));
+        assert_eq!(open(GENERIC_READ, unbuffered, true), (false, true));
+        assert_eq!(
+            open(GENERIC_READ, unbuffered | opens::RANDOM_ACCESS, true),
+            (false, false)
+        );
+        assert_eq!(open(GENERIC_READ, 0, false), (false, false));
+        assert_eq!(open(GENERIC_READ, 0, true), (false, true));
+        assert_eq!(
+            open(GENERIC_READ | GENERIC_WRITE, unbuffered, true),
+            (true, false),
+            "a write open keeps its flags"
+        );
+        // CreateFile2 through its params.
+        let params = params(unbuffered);
+        let at = std::ptr::from_ref(&params).cast();
+        for (buffered, expected) in [(false, (true, false)), (true, (false, true))] {
+            let h = create_file2(
+                path.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ,
+                OPEN_EXISTING,
+                at,
+                buffered,
+            );
+            assert_ne!(h as isize, -1);
+            assert_eq!(mode(h), expected, "CreateFile2, buffered {buffered}");
+            close(h);
+        }
+        // DirectStorage's open: as given, whatever the switch.
+        let h = open_w_as_given(
+            path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            null,
+            OPEN_EXISTING,
+            0,
+            null,
+        );
+        assert_eq!(mode(h), (false, false));
+        close(h);
+        // The exports follow the switch of the process.
+        let h = CreateFileW(
+            path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            null,
+            OPEN_EXISTING,
+            unbuffered,
+            null,
+        );
+        assert_eq!(mode(h), (!opens::buffered(), opens::buffered()));
+        close(h);
+    }
+
+    /// Reads that keep the unbuffered rules (sector-aligned offset, size and
+    /// buffer) read the same bytes buffered as unbuffered, synchronous and
+    /// overlapped, the last one stopping at the file's end.
+    #[test]
+    fn aligned_reads_read_the_same_bytes_either_way() {
+        use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+        use windows_sys::Win32::System::Threading::CreateEventW;
+        const SECTOR: usize = 4096;
+        let bytes: Vec<u8> = (0..3 * SECTOR + 10)
+            .map(|i| (i * 13 + i / 4093) as u8)
+            .collect();
+        let file = Temp::new("aligned.bin", &bytes);
+        let path = file.wide();
+        let null = std::ptr::null_mut();
+        let mut store = vec![0u8; 3 * SECTOR];
+        let skip = store.as_ptr().align_offset(SECTOR);
+        let buffer = &mut store[skip..skip + 2 * SECTOR];
+        for overlapped in [false, true] {
+            let flags = opens::NO_BUFFERING | if overlapped { opens::OVERLAPPED } else { 0 };
+            for buffered in [false, true] {
+                let h = create_file_w(
+                    path.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ,
+                    null,
+                    OPEN_EXISTING,
+                    flags,
+                    null,
+                    buffered,
+                );
+                assert_ne!(h as isize, -1);
+                // Two sectors from sector 1, then two from sector 2 (only
+                // one and 10 bytes are there).
+                for (at, len) in [(SECTOR, 2 * SECTOR), (2 * SECTOR, SECTOR + 10)] {
+                    buffer.fill(0);
+                    let mut n = 0u32;
+                    if overlapped {
+                        // SAFETY: a plain manual-reset event, closed below.
+                        let event =
+                            unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                        let mut o = OVERLAPPED {
+                            hEvent: event,
+                            ..Default::default()
+                        };
+                        o.Anonymous.Anonymous.Offset = at as u32;
+                        let done = ReadFile(
+                            h,
+                            buffer.as_mut_ptr(),
+                            buffer.len() as u32,
+                            null.cast(),
+                            (&raw mut o).cast(),
+                        );
+                        let error = std::io::Error::last_os_error().raw_os_error();
+                        assert!(done != 0 || error == Some(997), "{error:?}"); // ERROR_IO_PENDING
+                        // SAFETY: the read's own handle and OVERLAPPED.
+                        assert_ne!(unsafe { GetOverlappedResult(h.cast(), &o, &mut n, 1) }, 0);
+                        close(event.cast());
+                    } else {
+                        let seek = host!("kernel32.dll", "SetFilePointerEx": extern "system" fn(Handle, i64, *mut i64, u32) -> i32);
+                        assert_ne!(seek(h, at as i64, null.cast(), 0), 0);
+                        assert_ne!(
+                            ReadFile(h, buffer.as_mut_ptr(), buffer.len() as u32, &mut n, null),
+                            0
+                        );
+                    }
+                    assert_eq!(
+                        n as usize, len,
+                        "overlapped {overlapped}, buffered {buffered}, at {at}"
+                    );
+                    assert!(
+                        buffer[..len] == bytes[at..at + len],
+                        "overlapped {overlapped}, buffered {buffered}, at {at}"
+                    );
+                }
+                close(h);
+            }
+        }
     }
 }
