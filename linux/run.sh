@@ -302,13 +302,14 @@ RUN_ARGS=("run" "$GAME_EXE_WIN")
 if [[ "$DRY_RUN" -eq 0 ]]; then
   RUN_ARGS+=("--execute")
 fi
-# options.ini's budget, unless the caller passed one: clap takes it once.
-for arg in "${PASS_ARGS[@]}"; do
-  if [[ "$arg" == "--stream-budget" ]]; then
-    STREAM_BUDGET_ARGS=()
-  fi
-done
+# options.ini's budget, unless the caller passed one of their own: clap takes
+# the flag once, and it takes it in both the separate and the `=` form.
+if larp_has_stream_budget "${PASS_ARGS[@]}"; then
+  STREAM_BUDGET_ARGS=()
+fi
 RUN_ARGS+=("${STREAM_BUDGET_ARGS[@]}" "${PASS_ARGS[@]}")
+printf "ARGS: %s\n" "${RUN_ARGS[*]}"
+printf "ARGS: %s\n" "${RUN_ARGS[*]}"
 
 if [[ "$PRINT_ENV" -eq 1 ]]; then
   cat <<EOF
