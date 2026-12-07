@@ -66,6 +66,11 @@ static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
+static MOUSE_CLICKED: AtomicBool = AtomicBool::new(false);
+static MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static MOUSE_DY: AtomicI32 = AtomicI32::new(0);
+static LAST_CURSOR_POS: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_CURSOR_HWND: AtomicUsize = AtomicUsize::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
 static CAPTURE_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -2418,6 +2423,37 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+fn note_mouse_delta(dx: i32, dy: i32) {
+    MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+    MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+}
+pub(super) fn take_activity() -> (bool, i32, i32) {
+    (MOUSE_CLICKED.swap(false, Ordering::AcqRel), MOUSE_DX.swap(0, Ordering::Relaxed), MOUSE_DY.swap(0, Ordering::Relaxed))
+}
+pub(super) fn reset_activity() {
+    MOUSE_CLICKED.store(false, Ordering::Release);
+    MOUSE_DX.store(0, Ordering::Relaxed);
+    MOUSE_DY.store(0, Ordering::Relaxed);
+    LAST_CURSOR_POS.store(u64::MAX, Ordering::Relaxed);
+    LAST_CURSOR_HWND.store(0, Ordering::Relaxed);
+}
+#[cfg(windows)]
+fn observe_window_mouse_activity(target: usize, message: u32, wparam: usize, lparam: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    match message {
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN => MOUSE_CLICKED.store(true, Ordering::Release),
+        wm::WM_MOUSEWHEEL if ((wparam >> 16) as u16) as i16 != 0 => MOUSE_CLICKED.store(true, Ordering::Release),
+        wm::WM_MOUSEMOVE if !CAPTURED.load(Ordering::Relaxed) => {
+            let (x, y) = ((lparam as i16) as i32, ((lparam >> 16) as i16) as i32);
+            let prev = LAST_CURSOR_POS.swap(((x as u32 as u64) << 32) | (y as u32 as u64), Ordering::Relaxed);
+            if LAST_CURSOR_HWND.swap(target, Ordering::Relaxed) == target && prev != u64::MAX {
+                note_mouse_delta(x.saturating_sub((prev >> 32) as u32 as i32), y.saturating_sub(prev as u32 as i32));
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Acquires, transfers, or releases relative mouse capture for `hwnd`.
 ///
 /// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
@@ -2488,6 +2524,8 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
             }
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
+            LAST_CURSOR_POS.store(u64::MAX, Ordering::Relaxed);
+            LAST_CURSOR_HWND.store(0, Ordering::Relaxed);
             discard_motion();
             tracing::debug!("mouse: released");
         } else if hidden_here != 0 {
@@ -2577,6 +2615,7 @@ pub fn handle_window_message(
     {
         let _ = register_raw_mouse_if_unset(target);
     }
+    observe_window_mouse_activity(target, message, wparam, lparam);
 
     // Fast path for high-rate captured `WM_INPUT` packets: skip `mapmouse::is_map_active()`
     // when the 8 ms poll recently confirmed the map is closed.
@@ -2647,6 +2686,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -2657,6 +2697,7 @@ pub fn handle_window_message(
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
+                    reset_activity();
                     set_capture(hwnd, false);
                 }
             } else {
@@ -2680,6 +2721,7 @@ pub fn handle_window_message(
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
+                reset_activity();
                 set_capture(hwnd, false);
             }
             false
@@ -2842,6 +2884,7 @@ pub fn handle_window_message(
                 RAW_DX.fetch_add(dx, Ordering::Relaxed);
                 RAW_DY.fetch_add(dy, Ordering::Relaxed);
                 if dx != 0 || dy != 0 {
+                    note_mouse_delta(dx, dy);
                     crate::vehicle::note_mouse_motion();
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
