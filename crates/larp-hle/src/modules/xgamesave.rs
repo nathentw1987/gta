@@ -400,14 +400,15 @@ fn take<T>(handle: *mut T) {
 }
 
 impl Provider {
-    /// The provider for the only user and `config` (the service
-    /// configuration id), under `saves`. An empty id names no
-    /// configuration, like none: as a folder name it would be the user's
-    /// folder itself, where the other configurations' folders are.
-    fn open(saves: &Path, config: Option<&str>) -> Result<Provider, HRESULT> {
+    /// The provider for the user `xuid` (its folder: each player's saves
+    /// are their own, `xuser`) and `config` (the service configuration
+    /// id), under `saves`. An empty id names no configuration, like none:
+    /// as a folder name it would be the user's folder itself, where the
+    /// other configurations' folders are.
+    fn open(saves: &Path, xuid: u64, config: Option<&str>) -> Result<Provider, HRESULT> {
         let config = config.filter(|c| !c.is_empty()).unwrap_or("default");
         let root = saves
-            .join(format!("{:016X}", xuser::XUID))
+            .join(format!("{xuid:016X}"))
             .join(file_name(config));
         std::fs::create_dir_all(&root).map_err(|_| NO_ACCESS)?;
         let _saves = saves_lock();
@@ -739,7 +740,7 @@ static SUBMIT: u8 = 0;
 
 extern "system" fn initialize_async(
     _: This,
-    _user: *const c_void,
+    user: *const c_void,
     config: *const c_char,
     _sync_on_demand: bool,
     block: *mut AsyncBlock,
@@ -748,7 +749,12 @@ extern "system" fn initialize_async(
     let result = if saves.parent().is_none_or(|p| p.as_os_str().is_empty()) {
         Err(NO_ACCESS)
     } else {
-        Provider::open(&saves, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
+        // The user the title opens it for: after its "change profile", the
+        // player picked (`xuser::choose`). Without one of ours, the player
+        // signed in now.
+        let xuid = xuser::xuid_of_handle(user).unwrap_or_else(xuser::xuid);
+        tracing::debug!(xuid = format_args!("{xuid:016X}"), "XGameSaveInitializeProvider");
+        Provider::open(&saves, xuid, text(config).as_deref()).map(|p| xasync::bytes(give(p)))
     };
     xasync::finished_with(block, (&raw const INIT).cast(), result)
 }

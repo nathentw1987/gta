@@ -154,6 +154,12 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        // The player picker's hints name the buttons the title's prompts show.
+        larp_hle::settings::name_picker_buttons(match style {
+            Some(larp_game::prompts::Style::PlayStation) => larp_hle::settings::PickerButtons::PlayStation,
+            Some(larp_game::prompts::Style::KeyCaps) => larp_hle::settings::PickerButtons::Keys,
+            None => larp_hle::settings::PickerButtons::Xbox,
+        });
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",

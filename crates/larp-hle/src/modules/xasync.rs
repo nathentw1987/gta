@@ -905,7 +905,7 @@ pub fn XAsyncComplete(block: *mut AsyncBlock, result: HRESULT, required_size: us
 /// Like [`XAsyncComplete`], but only completes the call if `block` still
 /// refers to the exact `expected_context` (guards against a worker finishing
 /// after cancel + block reuse at the same address).
-fn complete_with_context(
+pub(crate) fn complete_with_context(
     block: *mut AsyncBlock,
     expected_context: usize,
     result: HRESULT,

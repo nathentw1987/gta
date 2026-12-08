@@ -12,7 +12,8 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, file, players, save, share, state};
+use crate::modules::xuser;
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -178,6 +179,8 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// The player picker while the title waits for it (`players`).
+    players: Option<players::Picker>,
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -365,8 +368,15 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    // The menu's input runs (`gameinput`'s poll, from the title's first
+    // input on), and with it the player picker: only from now does the
+    // title's "change profile" wait for it (`players_step`); before, an add
+    // would wait for a picker no poll drives, and adds the player as before.
+    xuser::picker_shown(true);
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
+    // The keys pressed since the last poll (the picker types a name with them).
+    let fresh_vks: Vec<u8> = raw_vks.iter().copied().filter(|vk| !s.menu.last_vks.contains(vk)).collect();
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
     // The settings import's file dialog ran on a thread of its own: take its
@@ -384,6 +394,9 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if share::picking() {
         s.menu.held = held;
         return true;
+    }
+    if let Some(block) = players_step(s, held, &fresh_vks) {
+        return block;
     }
     if let Some((started, until)) = s.menu.dialog_release {
         let dialog_held = held != 0 || pad_buttons != 0 || !raw_vks.is_empty();
@@ -534,6 +547,86 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
     true
+}
+
+/// The player picker's share of a poll (`players`): opened when the title
+/// starts to wait for it (`xuser::picking`), and closed by a choice or when
+/// the title stops waiting. `Some(true)` while it is open (the title and
+/// the menu get nothing), `None` when there is none. `fresh_vks`: the keys
+/// pressed since the last poll, which type a player's name.
+fn players_step(s: &mut State, held: u32, fresh_vks: &[u8]) -> Option<bool> {
+    let picking = xuser::picking();
+    if s.menu.players.is_none() && !picking {
+        return None;
+    }
+    let mut pressed = held & !s.menu.held;
+    // Before a choice closes it: what is held then is what the title
+    // is to ignore until it is let go (`players_closed`).
+    s.menu.held = held;
+    let mut changed = pressed != 0;
+    match s.menu.players.as_mut() {
+        None => {
+            // What is held as it opens (the title's own button for it)
+            // counts as held, not as a press on the picker.
+            s.menu.players = Some(players::open(&xuser::seats(), std::time::SystemTime::now()));
+            tracing::info!("user: the player picker is open");
+            changed = true;
+        }
+        Some(_) if !picking => {
+            s.menu.players = None;
+            players_closed(s);
+        }
+        Some(picker) => {
+            let (keys, taken) = players::keyboard(fresh_vks, &s.menu.last_vks, picker.naming());
+            pressed &= !taken;
+            changed |= !keys.is_empty();
+            let now = std::time::SystemTime::now();
+            match players::act(picker, pressed, &keys) {
+                players::Step::Open => {}
+                players::Step::Picked(choice) => {
+                    s.menu.players = None;
+                    xuser::choose(choice);
+                    players_closed(s);
+                }
+                players::Step::Rename(player, name) => match xuser::rename(player, &name) {
+                    Ok(name) => {
+                        let note = larp_core::i18n::format(
+                            "players.renamed",
+                            &[&xuser::default_gamertag(player), &name],
+                        );
+                        players::refresh(picker, &xuser::seats(), now, player, Some(note));
+                    }
+                    Err(why) => picker.note = Some(larp_core::i18n::format("players.not_named", &[&why])),
+                },
+                players::Step::Remove(player) => {
+                    let label = xuser::gamertag_of(player);
+                    let note = match xuser::remove(player) {
+                        Ok(Some(_)) => {
+                            larp_core::i18n::format("players.removed_with_saves", &[&label, &xuser::REMOVED])
+                        }
+                        Ok(None) => larp_core::i18n::format("players.removed", &[&label]),
+                        Err(why) => larp_core::i18n::format("players.not_removed", &[&label, &why]),
+                    };
+                    players::refresh(picker, &xuser::seats(), now, player, Some(note));
+                }
+            }
+        }
+    }
+    if changed && let Some(picker) = &s.menu.players {
+        overlay::show(players::panel(picker));
+    }
+    Some(true)
+}
+
+/// After the player picker: the menu again if it is open, else the picture,
+/// the title ignoring what was held at the choice until it is let go.
+fn players_closed(s: &mut State) {
+    if s.menu.open {
+        show(s);
+    } else {
+        overlay::hide();
+        s.menu.swallow = Some(Swallow::start(s.menu.held, s.menu.last_pad_buttons, &s.menu.last_vks, Instant::now()));
+    }
 }
 
 pub(super) fn close(s: &mut State) {

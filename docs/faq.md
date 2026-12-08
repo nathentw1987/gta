@@ -94,3 +94,11 @@ On foot, `controls.ini` bindings are independent, not context-sensitive override
 - **Defaults:** a direct `larp.exe` run uses `%LOCALAPPDATA%\larp\cache` for derived data and `%LOCALAPPDATA%\larp\data` for saves and settings; on Linux both default under `$XDG_CACHE_HOME/larp`, else `~/.cache/larp`. The packaged Windows launchers set them to `Larp\cache` and `Larp\data`.
 - **Moving them:** set `LARP_CACHE_DIR` and `LARP_DATA_DIR` in the environment that starts `larp.exe`, or launch `larp.exe` directly. The compiled pipeline cache can be moved separately with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `data\<title id>\settings.ini`. `larp.exe config` prints the paths actually in use.
 - **What is safe:** `cache` is derived data and can be recreated; `data` holds saves and must be kept. Both must stay outside the larp source tree, which refuses game-derived output inside it.
+
+---
+
+### 13. Can more than one person play on this PC, each with their own saves?
+Yes. The game's own **change profile** button on its start screen (where a console shows its account picker) opens a player picker over the picture: the players who have saves, the one playing marked, and **New player**, the first player with no saves yet, whose saves start in a folder of their own (`data\7952987A\saves\0009000000000002` and on; player 1 keeps `...0001`, the folder saves always had). **Up / Down** move, **A / Enter** plays as the player on the cursor, **B / Esc** keeps the player you had.
+- **Name a player:** **X / F2**, then type on the keys shown (pad: **A** types, **X** deletes, **LB / RB** switch the case, **Y** is done, **B** goes back) or on the keyboard (**Enter** done, **Esc** back). Up to 15 letters, digits, spaces and `- _ . '`; an empty name gives "Player N" back.
+- **Remove a player:** **Y / Delete**, asked first. Their saves are moved to `data\7952987A\removed-saves`, never deleted; the player playing now cannot be removed.
+- The names and the player last picked (who plays at the next start) are kept in `saves\players.ini`. Graphics settings (`settings.ini`) and the caches are shared by every player.
