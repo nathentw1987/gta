@@ -206,3 +206,10 @@ fn core_reaches_scoped_only_at_known_sites() {
         vec!["struct OpenQuery", "fn synthetic"]
     );
 }
+
+#[test]
+fn rect_source_matches_emit_rect() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let on_disk = std::fs::read_to_string(src.join("emit/rect.rs")).unwrap();
+    assert_eq!(larp_shader::rect_source(), on_disk);
+}

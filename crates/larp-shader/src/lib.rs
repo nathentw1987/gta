@@ -111,6 +111,12 @@ pub fn aux_sources() -> &'static [&'static str] {
     ]
 }
 
+/// The synthetic geometry shader source (`emit/rect.rs`), hashed separately by
+/// `larp-gpu`'s warm manifest only for rectangle-topology pipelines.
+pub fn rect_source() -> &'static str {
+    include_str!("emit/rect.rs")
+}
+
 /// The switches the translation of a shader reads (`LARP_...`): part of
 /// what a kept translation was made with.
 pub const SWITCHES: &[&str] = &[
