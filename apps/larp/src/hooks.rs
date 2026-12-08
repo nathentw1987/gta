@@ -1893,7 +1893,14 @@ fn camera() -> Option<larp_hle::dlssfg::Camera> {
         let record = base + v.table + index as usize * v.record;
         let matrix = ((record + v.camera) as *const [[f32; 4]; 4]).read_volatile();
         let [near, far, fov_degrees, aspect] = ((record + v.perspective) as *const [f32; 4]).read_volatile();
-        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect })
+        let motion_previous = Some(larp_hle::dlssfg::MotionCamera {
+            matrix: ((record + v.motion_previous_camera) as *const [[f32; 4]; 4]).read_volatile(),
+            projection_scale: [
+                ((record + v.motion_previous_projection) as *const f32).read_volatile(),
+                ((record + v.motion_previous_projection + 20) as *const f32).read_volatile(),
+            ],
+        });
+        Some(larp_hle::dlssfg::Camera { matrix, near, far, fov_degrees, aspect, motion_previous })
     }
 }
 

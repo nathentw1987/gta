@@ -74,6 +74,13 @@ impl Opt {
     /// options does not go through the title's settings manager.
     fn when(&self, live: bool) -> When {
         match self.def.when {
+            _ if self.def.target == Target::FrameGenerator
+                && self.env.is_none()
+                && (self.running.map(|i| self.def.choices[i].value) == Some(5.0))
+                    != (self.wanted.map(|i| self.def.choices[i].value) == Some(5.0)) =>
+            {
+                When::Start("switching the XeSS swap chain requires a restart")
+            }
             _ if matches!(self.def.target, Target::HudPlacement | Target::HudScale)
                 && larp_gpu::hud_layout::virtual_hud() =>
             {
@@ -257,6 +264,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" => Some(2.0),
             "3" => Some(3.0),
             "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -356,6 +364,9 @@ fn ours(target: Target, value: Option<f64>) {
 }
 
 fn display_choice(target: Target, text: &str) -> String {
+    if target == Target::FrameGenerator && text == "xess" {
+        return "Intel XeSS".to_owned();
+    }
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
@@ -1241,5 +1252,32 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn xess_generator_is_saved_and_requires_restart_only_when_crossing_its_boundary() {
+        use larp_game::settings::When;
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generator").unwrap();
+        let xess = parse(def, "XeSS").unwrap();
+        let fsr = parse(def, "fsr").unwrap();
+        let dlss = parse(def, "dlss").unwrap();
+        assert_eq!(xess.map(|i| def.choices[i].value), Some(5.0));
+        let mut file = file::File::parse("[picture]\nframe_generator = fsr\n");
+        file.set("frame_generator", "xess", def.page);
+        let saved = file.text();
+        let reloaded = file::File::parse(&saved);
+        let value = reloaded.entries().find(|e| e.key == "frame_generator").unwrap().value;
+        assert_eq!(parse(def, value), Some(xess));
+        let mut opt = Opt { def, wanted: xess, running: fsr, queued: None, title: None, env: None };
+        assert!(matches!(opt.when(true), When::Start(_)));
+        opt.running = xess;
+        assert_eq!(opt.when(true), When::Now);
+        opt.wanted = fsr;
+        assert!(matches!(opt.when(true), When::Start(_)));
+        opt.running = dlss;
+        assert_eq!(opt.when(true), When::Now);
+        let def = SETTINGS.iter().find(|s| s.key == "frame_generation").unwrap();
+        let opt = Opt { def, wanted: parse(def, "off").unwrap(), running: parse(def, "4x").unwrap(), queued: None, title: None, env: None };
+        assert_eq!(opt.when(true), When::Now);
     }
 }

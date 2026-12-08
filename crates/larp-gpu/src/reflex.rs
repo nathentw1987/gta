@@ -170,6 +170,8 @@ pub fn status() -> String {
 /// The mode asked for; at least on while Streamline generates frames,
 /// which needs Reflex.
 fn wanted_now() -> u8 {
+    // One low-latency controller owns the input thread when XeLL is active.
+    if crate::xefg::latency::owns_sleep() { return Mode::Off as u8; }
     let wanted = WANTED.load(Relaxed);
     if wanted == Mode::Off as u8 && crate::slfg::live() && crate::dlssfg::asked_count() != 0 { Mode::On as u8 } else { wanted }
 }
@@ -385,6 +387,7 @@ fn sleep_enabled() -> bool {
 /// The title's update thread is about to run a game tick: the driver's
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
+    crate::xefg::latency::tick_begin();
     let Some(api) = api() else { return };
     let frame = number();
     if sleep_enabled() {
@@ -414,6 +417,7 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    crate::xefg::latency::tick_end();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
@@ -426,6 +430,7 @@ pub fn tick_end() {
 /// for the render thread. Outside a tick (the title's start and end) and at
 /// a tick's second flip, nothing.
 pub fn frame_built() {
+    crate::xefg::latency::built();
     let frame = TICK.load(Relaxed);
     if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
         NOT_BEGUN.fetch_add(1, Relaxed);
@@ -437,6 +442,7 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    crate::xefg::latency::posted(token);
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
@@ -457,6 +463,7 @@ pub fn frame_posted(token: u64) {
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
 pub(crate) fn submit_begin() {
+    crate::xefg::latency::submit();
     let Some(api) = api() else { return };
     let frame = {
         let mut submitting = submitting();

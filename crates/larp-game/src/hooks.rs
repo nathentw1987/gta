@@ -292,6 +292,11 @@ pub struct Viewports {
     /// back and position in the world), and the near and far distance, the
     /// vertical field of view in degrees and the aspect (four floats).
     pub camera: usize,
+    /// Velocity history in the same record. During fast turns the title adjusts
+    /// this camera's rotation, while retaining the previous camera's position.
+    pub motion_previous_camera: usize,
+    /// Previous projection; diagonal X/Y scales are used for velocity endpoints.
+    pub motion_previous_projection: usize,
     pub perspective: usize,
 }
 
@@ -1703,6 +1708,8 @@ const HOOKS: &[Hooks] = &[Hooks {
         thread_flags: 0x12D8,
         thread_mask: 0x26,
         camera: 0xC0,
+        motion_previous_camera: 0x1C0,
+        motion_previous_projection: 0x180,
         perspective: 0x6D0,
     }),
     subrender: Some(&crate::subrender::SUBRENDER),

@@ -16871,8 +16871,10 @@ impl Host {
             crate::slfg::resizing();
             // Not the window shown in any more: until a swap chain is made
             // for another, the helpers that read it find none.
+            if !crate::xefg::before_retire() { return None; }
             SHOWN_IN.store(0, Ordering::Release);
             *presenter = None;
+            crate::xefg::retired();
         }
         if presenter.is_none() {
             *presenter = match self.presenter(width, height, format) {
@@ -16889,6 +16891,7 @@ impl Host {
             settle_now(WHY_SYNC);
             crate::dlssfg::before_resize();
             crate::slfg::resizing();
+            if !crate::xefg::before_resize() { return None; }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -16920,6 +16923,7 @@ impl Host {
         // Streamline's frame generation (`crate::slfg`): the swap chain is
         // its own and generates at our present; larp's own stays out.
         let streamline = crate::slfg::live();
+        let xe_hudless = if crate::xefg::presents() { crate::hudless::presented(&shown.texture) } else { None };
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
@@ -16974,13 +16978,34 @@ impl Host {
                 *state = next;
             };
             if whole {
+                if let Some(hudless) = &xe_hudless {
+                    list.ResourceBarrier(&[transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    crate::xefg::tag(copy, hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                    list.ResourceBarrier(&[transition(hudless, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    copy.hold(Box::new(hudless.clone()));
+                } else {
+                    crate::xefg::tag(copy, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
+                }
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
             }
             if drawn {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 if !whole {
+                    if let Some(hudless) = &xe_hudless {
+                        // Scale the scene before tagging it, then draw the real picture with its UI.
+                        // The SDK snapshots this full-size scene with RV_ONLY_NOW on the same list.
+                        let readable = D3D12_RESOURCE_STATES(0x40 | 0x80);
+                        list.ResourceBarrier(&[transition(hudless, D3D12_RESOURCE_STATE_COPY_DEST, readable)]);
+                        crate::planes::record(self, list, &back, [width, height], format, hudless, format, false);
+                        crate::xefg::tag(copy, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                        list.ResourceBarrier(&[transition(hudless, readable, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        copy.hold(Box::new(hudless.clone()));
+                    }
                     crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    if xe_hudless.is_none() {
+                        crate::xefg::tag(copy, &back, D3D12_RESOURCE_STATE_RENDER_TARGET, [width, height]);
+                    }
                 }
                 for plane in &over {
                     crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
@@ -17044,7 +17069,9 @@ impl Host {
                 if streamline {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
+                crate::xefg::before_present();
                 presented(p.swap_chain.Present(0, present_flags()));
+                crate::xefg::after_present();
                 if streamline {
                     crate::slfg::after_present();
                 }
@@ -17132,10 +17159,12 @@ impl Host {
             };
             // With Streamline's frame generation: through its factory proxy
             // and on its queue proxy, so the swap chain is its proxy.
-            let proxied = crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
+            let proxied = if crate::xefg::selected() { None } else { crate::slfg::swap_chain_factory(&factory).map(|(proxy, queue)| {
                 proxy.CreateSwapChainForHwnd(&queue, hwnd, &desc, None, None).and_then(|s| s.cast::<IDXGISwapChain3>())
-            });
-            let swap_chain = match proxied {
+            }) };
+            let swap_chain = if let Some(intel) = crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc, self.is_amd() && !on_wine()) {
+                intel
+            } else { match proxied {
                 Some(Ok(swap_chain)) => {
                     crate::slfg::swap_chain_made(true, None);
                     swap_chain
@@ -17149,7 +17178,7 @@ impl Host {
                 None => factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
-            };
+            }};
             crate::hdr::apply_swap_chain(&swap_chain, format);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
