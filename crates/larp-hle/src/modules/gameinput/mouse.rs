@@ -3069,6 +3069,11 @@ const DRAG_DEAD_ZONE: f32 = 0.24;
 /// Drags shorter than this (stick units) stay centered.
 const DRAG_REST: f32 = 0.02;
 const DEFAULT_DRAG_RANGE: f32 = 400.0;
+const WHEEL_STICK_RANGE: f32 = 160.0;
+
+fn wheel_stick_range(sens: f32) -> f32 {
+    WHEEL_STICK_RANGE / sens.clamp(0.25, 4.0)
+}
 
 /// `stick_drag_range` / `LARP_STICK_DRAG_RANGE`: mouse counts from the center
 /// to a full stick (400 by default: about half an inch at 800 DPI).
@@ -3078,14 +3083,15 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
+/// Where the puzzle drag and radial wheel stick have put each stick (raw, before the dead-zone clear).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
     right: Option<(f32, f32)>,
+    wheel: Option<(f32, f32)>,
 }
 
-static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None });
+static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, wheel: None });
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3368,12 +3374,16 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
-    let (left_drag, right_drag) = {
+    let wheel_stick_active =
+        wheel_open && captured && !map_open && !rs_mouse_held && !left_drag_held && !right_drag_held;
+    let wheel_range = wheel_stick_range(sens);
+    let (left_drag, right_drag, wheel_stick) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         let range = drag_range();
         (
             advance_drag(&mut d.left, left_drag_held, dx, dy, range, invert_y),
             advance_drag(&mut d.right, right_drag_held, dx, dy, range, invert_y),
+            advance_drag(&mut d.wheel, wheel_stick_active, dx, dy, wheel_range, false),
         )
     };
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
@@ -3383,6 +3393,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         r
     } else if left_drag.is_some() {
         (0.0, 0.0)
+    } else if let Some(w) = wheel_stick {
+        w
     } else if flight_mouse {
         let (mx, my) = smooth_mouse_stick(dx, dy, sens, invert_y);
         left_x = stronger(left_x, mx);
@@ -5314,5 +5326,34 @@ mod tests {
         assert_eq!(ijkl_right_stick(&[ks(b'J')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'K')], true, &cfg.flight), (0.0, 0.0));
         assert_eq!(ijkl_right_stick(&[ks(b'L')], true, &cfg.flight), (0.0, 0.0));
+    }
+
+    #[test]
+    fn radial_wheel_virtual_stick_holds_angle_tracks_rim_and_recenters_on_close() {
+        assert!((wheel_stick_range(1.0) - WHEEL_STICK_RANGE).abs() < 1e-6);
+        assert!((wheel_stick_range(2.0) - WHEEL_STICK_RANGE / 2.0).abs() < 1e-6);
+        assert!((wheel_stick_range(0.1) - WHEEL_STICK_RANGE / 0.25).abs() < 1e-6);
+        assert!((wheel_stick_range(10.0) - WHEEL_STICK_RANGE / 4.0).abs() < 1e-6);
+
+        let range = wheel_stick_range(1.0);
+        let mut slot = None;
+
+        // Opening with no motion starts centered.
+        assert_eq!(advance_drag(&mut slot, true, 0.0, 0.0, range, false), Some((0.0, 0.0)));
+
+        // Moving right pushes East and reaches full stick at `range`.
+        let east = advance_drag(&mut slot, true, range, 0.0, range, false).unwrap();
+        assert!((east.0 - 1.0).abs() < 1e-6 && east.1.abs() < 1e-6);
+
+        // Stopping mouse holds East (never snaps back to center).
+        assert_eq!(advance_drag(&mut slot, true, 0.0, 0.0, range, false), Some(east));
+
+        // Moving mouse up (-dy with invert_y=false) steers smoothly into North-East (+y).
+        let ne = advance_drag(&mut slot, true, 0.0, -range, range, false).unwrap();
+        assert!(ne.0 > 0.5 && ne.1 > 0.5, "mouse up must push wheel stick up (+y): {ne:?}");
+
+        // Closing radial wheel immediately clears and recenters the slot.
+        assert_eq!(advance_drag(&mut slot, false, 40.0, 40.0, range, false), None);
+        assert_eq!(advance_drag(&mut slot, true, 0.0, 0.0, range, false), Some((0.0, 0.0)));
     }
 }
