@@ -167,16 +167,18 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 
 /// The pool budget to lower the title's to: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
-/// third of the smaller of that and the process's current card budget,
-/// else none (the title's stands). The classification is by the adapter's
-/// physical memory, not the process budget (which moves with other
-/// processes and `--card-budget`): a large card under pressure is not a
-/// small card. The title's budgets are sized for a console's memory and
-/// it asks the system nothing, so on an 8 GB card the unasked-for budget
-/// streams past what the card can hold beside the title's other memory
-/// and the layer's own heaps; a third leaves that memory its room while
-/// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
+/// third of the smaller of that and the process's current card budget (or
+/// a third of dedicated memory alone when `process_budget == 0`, which can
+/// mean either unavailable DXGI video memory figures or an exhausted live
+/// process budget; in both cases lowering to a third of dedicated memory is
+/// the safe direction), else none (the title's stands). The classification is
+/// by the adapter's physical memory, not the process budget (which moves with
+/// a large card under pressure is not a small card. The title's budgets are
+/// sized for a console's memory and it asks the system nothing, so on an
+/// 8 GB card the unasked-for budget streams past what the card can hold
+/// beside the title's other memory and the layer's own heaps; a third
+/// leaves that memory its room while staying near the 2500 MB the setup
+/// guide recommends there. [`lower_budget`] still only ever lowers.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -184,7 +186,8 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let effective = if process_budget == 0 { physical } else { process_budget.min(physical) };
+    (effective / 3) & !0xFFFF
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -1277,10 +1280,12 @@ mod tests {
         // gate (pressure, or a low --card-budget) is not a small card.
         assert_eq!(auto_stream_budget(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 4 << 30, 16 << 30), 0);
-        // At and above the physical gate, and with either figure unknown,
-        // nothing is asked for.
+        // At and above the physical gate, and with physical unknown, nothing is
+        // asked for; when process budget is unavailable (0) on a <10 GiB card,
+        // fall back to a third of physical memory.
         assert_eq!(auto_stream_budget(0, 10 << 30, 10 << 30), 0);
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
+        assert_eq!(auto_stream_budget(0, 0, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
     }
