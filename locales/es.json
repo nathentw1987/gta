@@ -471,6 +471,7 @@
         "status.ditto_version_answers": "{0} responde.",
         "status.dlss_answers": "DLSS responde.",
         "status.exposure_active": "Activa: {0} EV ({1}x de brillo lineal).",
+        "status.fg_anr_active": "ANR genera {0} por cada frame ({1}×).",
         "status.fg_ditto_active": "DittoSR genera {0} por cada frame ({1}×).",
         "status.fg_dlss_active": "DLSS genera {0} por fotograma ({1}x).",
         "status.fg_fsr_active": "FSR genera {0} por fotograma ({1}x), con {2}.",

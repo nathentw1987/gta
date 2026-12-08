@@ -473,6 +473,7 @@
         "status.ditto_version_answers": "{0} antwortet.",
         "status.dlss_answers": "DLSS aktiv.",
         "status.exposure_active": "Aktiv: {0} EV ({1}x lineare Helligkeit).",
+        "status.fg_anr_active": "ANR erzeugt {0} pro Frame ({1}x).",
         "status.fg_ditto_active": "DittoSR erzeugt {0} pro Frame ({1}x).",
         "status.fg_dlss_active": "DLSS erzeugt {0} pro Frame ({1}x).",
         "status.fg_fsr_active": "FSR erzeugt {0} pro Frame ({1}x), über {2}.",

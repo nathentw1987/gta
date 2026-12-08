@@ -473,6 +473,7 @@
         "status.ditto_version_answers": "{0} répond.",
         "status.dlss_answers": "DLSS actif.",
         "status.exposure_active": "Actif : {0} EV ({1}x luminosité linéaire).",
+        "status.fg_anr_active": "ANR génère {0} image(s) par frame ({1}x).",
         "status.fg_ditto_active": "DittoSR génère {0} image(s) par frame ({1}x).",
         "status.fg_dlss_active": "DLSS génère {0} image(s) par frame ({1}x).",
         "status.fg_fsr_active": "FSR génère {0} image(s) par frame ({1}x), via {2}.",

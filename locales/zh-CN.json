@@ -473,6 +473,7 @@
         "status.ditto_version_answers": "{0} 已响应。",
         "status.dlss_answers": "DLSS 运行中。",
         "status.exposure_active": "已启用：{0} EV（{1}x 线性亮度）。",
+        "status.fg_anr_active": "ANR 每帧生成 {0} 帧 ({1}x)。",
         "status.fg_ditto_active": "DittoSR 每帧生成 {0} 帧 ({1}x)。",
         "status.fg_dlss_active": "DLSS 正在为每帧生成 {0} 帧（{1}x）。",
         "status.fg_fsr_active": "FSR 正在为每帧生成 {0} 帧（{1}x），版本 {2}。",

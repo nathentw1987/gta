@@ -340,7 +340,7 @@ const FFX_DEPTH_INVERTED: u32 = 1 << 3;
 const FFX_AUTO_EXPOSURE: u32 = 1 << 5;
 
 // NGX constants (`nvsdk_ngx_defs.h`).
-const NGX_VERSION_API: u32 = 0x15;
+pub(crate) const NGX_VERSION_API: u32 = 0x15;
 const NGX_ENGINE_CUSTOM: i32 = 0;
 const NGX_FEATURE_SUPER_SAMPLING: i32 = 1;
 const DLSS_IS_HDR: i32 = 1 << 0;

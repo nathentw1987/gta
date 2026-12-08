@@ -467,6 +467,7 @@
     "status.ditto_version_answers": "{0} активен.",
     "status.dlss_answers": "DLSS активен.",
     "status.exposure_active": "Активно: {0} EV ({1}x линейной яркости).",
+    "status.fg_anr_active": "ANR генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_ditto_active": "DittoSR генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_dlss_active": "DLSS генерирует {0} кадр. на каждый кадр ({1}x).",
     "status.fg_fsr_active": "FSR генерирует {0} кадр. на каждый кадр ({1}x), {2}.",
