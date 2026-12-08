@@ -425,8 +425,12 @@ impl Layout {
             && matches!(d.block, 1 | 4)
             && d.samples.is_power_of_two()
             && d.samples <= 8
-            && (d.samples == 1 || (d.dimension == Dimension::Tex2d && d.mips == 1))
-            && (d.dimension != Dimension::Tex1d || d.height == 1)
+            && (d.samples == 1
+                || (d.block == 1
+                    && d.dimension == Dimension::Tex2d
+                    && d.mips == 1
+                    && d.swizzle != Swizzle::LINEAR))
+            && (d.dimension != Dimension::Tex1d || (d.height == 1 && d.block == 1))
             && (d.dimension != Dimension::Tex3d
                 || matches!(d.swizzle.0, 0 | 5 | 9 | 17 | 21 | 24..=27));
         if !valid {
@@ -1435,10 +1439,10 @@ pub fn format(dxgi: u32) -> Option<Format> {
         1..=4 => (16, 1, false),
         9..=18 => (8, 1, false),
         19..=22 | 44..=47 => (4, 1, true),
-        23..=43 | 67 | 87..=93 | 116 | 117 => (4, 1, false),
+        23..=43 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, false),
         48..=59 | 85 | 86 | 115 => (2, 1, false),
         118..=120 => (2, 1, true),
-        60..=65 => (1, 1, false),
+        60..=65 | 190 => (1, 1, false),
         70..=72 | 79..=81 => (8, 4, false),
         73..=78 | 82..=84 | 94..=99 => (16, 4, false),
         _ => return None,
@@ -2296,5 +2300,86 @@ mod tests {
             checked > 100,
             "only {checked} random descriptions were valid"
         );
+    }
+
+    #[test]
+    fn rejects_invalid_msaa_and_1d_bc_descriptors() {
+        let base = Desc {
+            dimension: Dimension::Tex2d,
+            width: 64,
+            height: 64,
+            depth: 1,
+            mips: 1,
+            element_bytes: 16,
+            block: 4,
+            samples: 1,
+            swizzle: Swizzle::SW_64KB_S,
+        };
+        assert_eq!(Layout::new(&Desc { samples: 4, ..base }), Err(Error::Invalid));
+        for samples in [2u32, 4, 8] {
+            assert_eq!(
+                Layout::new(&Desc {
+                    block: 1,
+                    element_bytes: 4,
+                    samples,
+                    swizzle: Swizzle::LINEAR,
+                    ..base
+                }),
+                Err(Error::Invalid)
+            );
+            assert!(
+                Layout::new(&Desc {
+                    block: 1,
+                    element_bytes: 4,
+                    samples,
+                    swizzle: Swizzle::SW_64KB_S,
+                    ..base
+                })
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            Layout::new(&Desc {
+                dimension: Dimension::Tex1d,
+                height: 1,
+                ..base
+            }),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
+    fn console_formats_189_to_191_have_layouts() {
+        for (dxgi, reference_dxgi, bytes) in [(189, 28, 4), (190, 61, 1), (191, 28, 4)] {
+            let fmt = format(dxgi).unwrap();
+            assert_eq!(
+                fmt,
+                Format {
+                    bytes,
+                    block: 1,
+                    stencil: false,
+                }
+            );
+            let ref_fmt = format(reference_dxgi).unwrap();
+            let make = |f: Format| {
+                Layout::new(&Desc {
+                    dimension: Dimension::Tex2d,
+                    width: 256,
+                    height: 128,
+                    depth: 2,
+                    mips: 4,
+                    element_bytes: f.bytes,
+                    block: f.block,
+                    samples: 1,
+                    swizzle: Swizzle::SW_64KB_S,
+                })
+                .unwrap()
+            };
+            let layout = make(fmt);
+            let reference = make(ref_fmt);
+            assert_eq!(layout.size, reference.size);
+            assert_eq!(layout.slice_size, reference.slice_size);
+            assert_eq!(layout.mips, reference.mips);
+        }
     }
 }
