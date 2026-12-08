@@ -978,6 +978,7 @@ pub use make::configure_graphics_pipeline_residency;
 /// Keeps compiled host pipelines, and the list of the pipelines the title
 /// creates, in `dir` (a folder of the cache) across runs.
 pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    make::prefetch::start(&dir);
     blobs::use_pipeline_cache(dir);
 }
 
@@ -1014,6 +1015,7 @@ pub(crate) fn prepare_host() {
 /// (`blobs::end`), and the title's creations the lists on disk lack
 /// (`created::save`).
 pub fn save_pipeline_cache() {
+    make::prefetch::stop();
     blobs::end();
     blobs::save_created();
 }
