@@ -140,6 +140,8 @@
         "look.start.graphics_preset.label": "Performans profili",
         "look.start.haptics_gain.about": "USB DualSense PadHaptics aktüatörleri için canlı ses kazancı (dB). Varsayılan +8 dB’dir.",
         "look.start.haptics_gain.label": "DualSense haptics kazancı",
+        "look.start.hdr.about": "Yerel HDR10 çıkışını etkinleştirir. HDR destekli ekran ve Windows'ta açık HDR gerekir; değişiklik oyun yeniden başlatıldığında geçerli olur.",
+        "look.start.hdr.label": "HDR çıkışı",
         "look.start.invert_y.about": "Fareyi ileri itmek aşağı bakar.",
         "look.start.invert_y.label": "Fare Y eksenini ters çevir",
         "look.start.mfg_unlocker.about": "Çoklu kare üretimi kilit açıcıyı yükler (mfg klasöründeki winmm.dll); DLSS çoklu kare üretimi olmayan kartlar için. streamline klasöründe NVIDIA Streamline dosyaları (sl.interposer.dll ve eklentileri) gerekir.",

@@ -143,6 +143,8 @@
         "look.start.graphics_preset.label": "性能预设",
         "look.start.haptics_gain.about": "DualSense USB PadHaptics 致动器的实时增益（dB）。默认 +8 dB。",
         "look.start.haptics_gain.label": "DualSense 触觉增益",
+        "look.start.hdr.about": "启用原生 HDR10 输出。需要支持 HDR 的显示器，并在 Windows 中开启 HDR；重新启动游戏后生效。",
+        "look.start.hdr.label": "HDR 输出",
         "look.start.invert_y.about": "向前移动鼠标会向下看。",
         "look.start.invert_y.label": "反转鼠标 Y 轴",
         "look.start.mfg_unlocker.about": "加载多帧生成解锁器（mfg 文件夹中的 winmm.dll），用于不支持 DLSS 多帧生成的显卡。需要在 streamline 文件夹中放入 NVIDIA Streamline 的文件（sl.interposer.dll 及其插件）。",

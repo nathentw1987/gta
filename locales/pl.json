@@ -139,6 +139,8 @@
         "look.start.graphics_preset.label": "Profil wydajności",
         "look.start.haptics_gain.about": "Wzmocnienie na żywo (w dB) dla haptyki USB PadHaptics w DualSense. Domyślnie +8 dB.",
         "look.start.haptics_gain.label": "Wzmocnienie haptyki DualSense",
+        "look.start.hdr.about": "Włącza natywne wyjście HDR10. Wymaga ekranu HDR i włączonego HDR w Windows; zmiana zacznie działać po ponownym uruchomieniu gry.",
+        "look.start.hdr.label": "Wyjście HDR",
         "look.start.invert_y.about": "Ruch myszy do przodu kieruje widok w dół.",
         "look.start.invert_y.label": "Odwróć oś Y myszy",
         "look.start.mfg_unlocker.about": "Włącza wbudowane odblokowanie generowania wielu klatek (2x do 6x na RTX 40/50) i wczytuje zewnętrzną bibliotekę DLL z folderu mfg\\, jeśli istnieje (RTX 30/20, wymaga plików NVIDIA Streamline w folderze streamline).",

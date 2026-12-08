@@ -140,6 +140,8 @@
         "look.start.graphics_preset.label": "Preset prestazioni",
         "look.start.haptics_gain.about": "Guadagno subito attivo (in dB) degli attuatori per la vibrazione PadHaptics del DualSense USB. Il valore predefinito è +8 dB.",
         "look.start.haptics_gain.label": "Guadagno vibrazione DualSense",
+        "look.start.hdr.about": "Attiva l'uscita HDR10 nativa. Richiede uno schermo compatibile con HDR e l'HDR attivato in Windows; ha effetto dopo il riavvio del gioco.",
+        "look.start.hdr.label": "Uscita HDR",
         "look.start.invert_y.about": "Muovendo il mouse in avanti si guarda in basso.",
         "look.start.invert_y.label": "Inverti asse Y del mouse",
         "look.start.mfg_unlocker.about": "Attiva lo sblocco integrato della generazione multi-frame (da 2x a 6x su RTX 40/50) e carica una DLL mfg\\ esterna se presente (RTX 30/20, richiede i file di NVIDIA Streamline nella cartella streamline).",
