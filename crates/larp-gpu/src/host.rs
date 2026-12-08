@@ -8025,11 +8025,7 @@ impl Host {
         let (lease, list) = self.small_list()?;
         crate::cardzones::layer(&list, false, "layer: title's waits for earlier work, recorded again");
         let recorded = crate::barriers::sync_on(&list).is_ok();
-        // (A list not sent is not closed for the card's times: they are
-        // not read.)
-        if recorded {
-            crate::cardzones::layer_close(&list);
-        }
+        crate::cardzones::layer_end(&list, recorded);
         // SAFETY: an open list of ours; closed also where nothing was
         // recorded, as a list kept is.
         let closed = unsafe { list.Close() }.is_ok();
@@ -11916,10 +11912,14 @@ impl HostList {
         self.own_back();
         crate::cardzones::close(self);
         let open = self.pix_depth.swap(0, Ordering::Relaxed);
-        for _ in 0..open {
+        for depth in (1..=open).rev() {
+            // The GPU markers' range, where it lies on top of this event.
+            crate::gpumarks::before_title_end(self, depth);
             // SAFETY: an open host list; balances open BeginEvent calls before Close.
             unsafe { self.list.EndEvent() };
         }
+        // The GPU markers' range, where it lies under none of the title's.
+        crate::gpumarks::close(self);
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -12498,11 +12498,13 @@ impl HostList {
 
     /// Records a matching PIX `EndEvent` if an open PIX `BeginEvent` exists on this list.
     pub(crate) fn pix_end_event(&self) {
-        if self
+        if let Ok(depth) = self
             .pix_depth
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
-            .is_ok()
         {
+            // A GPU markers' range open on top of this event is ended
+            // first, so this `EndEvent` ends the title's own.
+            crate::gpumarks::before_title_end(self, depth);
             // SAFETY: an open host list with a matching open BeginEvent on this list.
             unsafe { self.list.EndEvent() };
         }
@@ -12510,6 +12512,12 @@ impl HostList {
 
     #[cfg(test)]
     pub(crate) fn pix_depth(&self) -> u32 {
+        self.pix_depth.load(Ordering::Relaxed)
+    }
+
+    /// How many of the title's PIX events are open on the list
+    /// (`crate::gpumarks` keeps its ranges clear of them).
+    pub(crate) fn title_pix_depth(&self) -> u32 {
         self.pix_depth.load(Ordering::Relaxed)
     }
 

@@ -218,6 +218,8 @@ pub(crate) struct OnList {
     /// What the last mark was for (0: none since the reset).
     key: AtomicU64,
     marks: Mutex<Marks>,
+    /// The named range open on the list (`LARP_GPU_MARKERS`).
+    pub(crate) event: crate::gpumarks::Open,
 }
 
 impl OnList {
@@ -227,6 +229,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
+        self.event.reset();
         if !on() {
             return;
         }
@@ -279,18 +282,49 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+/// [`marking`]: lists take timestamps ([`on`]).
+const ZONES: u8 = 1;
+/// [`marking`]: lists take named ranges ([`crate::gpumarks::on`]).
+const EVENTS: u8 = 2;
+
+/// What [`mark`] does in this run, [`ZONES`] and [`EVENTS`], read once
+/// into one cached byte: with both off (every run without a profiler or
+/// `LARP_GPU_MARKERS`) a mark is one load and a compare.
+#[inline(always)]
+fn marking() -> u8 {
+    static MARKING: OnceLock<u8> = OnceLock::new();
+    *MARKING.get_or_init(|| marking_of(on(), crate::gpumarks::on()))
+}
+
+/// [`marking`] from the two switches.
+fn marking_of(zones: bool, events: bool) -> u8 {
+    (if zones { ZONES } else { 0 }) | (if events { EVENTS } else { 0 })
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
-/// phase of the title's.
+/// phase of the title's. With the GPU markers on, a named range there too
+/// ([`crate::gpumarks`]).
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    let marking = marking();
+    if marking == 0 {
         return;
     }
+    let (zones, events) = (marking & ZONES != 0, marking & EVENTS != 0);
     let scope = SCOPE.get();
     let key = (what ^ scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
-    if list.zones.key.load(Ordering::Relaxed) != key {
-        marked(&list.list, &list.zones, key, scope, name());
+    let zone = zones && list.zones.key.load(Ordering::Relaxed) != key;
+    let event = events && !list.zones.event.is(key);
+    if !zone && !event {
+        return;
+    }
+    let name = name();
+    if event {
+        crate::gpumarks::mark(list, key, scope, &name);
+    }
+    if zone {
+        marked(&list.list, &list.zones, key, scope, name);
     }
 }
 
@@ -334,6 +368,8 @@ fn marked(
 
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
+/// (The GPU markers' range is closed later, with the title's PIX events:
+/// `HostList::close`.)
 pub(crate) fn close(list: &HostList) {
     if !on() {
         return;
@@ -416,6 +452,9 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
+    if crate::gpumarks::on() {
+        crate::gpumarks::layer(list, name);
+    }
     if !on() || !(times() || larp_tracy::connected()) {
         return;
     }
@@ -439,9 +478,24 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
     LAYERS.with(|l| l.borrow_mut().push(layer));
 }
 
+/// Before a list of the layer's own is closed, `sent` telling whether it is
+/// submitted: the card's times are closed only on a list that is sent (those
+/// of one not sent are not read), the PIX range [`layer`] opened on every
+/// list, so none stays open on a list kept for reuse.
+pub(crate) fn layer_end(list: &ID3D12GraphicsCommandList, sent: bool) {
+    if sent {
+        layer_close(list);
+    } else {
+        crate::gpumarks::layer_close(list);
+    }
+}
+
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
+    if crate::gpumarks::on() {
+        crate::gpumarks::layer_close(list);
+    }
     if !on() {
         return;
     }
@@ -1301,5 +1355,18 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod marking_tests {
+    use super::{EVENTS, ZONES, marking_of};
+
+    #[test]
+    fn marking_is_zero_only_with_both_off() {
+        assert_eq!(marking_of(false, false), 0);
+        assert_eq!(marking_of(true, false), ZONES);
+        assert_eq!(marking_of(false, true), EVENTS);
+        assert_eq!(marking_of(true, true), ZONES | EVENTS);
     }
 }
