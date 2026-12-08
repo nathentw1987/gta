@@ -31,6 +31,7 @@
 //! EXPRESS OR IMPLIED.
 
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A swizzle mode, by its hardware number (addrlib's `ADDR_SW_*` order).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1013,10 +1014,12 @@ impl Layout {
 
         // A large detile (a 2K/4K mip 0, or a 3D mip of many slices; 8 MiB
         // or more) is split into up to 4 bands of macro-tile rows across all
-        // its slices, one thread each: each band writes its own rows of the
-        // linear copy. Smaller ones, and tiling (which writes the tiled
-        // copy, where bands interleave), run inline: at 1-4 MiB (2K R8, 1K
-        // BC7 4KB_S) starting the threads cost more than the copy.
+        // its slices: each band writes its own rows of the linear copy. The
+        // caller runs one band and helper threads the others, as many as
+        // the process-wide budget has free ([`Helpers`]). Smaller ones, and
+        // tiling (which writes the tiled copy, where bands interleave), run
+        // inline: at 1-4 MiB (2K R8, 1K BC7 4KB_S) starting the threads
+        // cost more than the copy.
         const PARALLEL_MIN_BYTES: usize = 8 << 20;
         let units = depth as usize * tile_rows;
         let unit_at = |u: usize| (u / tile_rows) * depth_pitch + (u % tile_rows) * bh * row_pitch;
@@ -1024,7 +1027,7 @@ impl Layout {
         // Bands split the linear rows in order: they must not overlap, which
         // a depth pitch shorter than a slice's rows would make them.
         let ordered = depth == 1 || depth_pitch >= (m.height as usize - 1) * row_pitch + bytes;
-        let workers = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
+        let wanted = if DETILE && ordered && units >= 8 && total >= PARALLEL_MIN_BYTES {
             std::thread::available_parallelism()
                 .map_or(1, |n| n.get())
                 .min(4)
@@ -1033,6 +1036,8 @@ impl Layout {
         } else {
             1
         };
+        let helpers = Helpers::take(&DETILE_HELPERS_BUSY, wanted.saturating_sub(1));
+        let workers = 1 + helpers.0;
         if workers <= 1 {
             for u in 0..units {
                 tile_row(src, dst, 0, (u / tile_rows) as u32, u % tile_rows);
@@ -1053,15 +1058,60 @@ impl Layout {
                 rest = tail;
                 let band_start = at;
                 at = band_end;
-                scope.spawn(move || {
+                let mut run = move || {
                     for u in u0..u1 {
                         tile_row(src, band, band_start, (u / tile_rows) as u32, u % tile_rows);
                     }
-                });
+                };
+                if u1 < units {
+                    scope.spawn(run);
+                } else {
+                    // The last band: the caller's own.
+                    run();
+                }
                 u0 = u1;
             }
         });
+        drop(helpers);
         Ok(())
+    }
+}
+
+/// Helper threads that all detiles in the process may run at once. The
+/// texture thread, the drains, mip readbacks and XG copy-outs can each be
+/// in a large detile at the same time: between them they start no more
+/// than this many threads, beside their own.
+const DETILE_HELPERS: usize = 3;
+
+/// How many of [`DETILE_HELPERS`] are running now.
+static DETILE_HELPERS_BUSY: AtomicUsize = AtomicUsize::new(0);
+
+/// Helper threads one detile holds from a budget, given back on drop.
+struct Helpers<'a>(usize, &'a AtomicUsize);
+
+impl<'a> Helpers<'a> {
+    /// Up to `want` helpers, as many as are free now (none if none are):
+    /// a detile that finds the budget spent runs its bands inline.
+    fn take(busy: &'a AtomicUsize, want: usize) -> Self {
+        let mut now = busy.load(Ordering::Relaxed);
+        loop {
+            let n = want.min(DETILE_HELPERS.saturating_sub(now));
+            if n == 0 {
+                return Helpers(0, busy);
+            }
+            match busy.compare_exchange_weak(now, now + n, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) => return Helpers(n, busy),
+                Err(seen) => now = seen,
+            }
+        }
+    }
+}
+
+impl Drop for Helpers<'_> {
+    fn drop(&mut self) {
+        if self.0 > 0 {
+            self.1.fetch_sub(self.0, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1612,7 +1662,11 @@ mod tests {
         let step_x = (m.width / 17).max(1);
         let step_y = (m.height / 17).max(1);
         for z in 0..m.depth {
-            let z_coord = if desc.dimension == Dimension::Tex3d { z } else { slice };
+            let z_coord = if desc.dimension == Dimension::Tex3d {
+                z
+            } else {
+                slice
+            };
             for y in (0..m.height).step_by(step_y as usize) {
                 for x in (0..m.width).step_by(step_x as usize) {
                     let off = layout.offset(mip, x, y, z_coord).unwrap() as usize;
@@ -1634,7 +1688,10 @@ mod tests {
         for z in 0..m.depth as usize {
             for y in 0..m.height as usize {
                 let off = z * depth_pitch + y * row_pitch;
-                assert_eq!(&redetiled[off..off + row_bytes], &linear[off..off + row_bytes]);
+                assert_eq!(
+                    &redetiled[off..off + row_bytes],
+                    &linear[off..off + row_bytes]
+                );
             }
         }
     }
@@ -1743,6 +1800,70 @@ mod tests {
                 extra_pitch,
             );
         }
+    }
+
+    /// The helper budget hands out at most `DETILE_HELPERS` at once, what
+    /// is left when less is free, none when it is spent, and takes them
+    /// back on drop.
+    #[test]
+    fn detile_helpers_are_bounded_across_callers() {
+        let busy = AtomicUsize::new(0);
+        let a = Helpers::take(&busy, 3);
+        assert_eq!(a.0, 3);
+        let b = Helpers::take(&busy, 3);
+        assert_eq!(b.0, 0, "a spent budget gives none: the detile runs inline");
+        drop(a);
+        let c = Helpers::take(&busy, 2);
+        let d = Helpers::take(&busy, 3);
+        assert_eq!((c.0, d.0), (2, 1), "only what is free");
+        drop((b, c, d));
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+
+        // Many callers at once never hold more than the budget.
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..2000 {
+                        let h = Helpers::take(&busy, 3);
+                        peak.fetch_max(busy.load(Ordering::SeqCst), Ordering::SeqCst);
+                        drop(h);
+                    }
+                });
+            }
+        });
+        assert!(peak.load(Ordering::SeqCst) <= DETILE_HELPERS);
+        assert_eq!(busy.load(Ordering::SeqCst), 0);
+    }
+
+    /// Large detiles on several threads at once (as the texture thread, the
+    /// drains, mip readbacks and XG copy-outs can be) share the helpers and
+    /// each still writes exactly its own bytes, also when some find none
+    /// free and run inline.
+    #[test]
+    fn large_detiles_at_once_share_the_helpers() {
+        std::thread::scope(|s| {
+            for extra_pitch in [0, 64, 0, 64] {
+                s.spawn(move || {
+                    verify_roundtrip(
+                        Desc {
+                            dimension: Dimension::Tex2d,
+                            width: 2048,
+                            height: 1024,
+                            depth: 1,
+                            mips: 1,
+                            element_bytes: 4,
+                            block: 1,
+                            samples: 1,
+                            swizzle: Swizzle::SW_64KB_S,
+                        },
+                        0,
+                        0,
+                        extra_pitch,
+                    );
+                });
+            }
+        });
     }
 
     #[test]
