@@ -137,6 +137,10 @@ pub(crate) fn xbox_trigger_effects_enabled() -> bool {
     lock(&xbox_triggers::EFFECTS).enabled()
 }
 
+pub(crate) fn xbox_trigger_hook_ready() -> bool {
+    xbox_triggers::hook_ready()
+}
+
 /// The SDL thread applies the new setting to both trigger motors on its next tick.
 pub(crate) fn set_xbox_trigger_effects(enabled: bool) {
     lock(&xbox_triggers::EFFECTS).set_enabled(enabled);
@@ -981,6 +985,14 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if self.uses_sdl && xbox_trigger_hook_ready() {
+            let mut effects = lock(&xbox_triggers::EFFECTS);
+            let driving = !blocked
+                && effects.enabled()
+                && effects.slot().is_some()
+                && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+            effects.set_driving(driving);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);

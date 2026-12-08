@@ -43,6 +43,7 @@ use super::{
 /// a snapshot is at most this much older than SDL's state when a poll
 /// reads it.
 const TICK: Duration = Duration::from_millis(1);
+const SDL_GAMEPAD_TYPE_XBOXONE: c_int = 3;
 /// How long the hub's start waits for SDL to start before it gives up on it.
 const START_WAIT: Duration = Duration::from_secs(10);
 /// SDL runs a rumble for a duration; the title, as XInput, sets a speed
@@ -54,6 +55,7 @@ const RUMBLE_RESEND: Duration = Duration::from_secs(1);
 // Keep SDL's rumble timeout short in case an explicit stop fails.
 const TRIGGER_RUMBLE_HOLD_MS: u32 = 250;
 const TRIGGER_RUMBLE_RESEND: Duration = Duration::from_millis(125);
+const TRIGGER_RUMBLE_RETRY: Duration = Duration::from_millis(16);
 /// A trigger at least this far down (of 32767) counts as down in the edge
 /// lines: half way, as XInput's 128 of 255.
 const TRIGGER_DOWN: i16 = 16384;
@@ -138,6 +140,7 @@ api! {
     close_gamepad: c"SDL_CloseGamepad" => unsafe extern "C" fn(Gamepad),
     gamepad_connected: c"SDL_GamepadConnected" => unsafe extern "C" fn(Gamepad) -> bool,
     get_gamepad_name: c"SDL_GetGamepadName" => unsafe extern "C" fn(Gamepad) -> *const c_char,
+    get_real_gamepad_type: c"SDL_GetRealGamepadType" => unsafe extern "C" fn(Gamepad) -> c_int,
     get_gamepad_button: c"SDL_GetGamepadButton" => unsafe extern "C" fn(Gamepad, c_int) -> bool,
     get_gamepad_axis: c"SDL_GetGamepadAxis" => unsafe extern "C" fn(Gamepad, c_int) -> i16,
     rumble_gamepad: c"SDL_RumbleGamepad" => unsafe extern "C" fn(Gamepad, u16, u16, u32) -> bool,
@@ -327,12 +330,14 @@ struct Pad {
     id: u32,
     gamepad: Gamepad,
     name: String,
+    xbox: bool,
     raw: Raw,
     /// The speeds being held, and when they were last sent.
     rumble: Option<((u16, u16), Instant)>,
     trigger_support: Option<bool>,
     trigger_rumble: Option<([u16; 2], Instant)>,
     trigger_rumble_refused: bool,
+    trigger_retry: Option<([u16; 2], Instant)>,
 }
 
 impl Pad {
@@ -354,10 +359,16 @@ impl Pad {
 
     fn rumble_triggers(&mut self, api: &Api, speeds @ [left, right]: [u16; 2]) {
         let stop = speeds == [0; 2];
+        if self
+            .trigger_retry
+            .is_some_and(|(failed, at)| failed == speeds && at.elapsed() < TRIGGER_RUMBLE_RETRY)
+        {
+            return;
+        }
         let previous = self.trigger_rumble.map_or([0; 2], |(speeds, _)| speeds);
         let send = match self.trigger_rumble {
             Some((last, sent)) => speeds != last || sent.elapsed() >= TRIGGER_RUMBLE_RESEND,
-            None => !stop,
+            None => !stop || self.trigger_retry.is_some(),
         };
         if !send {
             return;
@@ -371,17 +382,32 @@ impl Pad {
                 if stop { 0 } else { TRIGGER_RUMBLE_HOLD_MS },
             )
         };
-        if !sent && !stop && !self.trigger_rumble_refused {
-            self.trigger_rumble_refused = true;
-            tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+        if !sent {
+            self.trigger_retry = Some((speeds, Instant::now()));
+            if !self.trigger_rumble_refused {
+                self.trigger_rumble_refused = true;
+                tracing::warn!(pad = %self.name, "Xbox Impulse Triggers: SDL refused trigger rumble: {}", api.error());
+            }
+            return;
         }
-        if sent && xbox_triggers::log_enabled() && (previous[0] == 0, previous[1] == 0) != (left == 0, right == 0) {
-            tracing::info!(left, right, "Xbox Impulse Triggers: SDL motor state changed");
+        self.trigger_retry = None;
+        if xbox_triggers::log_enabled()
+            && (previous[0] == 0, previous[1] == 0) != (left == 0, right == 0)
+        {
+            tracing::info!(
+                left,
+                right,
+                "Xbox Impulse Triggers: SDL motor state changed"
+            );
         }
         self.trigger_rumble = (!stop).then(|| (speeds, Instant::now()));
     }
 
     fn close(mut self, api: &Api) {
+        // Bypass throttling for the final stop attempt.
+        if let Some((_, at)) = &mut self.trigger_retry {
+            *at = Instant::now() - TRIGGER_RUMBLE_RETRY;
+        }
         self.rumble_triggers(api, [0; 2]);
         // SAFETY: an open gamepad, closed once.
         unsafe {
@@ -597,17 +623,22 @@ impl Thread<'_> {
             }
             // SAFETY: an open gamepad; its name or null.
             let name = unsafe { text((self.api.get_gamepad_name)(gamepad)) };
+            // SAFETY: an open gamepad. SDL classifies Xbox Series pads as Xbox One.
+            let xbox =
+                unsafe { (self.api.get_real_gamepad_type)(gamepad) == SDL_GAMEPAD_TYPE_XBOXONE };
             tracing::info!(slot, "host pads: connected: {name}");
             let raw = Raw::read(&self.api, gamepad);
             let mut pad = Pad {
                 id,
                 gamepad,
                 name,
+                xbox,
                 raw,
                 rumble: None,
                 trigger_support: None,
                 trigger_rumble: None,
                 trigger_rumble_refused: false,
+                trigger_retry: None,
             };
             if self.effects.is_some() {
                 pad.check_trigger_support(&self.api);
@@ -700,13 +731,23 @@ impl Thread<'_> {
             .filter_map(|(slot, pad)| pad.as_mut().map(|pad| (slot, pad)))
             .find(|(_, pad)| Some(pad.id) == only_pad)
             .and_then(|(slot, pad)| {
-                pad.check_trigger_support(&self.api)
-                    .then_some(((pad.id, slot), [pad.raw.axes[4], pad.raw.axes[5]]))
+                pad.check_trigger_support(&self.api).then_some((
+                    (pad.id, slot),
+                    [pad.raw.axes[4], pad.raw.axes[5]],
+                    pad.xbox,
+                ))
             });
         let (selection_changed, wanted) = {
             let mut effects = lock(effects);
-            let changed = effects.select(target.map(|(pad, _)| pad));
-            (changed, target.map(|((id, _), axes)| (id, effects.levels(axes))))
+            let changed = effects.select(target.map(|(pad, _, _)| pad));
+            let wanted = target.map(|((id, _), axes, xbox)| {
+                let mut speeds = effects.levels(axes);
+                if xbox {
+                    speeds[1] = speeds[1].max(effects.throttle_level(axes[1]));
+                }
+                (id, speeds)
+            });
+            (changed, wanted)
         };
         for pad in self.pads.iter_mut().flatten() {
             let speeds = wanted
@@ -760,6 +801,7 @@ mod tests {
     thread_local! {
         static CONNECTED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
         static OUTPUT: RefCell<Vec<Output>> = const { RefCell::new(Vec::new()) };
+        static TRIGGER_RESULTS: RefCell<std::collections::VecDeque<bool>> = const { RefCell::new(std::collections::VecDeque::new()) };
     }
 
     unsafe extern "C" fn gamepads(count: *mut c_int) -> *mut u32 {
@@ -791,7 +833,7 @@ mod tests {
         OUTPUT.with_borrow_mut(|commands| {
             commands.push(Output::Triggers(pad.addr() as u32, left, right, duration));
         });
-        true
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.pop_front().unwrap_or(true))
     }
 
     unsafe extern "C" fn version() -> c_int {
@@ -812,6 +854,9 @@ mod tests {
     unsafe extern "C" fn name(_: Gamepad) -> *const c_char {
         std::ptr::null()
     }
+    unsafe extern "C" fn gamepad_type(_: Gamepad) -> c_int {
+        SDL_GAMEPAD_TYPE_XBOXONE
+    }
     unsafe extern "C" fn button(_: Gamepad, _: c_int) -> bool {
         false
     }
@@ -828,9 +873,8 @@ mod tests {
         id != 1
     }
 
-    #[test]
-    fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
-        let api = Api {
+    fn fake_api() -> Api {
+        Api {
             get_version: version,
             set_main_ready: noop,
             set_hint: hint,
@@ -846,13 +890,60 @@ mod tests {
             close_gamepad: close,
             gamepad_connected: connected,
             get_gamepad_name: name,
+            get_real_gamepad_type: gamepad_type,
             get_gamepad_button: button,
             get_gamepad_axis: axis,
             rumble_gamepad: body_rumble,
             get_gamepad_properties: properties,
             get_boolean_property: property,
             rumble_gamepad_triggers: rumble,
+        }
+    }
+
+    #[test]
+    fn failed_trigger_start_and_stop_retry_and_shutdown_attempts_a_final_stop() {
+        let api = fake_api();
+        let mut pad = Pad {
+            id: 10,
+            gamepad: std::ptr::without_provenance_mut(10),
+            name: "test".into(),
+            xbox: true,
+            raw: Raw::default(),
+            rumble: None,
+            trigger_support: Some(true),
+            trigger_rumble: None,
+            trigger_rumble_refused: false,
+            trigger_retry: None,
         };
+        let take = || OUTPUT.with_borrow_mut(std::mem::take);
+        TRIGGER_RESULTS.with_borrow_mut(|results| results.extend([false, true, false, true]));
+        let speeds = [100, 200];
+        pad.rumble_triggers(&api, speeds);
+        assert!(pad.trigger_rumble.is_none());
+        assert_eq!(
+            take(),
+            [Output::Triggers(10, 100, 200, TRIGGER_RUMBLE_HOLD_MS)]
+        );
+        pad.trigger_retry.as_mut().unwrap().1 = Instant::now() + TRIGGER_RUMBLE_RETRY;
+        pad.rumble_triggers(&api, speeds);
+        assert!(take().is_empty());
+        pad.trigger_retry.as_mut().unwrap().1 = Instant::now() - TRIGGER_RUMBLE_RETRY;
+        pad.rumble_triggers(&api, speeds);
+        assert_eq!(pad.trigger_rumble.unwrap().0, speeds);
+
+        pad.rumble_triggers(&api, [0; 2]);
+        assert_eq!(pad.trigger_rumble.unwrap().0, speeds);
+        take();
+        pad.trigger_retry.as_mut().unwrap().1 = Instant::now() + TRIGGER_RUMBLE_RETRY;
+        pad.rumble_triggers(&api, [0; 2]);
+        assert!(take().is_empty());
+        pad.close(&api);
+        assert_eq!(take(), [Output::Triggers(10, 0, 0, 0), Output::Close(10)]);
+    }
+
+    #[test]
+    fn trigger_capability_and_motor_output_follow_hotplug_and_shutdown() {
+        let api = fake_api();
         let shared = Shared {
             pads: Mutex::new([None; PADS]),
             rumble: Mutex::new([None; PADS]),
