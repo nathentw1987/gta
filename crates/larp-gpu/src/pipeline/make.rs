@@ -732,11 +732,12 @@ fn quad_variant_waits() -> bool {
 
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
-    (ms > 0).then(|| Duration::from_millis(ms))
+    Some(Duration::from_millis(ms))
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
+/// non-lasting graphics pipelines. `0` = zero-ms wait budget on first miss
+/// (never wait); unset keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
@@ -1814,6 +1815,9 @@ fn wait(p: &Pending, frame: u64) {
 /// Waits up to `budget` per title frame (shared across all threads) for a
 /// worker to finish `p`, never calling `make_here()` on the title thread.
 fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
+    if budget.is_zero() {
+        return;
+    }
     let _zone = larp_tracy::zone!("pipeline: budgeted worker wait");
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     run_with_frame_budget(&SPENT, budget, frame, |left| {
@@ -2625,12 +2629,26 @@ mod tests {
     fn parse_wait_budget_handles_opt_in_values() {
         assert_eq!(parse_wait_budget(None), None);
         assert_eq!(parse_wait_budget(Some("")), None);
-        assert_eq!(parse_wait_budget(Some("0")), None);
-        assert_eq!(parse_wait_budget(Some(" 0 ")), None);
+        assert_eq!(parse_wait_budget(Some("0")), Some(Duration::ZERO));
+        assert_eq!(parse_wait_budget(Some(" 0 ")), Some(Duration::ZERO));
         assert_eq!(parse_wait_budget(Some("-5")), None);
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn zero_wait_budget_returns_immediately_without_blocking() {
+        let p = pending("vertex", "zero_budget");
+        wait_budgeted(&p, 0, Duration::ZERO);
+        assert_eq!(
+            budgeted_wait(false, false, false, Some(Duration::ZERO), false),
+            BudgetedWait::Wait(Duration::ZERO)
+        );
+        assert_eq!(
+            budgeted_wait(false, false, true, Some(Duration::ZERO), false),
+            BudgetedWait::DefaultPath
+        );
     }
 
     #[test]
