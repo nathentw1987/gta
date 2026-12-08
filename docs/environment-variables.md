@@ -93,6 +93,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_FIRST_PERSON` | `0`, `1` | `0` | The title's own first-person view (also the `F10` `first_person` row and `F7` in game). Game build 1.0.2.1 only. |
 | `LARP_PERF_OVERLAY` | `mini` or `small` (small panel); `1`, `medium` or any other value (medium panel); `0`, `off` or blank (no panel) | off | Shows the performance panel (frame rate/time and the layer's counters) from the start; `F9` toggles it in game. Case and surrounding spaces are ignored. Set, it fixes the `F10` menu's start panel row. |
 | `LARP_STRETCH` | `0`, `1` | `0` (off) | `1` stretches the picture to the window instead of keeping its aspect with black letter/pillar-box bars on non-16:9 windows. |
+| `LARP_DLSS_NR` | `0`, `1`, `off`, `on` | `0` (`off`) | Opt-in native DLSS 5 Neural Rendering (NGX Feature 18), running post-tonemap pre-HUD and pre-FG (also live in `F10 -> DLSS 5`, `F11`, and `dlss5.ini`). Never downloads or auto-loads any compatibility DLL while off. All tuning (preset, style, strengths, backend, `allow_unverified`) lives in `dlss5.ini` and `F10`, not in the environment; see [docs/dlss5.md](dlss5.md). |
+| `LARP_DLSS_NR_PATH` | `<path>` | local search paths | Explicit file or folder path to a user-supplied local `nvngx_dlssnr.dll` (never downloaded; loaded only after explicit enable and SHA-256 verification). Neither this nor `LARP_DLSS_NR` changes the compiled pipelines: switching either keeps the warm manifest (`LARP_WARM_MANIFEST`). |
 
 ### Mods, AMD Workarounds, Performance & Diagnostics
 | Variable | Values | Default | Description |
