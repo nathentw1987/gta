@@ -66,11 +66,103 @@ fn err(e: windows::core::Error) -> String {
     e.message().to_string()
 }
 
+fn is_software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+/// Opens a hardware D3D12 device (preferring high-performance discrete GPUs on
+/// hybrid laptops via `IDXGIFactory6`) or WARP when `warp` is `true`,
+/// requiring Shader Model 6.6.
+pub(crate) fn create_device(warp: bool) -> Result<ID3D12Device, String> {
+    // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+    unsafe {
+        let factory: IDXGIFactory4 =
+            CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
+        let mut device: Option<ID3D12Device> = None;
+        if warp {
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+        } else {
+            // On hybrid laptops, Adapter 0 is often the integrated GPU; try
+            // high-performance DXGI adapters before falling back to `None`.
+            if let Ok(factory6) = factory.cast::<IDXGIFactory6>() {
+                for index in 0.. {
+                    let adapter: IDXGIAdapter1 = match factory6.EnumAdapterByGpuPreference(
+                        index,
+                        DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                    ) {
+                        Ok(a) => a,
+                        Err(_) => break,
+                    };
+                    if let Ok(desc) = adapter.GetDesc1()
+                        && is_software_adapter(&desc)
+                    {
+                        continue;
+                    }
+                    let mut candidate: Option<ID3D12Device> = None;
+                    if D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate).is_ok()
+                        && let Some(dev) = candidate
+                    {
+                        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+                        };
+                        if dev
+                            .CheckFeatureSupport(
+                                D3D12_FEATURE_SHADER_MODEL,
+                                (&raw mut sm).cast(),
+                                size_of_val(&sm) as u32,
+                            )
+                            .is_ok()
+                            && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0
+                        {
+                            device = Some(dev);
+                            break;
+                        }
+                    }
+                }
+            }
+            if device.is_none() {
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
+                // A machine without a graphics card gives the software
+                // adapter as its default device: that is no hardware
+                // device, and is refused as where there is none.
+                if let Some(made) = &device
+                    && let Ok(adapter) =
+                        factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
+                    && let Ok(desc) = adapter.GetDesc1()
+                    && is_software_adapter(&desc)
+                {
+                    return Err("the default device is the software adapter".to_owned());
+                }
+            }
+        }
+        let device = device.ok_or("no device")?;
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+            HighestShaderModel: D3D_SHADER_MODEL_6_6,
+        };
+        device
+            .CheckFeatureSupport(
+                D3D12_FEATURE_SHADER_MODEL,
+                (&raw mut sm).cast(),
+                size_of_val(&sm) as u32,
+            )
+            .map_err(err)?;
+        if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
+            return Err(format!(
+                "the device supports SM {:#x} only",
+                sm.HighestShaderModel.0
+            ));
+        }
+        Ok(device)
+    }
+}
+
 impl Host {
-    /// The default adapter, or WARP with `LARP_WARP=1`.
+    /// A high-performance hardware adapter (falling back to the default
+    /// adapter), or WARP with `LARP_WARP=1`.
     pub fn new() -> Result<Self, String> {
         let warp = std::env::var("LARP_WARP").is_ok_and(|v| v == "1");
-        // SAFETY: plain D3D12/DXGI calls with valid out pointers.
+        // SAFETY: plain D3D12 call with a valid out pointer.
         unsafe {
             // `LARP_D3D12_DEBUG`: the debug layer, whose messages a
             // refused pipeline's error then carries.
@@ -82,47 +174,9 @@ impl Host {
                     debug.EnableDebugLayer();
                 }
             }
-            let mut device: Option<ID3D12Device> = None;
-            if warp {
-                let factory: IDXGIFactory4 =
-                    CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
-                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-            } else {
-                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
-                // A machine without a graphics card gives the software
-                // adapter as its default device: that is no hardware
-                // device, and is refused as where there is none.
-                if let Some(made) = &device {
-                    let factory: IDXGIFactory4 =
-                        CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
-                    if let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(made.GetAdapterLuid())
-                        && let Ok(desc) = adapter.GetDesc1()
-                        && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
-                    {
-                        return Err("the default device is the software adapter".to_owned());
-                    }
-                }
-            }
-            let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm).cast(),
-                    size_of_val(&sm) as u32,
-                )
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!(
-                    "the device supports SM {:#x} only",
-                    sm.HighestShaderModel.0
-                ));
-            }
-            Ok(Host { device })
         }
+        let device = create_device(warp)?;
+        Ok(Host { device })
     }
 
     /// The root signature translated shaders expect: user data per stage
