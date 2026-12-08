@@ -469,9 +469,9 @@ pub(crate) struct State {
     /// at whatever slot with no fill, and its list stands while nothing
     /// wrote into it.
     persistent: crate::host::FastMap<u32, Box<Built>>,
-    /// Recycled [`Built`] allocations for [`State::persistent`], capped so
-    /// idle lists do not retain per-table scratch buffers indefinitely.
-    built_pool: Vec<Box<Built>>,
+    /// Recycled [`Built`] allocations for [`State::persistent`], capped in
+    /// both item count and aggregate retained bytes.
+    built_pool: BuiltPool,
     /// What stands in a list's place while [`State::stand`] has it: a list
     /// is taken out and put back by its pointer, at every bind of a table.
     lent: Option<Box<Built>>,
@@ -850,11 +850,8 @@ impl State {
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
         self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
-        for (_, mut b) in self.persistent.drain() {
-            b.reuse();
-            if self.built_pool.len() < BUILT_POOL_MOST {
-                self.built_pool.push(b);
-            }
+        for (_, b) in self.persistent.drain() {
+            self.built_pool.recycle(b);
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
@@ -954,6 +951,7 @@ struct Built {
     /// How many of `entries` are [`OWED`], and which, a bit by the entry's
     /// slot of the table.
     owed: u32,
+    lasts_mask: u8,
     owing: Vec<u64>,
     /// By slot of the table, its entry's place in `entries` plus one (0: the
     /// layout names none there).
@@ -973,10 +971,11 @@ struct Built {
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
     /// list was built from, and by entry the 32 bytes of the record its
-    /// word was found from (none past the heap's end).
+    /// word was found from (`[0; 4]` for an empty slot or past the heap's
+    /// end; carry-forward distinguishes the two with `has_title`).
     prior: bool,
     layout: u64,
-    records: Vec<Option<[u64; 4]>>,
+    records: Vec<[u64; 4]>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
     before: Vec<u32>,
@@ -996,6 +995,14 @@ struct Counts {
     buffers: u64,
     textures: u64,
     objects: u64,
+}
+
+impl Counts {
+    fn dirty_mask(self, now: Self) -> u8 {
+        (u8::from(self.buffers != now.buffers) << (Lasts::Buffers as u8))
+            | (u8::from(self.textures != now.textures) << (Lasts::Textures as u8))
+            | (u8::from(self.objects != now.objects) << (Lasts::Opening as u8))
+    }
 }
 
 /// The entries of a table a stage reads: those it names (`TablePlan::named`,
@@ -1031,23 +1038,86 @@ struct SlotTable {
 /// Max capacity kept per vector inside a [`Built`] across list resets.
 const BUILT_KEEP_BYTES: usize = 4 << 10;
 /// Max recycled [`Built`] boxes kept per idle [`State`].
-const BUILT_POOL_MOST: usize = 8;
+const BUILT_POOL_MOST: usize = 16;
+/// Max aggregate heap bytes retained across all pooled [`Built`] boxes in one [`State`].
+const BUILT_POOL_BUDGET_BYTES: usize = 256 << 10;
+
+fn vec_retained_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
 
 fn reuse_built_vec<T>(v: &mut Vec<T>) {
-    if v.capacity().saturating_mul(std::mem::size_of::<T>()) > BUILT_KEEP_BYTES {
+    if vec_retained_bytes(v) > BUILT_KEEP_BYTES {
         *v = Vec::new();
     } else {
         v.clear();
     }
 }
 
+#[derive(Default)]
+struct BuiltPool {
+    items: Vec<Box<Built>>,
+    bytes: usize,
+}
+
+impl BuiltPool {
+    fn recycle(&mut self, mut b: Box<Built>) {
+        b.reuse();
+        let bytes = b.retained_bytes();
+        if self.items.len() < BUILT_POOL_MOST && self.bytes.saturating_add(bytes) <= BUILT_POOL_BUDGET_BYTES {
+            self.bytes += bytes;
+            self.items.push(b);
+        }
+    }
+
+    fn take(&mut self) -> Box<Built> {
+        match self.items.pop() {
+            Some(b) => {
+                self.bytes = self.bytes.saturating_sub(b.retained_bytes());
+                b
+            }
+            None => Box::default(),
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+impl State {
+    /// Heap bytes this state's built pool keeps for reuse, its per-box caps
+    /// included; [`crate::list`]'s spare-state budget counts them.
+    pub(crate) fn spare_bytes(&self) -> usize {
+        self.built_pool.bytes()
+    }
+}
+
 impl Built {
+    fn retained_bytes(&self) -> usize {
+        vec_retained_bytes(&self.entries)
+            + vec_retained_bytes(&self.owing)
+            + vec_retained_bytes(&self.at)
+            + vec_retained_bytes(&self.words)
+            + vec_retained_bytes(&self.bytes)
+            + vec_retained_bytes(&self.records)
+            + vec_retained_bytes(&self.before)
+            + vec_retained_bytes(&self.before_bytes)
+            + vec_retained_bytes(&self.found)
+    }
+
     /// Empties the built list and drops oversized per-vector capacities so
     /// idle command lists do not retain megabytes of descriptor-table scratch.
     fn reuse(&mut self) {
         self.made = false;
         self.prior = false;
         self.owed = 0;
+        self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1097,12 +1167,13 @@ const LASTS_SHIFT: u32 = 27;
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 enum Lasts {
-    Counts = 0,
+    Buffers = 0,
     Opening = 1,
     List = 2,
+    Textures = 3,
 }
 
 impl Lasts {
@@ -1110,7 +1181,8 @@ impl Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
             2 => Lasts::List,
-            _ => Lasts::Counts,
+            3 => Lasts::Textures,
+            _ => Lasts::Buffers,
         }
     }
 }
@@ -1230,7 +1302,8 @@ enum Steady {
 impl Steady {
     fn lasts(self) -> Lasts {
         match self {
-            Steady::Read | Steady::Any | Steady::Texture => Lasts::Counts,
+            Steady::Read | Steady::Any => Lasts::Buffers,
+            Steady::Texture => Lasts::Textures,
             Steady::Held { .. } => Lasts::List,
             Steady::Object => Lasts::Opening,
         }
@@ -1281,13 +1354,13 @@ impl Seen {
                 self.textures_now(list);
                 self.texture.test(n)
             })
-            .then_some(Lasts::Counts)
+            .then_some(Lasts::Textures)
         } else if kind == ResourceType::Uav {
             if self.owned_write.test(n) {
                 return Some(Lasts::List);
             }
             self.refreshes_now(list);
-            self.write.test(n).then_some(Lasts::Counts)
+            self.write.test(n).then_some(Lasts::Buffers)
         } else {
             if self.owned_read.test(n) {
                 return Some(Lasts::List);
@@ -1296,7 +1369,7 @@ impl Seen {
                 return Some(Lasts::Opening);
             }
             self.refreshes_now(list);
-            self.read.test(n).then_some(Lasts::Counts)
+            self.read.test(n).then_some(Lasts::Buffers)
         }
     }
 
@@ -2375,11 +2448,8 @@ impl State {
         root_uav_slots.reuse();
         // (Kept with bounded vectors' room: a list reset forgets them.)
         table_slots.iter_mut().flatten().for_each(SlotTable::forget);
-        for (_, mut b) in persistent.drain() {
-            b.reuse();
-            if built_pool.len() < BUILT_POOL_MOST {
-                built_pool.push(b);
-            }
+        for (_, b) in persistent.drain() {
+            built_pool.recycle(b);
         }
         persistent.reuse();
         if let Some(b) = lent.as_mut() {
@@ -5570,11 +5640,12 @@ impl State {
                 built.at.clear();
                 built.at.resize(built.words.len(), 0);
                 built.records.clear();
-                built.records.resize(built.entries.len(), None);
+                built.records.resize(built.entries.len(), [0; 4]);
             }
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
+            let buf_emptied = built.counts.buffers != now.buffers;
+            let tex_emptied = built.counts.textures != now.textures;
             let opened = built.counts.objects != now.objects;
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
@@ -5588,12 +5659,19 @@ impl State {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
+                let has_title = title(k).is_some();
+                // Fast raw read for cache-key comparison only; a torn read here safely
+                // misses `carried_entry` and falls back to `read_record_words` below.
                 // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
+                let raw_key = if has_title {
+                    unsafe { (handle(k) as *const [u64; 4]).read_unaligned() }
+                } else {
+                    [0; 4]
+                };
                 // The entry of the list before, if its word was found from
                 // this very record; and whether its word names bytes by
                 // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = built.carried_entry(from_before, has_title, i, raw_key);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
@@ -5607,11 +5685,7 @@ impl State {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
                         self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
-                            Lasts::Counts if emptied => old | OWED,
-                            Lasts::Opening if opened => old | OWED,
-                            _ => old,
-                        };
+                        built.entries[i] = Built::reowe_entry(old, buf_emptied, tex_emptied, opened);
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -5627,13 +5701,26 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
+                // Cache miss: always assemble the 32-byte record through the stripe
+                // seqlock (`read_record::<8>`) so decoding and `built.records[i]` never
+                // observe a torn hybrid of two concurrent slot writes.
+                let record = if has_title {
+                    crate::descriptor::read_record_words(handle(k))
+                } else {
+                    [0; 4]
+                };
+                let decoded = has_title.then(|| crate::descriptor::record_from_words(record)).flatten();
+                let pre_staged = match decoded {
+                    Some(crate::descriptor::DecodedRecord::Staged(ref r)) => Some(r),
+                    _ => None,
+                };
+                let entry = match bytes_word_from_record(list, host, pre_staged) {
                     Some(word) => {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
                     None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
+                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept, Some(decoded))?
                     }
                 };
                 changed |= entry.word != built.words[k as usize];
@@ -5680,7 +5767,7 @@ impl State {
                     own => Some((own, *word)),
                 };
                 let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
+                    self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept, None);
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -5703,23 +5790,13 @@ impl State {
         if built.counts != now {
             // What lasted until a count that moved is owed again: bits
             // emptied, a write lock on a buffer object opened.
-            let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
-            let opened = built.counts.objects != now.objects;
+            let (emptied, opened) = built.invalidate_standing(now);
             if emptied {
                 tablefill::add(N::Emptied, 1);
             }
             if opened {
                 tablefill::add(N::Opened, 1);
             }
-            for e in &mut built.entries {
-                match Lasts::of(*e) {
-                    Lasts::Counts if emptied => *e |= OWED,
-                    Lasts::Opening if opened => *e |= OWED,
-                    _ => {}
-                }
-            }
-            built.owe();
-            built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
         if built.owed == 0 {
@@ -5739,6 +5816,7 @@ impl State {
             worked += 1;
             if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
             }
@@ -5790,7 +5868,7 @@ impl State {
         let found = if was_bytes {
             bytes_word(list, host, handle)
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, handle, entry_kind(old), false, None, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -5882,7 +5960,7 @@ impl State {
             At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
-                self.persistent.entry(i).or_insert_with(|| pool.pop().unwrap_or_default())
+                self.persistent.entry(i).or_insert_with(|| pool.take())
             }
         }
     }
@@ -5980,7 +6058,9 @@ impl State {
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
+        pre_record: Option<Option<crate::descriptor::DecodedRecord>>,
     ) -> Option<Entry> {
+        use crate::descriptor::DecodedRecord;
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -6008,7 +6088,47 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = match pre_record {
+            Some(Some(DecodedRecord::Constant(address, size))) => {
+                let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+                if let Some(word) = kept_as(Own::Place) {
+                    count(constant_kind);
+                    return constants(word);
+                }
+                if address == 0 || size == 0 {
+                    let index = self.null_constants(heap_key, host)?;
+                    count(constant_kind);
+                    #[cfg(feature = "diagnostics")]
+                    drawstat::add(drawstat::CONSTANTS_NULL, 1);
+                    return constants(index);
+                }
+                return match table_constants(list, host, &mut self.memo, address, size) {
+                    Some(Constants::InHeap(units)) => {
+                        count(constant_kind);
+                        #[cfg(feature = "diagnostics")]
+                        {
+                            list.heap_constants(address, size, self.pipeline);
+                            drawstat::add(drawstat::CONSTANTS_OTHER_KIND, u64::from(kind != ResourceType::Cbv));
+                        }
+                        constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
+                    }
+                    Some(Constants::At(buffer, offset)) => {
+                        let index = self.single(heap_key, host)?;
+                        host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                        count(constant_kind);
+                        count(constant_made_kind);
+                        constants(index)
+                    }
+                    None => {
+                        count(null_kind);
+                        Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                    }
+                };
+            }
+            Some(Some(DecodedRecord::Staged(r))) => Some(r),
+            Some(None) => None,
+            None => crate::descriptor::staged_record(handle),
+        };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
         if staged_here
@@ -6025,7 +6145,7 @@ impl State {
                 count_view(Sight::Repeat);
                 count(staged_kind);
                 as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
+                let lasts = ready.unwrap_or(if q.texture { Lasts::Textures } else { Lasts::Buffers });
                 return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
             }
         }
@@ -6076,19 +6196,18 @@ impl State {
                     let texture = crate::descriptor::host::is_texture_view(taken.view());
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                    if ready.is_none()
                         && let Some(steady) = after(taken.view(), Some(&taken))
                         && let Some(n) = n
                         && why == 0
                     {
                         self.seen.made_ready(list, n, steady);
+                        ready = self.seen.ready(list, n, kind, texture);
                     }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
                     count(staged_kind);
                     as_constants();
-                    let lasts = ready.unwrap_or(Lasts::Counts);
+                    let lasts = ready.unwrap_or(if texture { Lasts::Textures } else { Lasts::Buffers });
                     return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
@@ -6110,7 +6229,11 @@ impl State {
                 Got::Gone => None,
             },
             _ => {
-                let view = crate::descriptor::view(handle);
+                let view = if let Some(ref r) = record {
+                    crate::descriptor::view_of_record(r)
+                } else {
+                    crate::descriptor::view(handle)
+                };
                 if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
                     count(elsewhere_kind);
                 }
@@ -7197,9 +7320,15 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[cfg(feature = "diagnostics")]
 fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
     let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+    bytes_word_from_record(list, host, Some(&r))
+}
+
+fn bytes_word_from_record(list: &HostList, host: &crate::descriptor::host::HostHeap, record: Option<&crate::descriptor::Record>) -> Option<u32> {
+    let r = record?;
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
@@ -7217,30 +7346,70 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 }
 
 impl Built {
-    /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    /// Marks `entry` as [`OWED`] when its [`Lasts`] lifetime matches a moved counter.
+    #[inline]
+    fn reowe_entry(entry: u32, buf_emptied: bool, tex_emptied: bool, opened: bool) -> u32 {
+        match Lasts::of(entry) {
+            Lasts::Buffers if buf_emptied => entry | OWED,
+            Lasts::Textures if tex_emptied => entry | OWED,
+            Lasts::Opening if opened => entry | OWED,
+            _ => entry,
+        }
+    }
+
+    /// Applies split `Counts` invalidation to a standing list's entries,
+    /// updating `owed`/`owing`/`lasts_mask` and `self.counts`.
+    fn invalidate_standing(&mut self, now: Counts) -> (bool, bool) {
+        let buf_emptied = self.counts.buffers != now.buffers;
+        let tex_emptied = self.counts.textures != now.textures;
+        let opened = self.counts.objects != now.objects;
+        let dirty_mask = self.counts.dirty_mask(now);
+        if self.lasts_mask & dirty_mask != 0 {
+            for e in &mut self.entries {
+                *e = Self::reowe_entry(*e, buf_emptied, tex_emptied, opened);
+            }
+            self.owe();
+        }
+        self.counts = now;
+        (buf_emptied || tex_emptied, opened)
+    }
+
+    /// Sets `owed`, `lasts_mask`, and `owing` by the entries that are [`OWED`].
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
         self.owed = 0;
+        let mut mask = 0u8;
         for &e in &self.entries {
+            mask |= 1u8 << (Lasts::of(e) as u8);
             if e & OWED != 0 {
                 let k = (e & crate::tablefill::INDEX) as usize;
                 self.owing[k / 64] |= 1 << (k % 64);
                 self.owed += 1;
             }
         }
+        self.lasts_mask = mask;
     }
 
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
     }
+
+    /// Returns the previous built entry at `i` when carrying forward from a
+    /// prior transient-table build, the slot lies inside the title heap
+    /// (`has_title`), and its 32-byte record is unchanged (including unchanged
+    /// all-zero empty slots).
+    #[inline]
+    fn carried_entry(&self, from_before: bool, has_title: bool, i: usize, record: [u64; 4]) -> Option<u32> {
+        (from_before && has_title && self.records[i] == record).then(|| self.before[i])
+    }
 }
 
 /// How long the work of `readable`'s answer stands; with none, it is owed
 /// at every read.
 fn lasts_of(steady: Option<Steady>) -> Lasts {
-    steady.map_or(Lasts::Counts, Steady::lasts)
+    steady.map_or(Lasts::Buffers, Steady::lasts)
 }
 
 /// What a depth view does with its texture: `DEPTH_READ` if the view
@@ -7993,5 +8162,391 @@ mod hud_scissors_reuse_tests {
         map_hud_scissors_into(&mut output, &[], viewport);
         assert!(output.is_empty());
         assert_eq!(output.capacity(), capacity);
+    }
+}
+
+#[cfg(test)]
+mod lasts_tests {
+    use super::{
+        BUILT_KEEP_BYTES, BUILT_POOL_BUDGET_BYTES, BUILT_POOL_MOST, Built, BuiltPool, Counts, LASTS_SHIFT, Lasts, OWED,
+        Reads, ResourceType,
+    };
+
+    #[test]
+    fn lasts_and_dirty_mask_separate_buffers_textures_and_openings() {
+        let mut built = Built::default();
+        built.words.resize(4, 0);
+        built.entries = vec![
+            0 | ((Lasts::Buffers as u32) << LASTS_SHIFT),
+            1 | ((Lasts::List as u32) << LASTS_SHIFT),
+            2 | OWED | ((Lasts::Opening as u32) << LASTS_SHIFT),
+        ];
+        built.owe();
+        assert_eq!(built.owed, 1);
+        assert!(built.owes(2));
+        assert_eq!(
+            built.lasts_mask,
+            (1 << (Lasts::Buffers as u8)) | (1 << (Lasts::List as u8)) | (1 << (Lasts::Opening as u8))
+        );
+
+        let base = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+        let tex_only = Counts { moved: 1, buffers: 10, textures: 21, objects: 30 };
+        let buf_changed = Counts { moved: 1, buffers: 11, textures: 20, objects: 30 };
+        assert_eq!(built.lasts_mask & base.dirty_mask(tex_only), 0);
+        assert_ne!(built.lasts_mask & base.dirty_mask(buf_changed), 0);
+        assert_eq!(Lasts::of((Lasts::Textures as u32) << LASTS_SHIFT), Lasts::Textures);
+    }
+
+    #[test]
+    fn stand_carry_and_standing_reowe_only_matching_lasts_domain() {
+        let named = [Some(ResourceType::Srv), Some(ResourceType::Srv), Some(ResourceType::Srv), Some(ResourceType::Srv)];
+        let reads = Reads { named: &named, bits: &[0b1111], picks: &[] };
+        let base_counts = Counts { moved: 1, buffers: 10, textures: 20, objects: 30 };
+
+        // 1) Standing path (`Built::invalidate_standing` + `owing & reads.bits` work mask).
+        let mut built = Built::default();
+        built.words.resize(4, 1);
+        built.counts = base_counts;
+        built.entries = vec![
+            0 | ((Lasts::List as u32) << LASTS_SHIFT),
+            1 | ((Lasts::Buffers as u32) << LASTS_SHIFT),
+            2 | ((Lasts::Textures as u32) << LASTS_SHIFT),
+            3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+        ];
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Buffer-only move: must re-owe only slot 1 (`Lasts::Buffers`), never slot 2 (`Lasts::Textures`).
+        let after_buf = Counts { buffers: 11, ..base_counts };
+        assert_eq!(built.invalidate_standing(after_buf), (true, false));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 1);
+        assert!(!built.owes(2));
+        assert!(!built.owes(3));
+        built.entries[1] &= !OWED;
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Texture-only move: must re-owe only slot 2 (`Lasts::Textures`), never slot 1 (`Lasts::Buffers`).
+        let after_tex = Counts { textures: 21, ..after_buf };
+        assert_eq!(built.invalidate_standing(after_tex), (true, false));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 2);
+        assert!(!built.owes(1));
+        assert!(!built.owes(3));
+        built.entries[2] &= !OWED;
+        built.owe();
+        assert_eq!(built.owed, 0);
+
+        // Buffer-object write opening: must re-owe only slot 3 (`Lasts::Opening`).
+        let after_open = Counts { objects: 31, ..after_tex };
+        assert_eq!(built.invalidate_standing(after_open), (false, true));
+        assert_eq!(built.owed, 1);
+        assert_eq!(built.owing[0] & reads.bits[0], 1 << 3);
+        assert!(!built.owes(1));
+        assert!(!built.owes(2));
+
+        // 2) Carry-forward path (`carried_entry` + `reowe_entry` + `owe()`):
+        //    unchanged records including one empty `[0; 4]` slot carry across flips.
+        let records = [
+            [0u64; 4],
+            [0x5649_4557_0000_0001u64, 1, 2, 3],
+            [0x5649_4557_0000_0002u64, 4, 5, 6],
+            [0x5649_4557_0000_0003u64, 7, 8, 9],
+        ];
+        built.entries = vec![
+            0 | ((Lasts::List as u32) << LASTS_SHIFT),
+            1 | ((Lasts::Buffers as u32) << LASTS_SHIFT),
+            2 | ((Lasts::Textures as u32) << LASTS_SHIFT),
+            3 | ((Lasts::Opening as u32) << LASTS_SHIFT),
+        ];
+        built.records = records.to_vec();
+
+        // Buffer move under carry path.
+        built.before = built.entries.clone();
+        for i in 0..4 {
+            let old = built.carried_entry(true, true, i, records[i]).expect("carried");
+            built.entries[i] = Built::reowe_entry(old, true, false, false);
+        }
+        built.owe();
+        assert_eq!((built.owes(0), built.owes(1), built.owes(2), built.owes(3)), (false, true, false, false));
+
+        // Texture move under carry path (resetting from clean `before`).
+        for i in 0..4 {
+            let old = built.carried_entry(true, true, i, records[i]).expect("carried");
+            built.entries[i] = Built::reowe_entry(old, false, true, false);
+        }
+        built.owe();
+        assert_eq!((built.owes(0), built.owes(1), built.owes(2), built.owes(3)), (false, false, true, false));
+    }
+
+    #[test]
+    fn built_pool_enforces_aggregate_budget() {
+        let mut oversized = Box::new(Built::default());
+        oversized.records.reserve(BUILT_KEEP_BYTES / std::mem::size_of::<[u64; 4]>() + 8);
+        oversized.words.reserve(BUILT_KEEP_BYTES / std::mem::size_of::<u32>() + 8);
+        oversized.reuse();
+        assert!(oversized.retained_bytes() <= 9 * BUILT_KEEP_BYTES);
+
+        let mut pool = BuiltPool::default();
+        for _ in 0..64 {
+            let mut b = Box::new(Built::default());
+            b.entries.reserve(1024);
+            b.words.reserve(1024);
+            b.records.reserve(128);
+            b.before.reserve(1024);
+            b.owing.reserve(512);
+            b.at.reserve(2048);
+            b.found.reserve(512);
+            b.bytes.reserve(512);
+            b.before_bytes.reserve(512);
+            pool.recycle(b);
+        }
+
+        assert!(pool.len() <= BUILT_POOL_MOST);
+        assert!(pool.bytes() <= BUILT_POOL_BUDGET_BYTES);
+        let actual: usize = pool.items.iter().map(|b| b.retained_bytes()).sum();
+        assert_eq!(pool.bytes(), actual);
+
+        while pool.len() > 0 {
+            let _ = pool.take();
+        }
+        assert_eq!(pool.len(), 0);
+        assert_eq!(pool.bytes(), 0);
+    }
+
+    #[test]
+    fn transient_table_carry_reuses_unchanged_empty_slot_across_builds() {
+        use super::{Entry, Own, walked};
+
+        let non_zero_rec = [0x5649_4557_0000_0001u64, 0x100, 0x200, 0x300];
+        let empty_rec = [0u64; 4];
+        let null_word = 0x7FFF_u32;
+
+        // First transient-table build (from_before = false) populates:
+        //   slot 0: in-heap non-zero record
+        //   slot 1: in-heap empty `[0; 4]` record (resolved to null entry)
+        //   slot 2: in-heap empty `[0; 4]` record (later mutated to non-zero)
+        //   slot 3: past-the-heap slot (`has_title = false`, `[0; 4]`)
+        let mut built = Built::default();
+        built.words.resize(4, null_word);
+        built.records.resize(4, [0; 4]);
+        built.entries = vec![0, 1, 2, 3];
+
+        let build1_records = [non_zero_rec, empty_rec, empty_rec, empty_rec];
+        let build1_has_title = [true, true, true, false];
+        for i in 0..4 {
+            assert_eq!(built.carried_entry(false, build1_has_title[i], i, build1_records[i]), None);
+            let entry = if i == 0 {
+                Entry { word: 42, owed: false, lasts: Lasts::Buffers, own: Own::None }
+            } else {
+                Entry { word: null_word, owed: false, lasts: Lasts::List, own: Own::None }
+            };
+            built.words[i] = entry.word;
+            built.records[i] = build1_records[i];
+            built.entries[i] = walked(built.entries[i], &entry);
+        }
+
+        // Second transient-table build (from_before = true) swaps `entries` -> `before`.
+        let prev_entries = built.entries.clone();
+        std::mem::swap(&mut built.entries, &mut built.before);
+        built.entries = vec![0, 1, 2, 3];
+
+        let mutated_rec = [0x5649_4557_0000_0002u64, 0x400, 0, 0];
+        let build2_records = [non_zero_rec, empty_rec, mutated_rec, empty_rec];
+
+        // 1) In-heap unchanged non-zero record carries forward.
+        assert_eq!(built.carried_entry(true, true, 0, build2_records[0]), Some(prev_entries[0]));
+        // 2) In-heap unchanged empty `[0; 4]` slot MUST also carry forward (regression fix).
+        let carried_empty = built.carried_entry(true, true, 1, build2_records[1]);
+        assert_eq!(carried_empty, Some(prev_entries[1]));
+        assert!(Own::of(carried_empty.unwrap()) == Own::None);
+        assert_eq!(Lasts::of(carried_empty.unwrap()), Lasts::List);
+        assert_eq!(built.words[1], null_word);
+        // 3) Mutated slot does not carry forward.
+        assert_eq!(built.carried_entry(true, true, 2, build2_records[2]), None);
+        // 4) Past-the-heap slot (`has_title = false`) never carries forward.
+        assert_eq!(built.carried_entry(true, false, 3, build2_records[3]), None);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_hot_table_bind_lasts_and_decode() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // 1) Hot table-bind Lasts invalidation: 64-entry buffer/list table across 500k texture-only transitions.
+        let mut built = Built::default();
+        built.words.resize(64, 1);
+        built.entries = (0..64u32)
+            .map(|i| {
+                let kind = if i % 2 == 0 { Lasts::Buffers } else { Lasts::List };
+                i | ((kind as u32) << LASTS_SHIFT)
+            })
+            .collect();
+        built.owe();
+        built.counts = Counts { moved: 1, buffers: 10, textures: 0, objects: 5 };
+
+        const BINDS: u64 = 500_000;
+        let t_before = Instant::now();
+        for t in 1..=BINDS {
+            let now = Counts { moved: 1, buffers: 10, textures: t, objects: 5 };
+            let buf_emptied = built.counts.buffers != now.buffers;
+            let tex_emptied = built.counts.textures != now.textures;
+            let opened = built.counts.objects != now.objects;
+            if buf_emptied || tex_emptied || opened {
+                for e in &mut built.entries {
+                    match Lasts::of(*e) {
+                        Lasts::Buffers if buf_emptied => *e |= OWED,
+                        Lasts::Textures if tex_emptied => *e |= OWED,
+                        Lasts::Opening if opened => *e |= OWED,
+                        _ => {}
+                    }
+                }
+            }
+            built.counts = now;
+        }
+        let bind_before_ns = t_before.elapsed().as_nanos() as f64;
+        black_box(&built.entries);
+
+        built.counts = Counts { moved: 1, buffers: 10, textures: 0, objects: 5 };
+        let t_after = Instant::now();
+        for t in 1..=BINDS {
+            let now = Counts { moved: 1, buffers: 10, textures: t, objects: 5 };
+            let dirty_mask = built.counts.dirty_mask(now);
+            if black_box(built.lasts_mask & dirty_mask) != 0 {
+                let buf_emptied = built.counts.buffers != now.buffers;
+                let tex_emptied = built.counts.textures != now.textures;
+                let opened = built.counts.objects != now.objects;
+                for e in &mut built.entries {
+                    match Lasts::of(*e) {
+                        Lasts::Buffers if buf_emptied => *e |= OWED,
+                        Lasts::Textures if tex_emptied => *e |= OWED,
+                        Lasts::Opening if opened => *e |= OWED,
+                        _ => {}
+                    }
+                }
+            }
+            built.counts = now;
+        }
+        let bind_after_ns = t_after.elapsed().as_nanos() as f64;
+        black_box(&built.entries);
+
+        println!(
+            "hot_table_bind_lasts_mask ({BINDS} tex-only invalidations, 64 entries): before={:.2} ms ({:.2} ns/bind), after={:.2} ms ({:.2} ns/bind), speedup={:.2}x",
+            bind_before_ns / 1e6,
+            bind_before_ns / BINDS as f64,
+            bind_after_ns / 1e6,
+            bind_after_ns / BINDS as f64,
+            bind_before_ns / bind_after_ns.max(1.0),
+        );
+
+        // 2) Isolated single-pass `record_from_words` A/B comparator (before: `stand()` read
+        //    the 32-byte slot once, then `bytes_word` and `list_entry` each called
+        //    `staged_record(handle)`; after: one 32-byte slot read + `record_from_words`).
+        const DECODES: u64 = 2_000_000;
+        #[repr(align(32))]
+        struct AlignedSlot([u32; 8]);
+        let tag = u32::from_le_bytes(*b"vVIE");
+        let slot = Box::new(AlignedSlot([tag, 7, 42, 1, 2, 3, 4, 5]));
+        let handle = &raw const slot.0 as u64;
+
+        let t_dec_before = Instant::now();
+        let mut before_ok = 0u64;
+        for _ in 0..DECODES {
+            let _raw: [u32; 8] = crate::descriptor::read_record::<8>(black_box(handle));
+            let _bw = crate::descriptor::staged_record(black_box(handle));
+            if let Some(rec) = crate::descriptor::staged_record(black_box(handle)) {
+                before_ok = before_ok.wrapping_add(u64::from(rec.i));
+            }
+        }
+        let dec_before_ns = t_dec_before.elapsed().as_nanos() as f64;
+        black_box(before_ok);
+
+        let t_dec_after = Instant::now();
+        let mut after_ok = 0u64;
+        for _ in 0..DECODES {
+            let raw: [u32; 8] = crate::descriptor::read_record::<8>(black_box(handle));
+            // SAFETY: `[u32; 8]` is 32 bytes matching `[u64; 4]`.
+            let words: [u64; 4] = unsafe { std::mem::transmute(raw) };
+            if let Some(crate::descriptor::DecodedRecord::Staged(rec)) = crate::descriptor::record_from_words(words) {
+                after_ok = after_ok.wrapping_add(u64::from(rec.i));
+            }
+        }
+        let dec_after_ns = t_dec_after.elapsed().as_nanos() as f64;
+        black_box(after_ok);
+
+        let td = Instant::now();
+        let w0 = u64::from(tag) | (7u64 << 32);
+        let words = [w0, 42u64, 0u64, 0u64];
+        let mut pure_ok = 0u64;
+        for i in 0..DECODES {
+            let mut w = words;
+            w[0] ^= (i & 0) as u64;
+            if crate::descriptor::record_from_words(black_box(w)).is_some() {
+                pure_ok += 1;
+            }
+        }
+        let pure_dec_ns = td.elapsed().as_nanos() as f64;
+        black_box(pure_ok);
+
+        println!(
+            "record_from_words ({DECODES} iters): multi_read_before={:.2} ms ({:.2} ns/entry), single_pass_after={:.2} ms ({:.2} ns/entry, {:.2}x), pure_decode={:.2} ms ({:.2} ns/decode)",
+            dec_before_ns / 1e6,
+            dec_before_ns / DECODES as f64,
+            dec_after_ns / 1e6,
+            dec_after_ns / DECODES as f64,
+            dec_before_ns / dec_after_ns.max(1.0),
+            pure_dec_ns / 1e6,
+            pure_dec_ns / DECODES as f64,
+        );
+
+        // 3) Per-State `BuiltPool` & zero-sentinel record retained-byte comparator.
+        const TABLES: usize = 64;
+        let old_record_vec_bytes_1024 = 1024usize * std::mem::size_of::<Option<[u64; 4]>>();
+        let new_record_vec_bytes_1024 = 1024usize * std::mem::size_of::<[u64; 4]>();
+        let mut unbudgeted_items: Vec<Box<Built>> = Vec::new();
+        let mut pool = BuiltPool::default();
+        for _ in 0..TABLES {
+            let mut old_b = Box::new(Built::default());
+            old_b.entries.reserve(1024);
+            old_b.words.reserve(1024);
+            old_b.records.reserve(128);
+            old_b.before.reserve(1024);
+            old_b.owing.reserve(512);
+            old_b.at.reserve(2048);
+            old_b.found.reserve(512);
+            old_b.bytes.reserve(512);
+            old_b.before_bytes.reserve(512);
+            old_b.reuse();
+            if unbudgeted_items.len() < BUILT_POOL_MOST {
+                unbudgeted_items.push(old_b);
+            }
+
+            let mut new_b = Box::new(Built::default());
+            new_b.entries.reserve(1024);
+            new_b.words.reserve(1024);
+            new_b.records.reserve(128);
+            new_b.before.reserve(1024);
+            new_b.owing.reserve(512);
+            new_b.at.reserve(2048);
+            new_b.found.reserve(512);
+            new_b.bytes.reserve(512);
+            new_b.before_bytes.reserve(512);
+            pool.recycle(new_b);
+        }
+        let unbudgeted_bytes: usize = unbudgeted_items.iter().map(|b| b.retained_bytes()).sum();
+        println!(
+            "built_pool_retained_bytes ({TABLES} recycled max-vec tables, per State): record_1024_before={} B record_1024_after={} B (-{} B/table) | pool_unbudgeted_{}={} B pool_budgeted={} B (len={}/{}, cap={} B)",
+            old_record_vec_bytes_1024,
+            new_record_vec_bytes_1024,
+            old_record_vec_bytes_1024 - new_record_vec_bytes_1024,
+            BUILT_POOL_MOST,
+            unbudgeted_bytes,
+            pool.bytes(),
+            pool.len(),
+            BUILT_POOL_MOST,
+            BUILT_POOL_BUDGET_BYTES,
+        );
     }
 }

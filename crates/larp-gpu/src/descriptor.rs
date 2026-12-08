@@ -1512,6 +1512,42 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
+/// Decoded 32-byte slot record from pre-read `[u64; 4]` words, covering both
+/// staged records and inline constant buffer views without re-reading the slot.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
+}
+
+/// Reads a 32-byte slot record cleanly via the stripe seqlock (`read_record::<8>`)
+/// so callers never decode a torn mix of two concurrent writes.
+pub(crate) fn read_record_words(handle: u64) -> [u64; 4] {
+    // SAFETY: `[u32; 8]` is 32 bytes, matching `[u64; 4]` with all bit patterns valid.
+    unsafe { std::mem::transmute(read_record::<8>(handle)) }
+}
+
+/// Decodes a valid view slot record from 4 pre-read `u64` words.
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    if generation >> KIND_SHIFT == CONSTANT {
+        let View::Constant(address, size) = constant_of(i, generation) else {
+            unreachable!("constant_of always returns View::Constant");
+        };
+        return Some(DecodedRecord::Constant(address, size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
@@ -1942,5 +1978,126 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn record_from_words_matches_constant_of_across_size_edges() {
+        use super::{
+            CONSTANT_ADDRESS_BITS, DecodedRecord, VIEW_TAG, View, constant_of, constant_words, record_from_words,
+        };
+
+        let addresses = [
+            0u64,
+            1,
+            256,
+            0x1234_5678_9ABCu64,
+            (1u64 << CONSTANT_ADDRESS_BITS) - 1,
+        ];
+        let sizes = [
+            0u32,
+            1,
+            15,
+            255,
+            256,
+            (1 << 14) - 1,
+            1 << 14,
+            (1 << 14) + 256,
+            65_536,
+            1 << 20,
+            ((1 << 14) - 1) << 8,
+        ];
+        for &address in &addresses {
+            for &size in &sizes {
+                let [i, generation] = constant_words(address, size).expect("encodable CBV edge");
+                let words: [u64; 4] = [
+                    u64::from(VIEW_TAG) | (u64::from(i) << 32),
+                    u64::from(generation),
+                    0,
+                    0,
+                ];
+                let expected = constant_of(i, generation);
+                let decoded = record_from_words(words);
+                match (expected, decoded) {
+                    (View::Constant(ea, es), Some(DecodedRecord::Constant(da, ds))) => {
+                        assert_eq!((da, ds), (ea, es));
+                        assert_eq!((da, ds), (address, size));
+                    }
+                    _ => panic!("expected matching Constant variant for address={address:#x} size={size}"),
+                }
+            }
+        }
+        // Invalid tag / zero sentinel must decode to `None`.
+        assert!(record_from_words([0; 4]).is_none());
+    }
+
+    #[test]
+    fn read_record_words_never_observes_torn_hybrid_during_slot_flap() {
+        use super::{DecodedRecord, VIEW_TAG, read_record_words, record_from_words, writing};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+        #[repr(align(32))]
+        struct AtomicSlot([AtomicU32; 8]);
+
+        let rec_a: [u32; 8] = [VIEW_TAG, 11, 101, 0xAAAA_0001, 0xAAAA_0002, 0xAAAA_0003, 0xAAAA_0004, 0xAAAA_0005];
+        let rec_b: [u32; 8] = [VIEW_TAG, 22, 202, 0xBBBB_0001, 0xBBBB_0002, 0xBBBB_0003, 0xBBBB_0004, 0xBBBB_0005];
+
+        let slot = Arc::new(AtomicSlot(std::array::from_fn(|k| AtomicU32::new(rec_a[k]))));
+        let handle = (&raw const slot.0) as u64;
+        let done = Arc::new(AtomicBool::new(false));
+        let observed = Arc::new(AtomicU64::new(0));
+
+        std::thread::scope(|scope| {
+            let slot_w = Arc::clone(&slot);
+            let done_w = Arc::clone(&done);
+            scope.spawn(move || {
+                for step in 0..10_000u32 {
+                    let target = if step % 2 == 0 { rec_b } else { rec_a };
+                    let _guard = writing(handle);
+                    for k in 0..4 {
+                        slot_w.0[k].store(target[k], Ordering::Relaxed);
+                    }
+                    // Yield mid-write inside the seqlock window so an unprotected
+                    // unaligned read would splice header(target) with carried(other).
+                    if step % 8 == 0 {
+                        std::thread::yield_now();
+                    }
+                    for k in 4..8 {
+                        slot_w.0[k].store(target[k], Ordering::Relaxed);
+                    }
+                }
+                done_w.store(true, Ordering::Release);
+            });
+
+            let obs_r = Arc::clone(&observed);
+            let done_r = Arc::clone(&done);
+            let _slot_keep = Arc::clone(&slot);
+            scope.spawn(move || {
+                while !done_r.load(Ordering::Acquire) {
+                    let words = read_record_words(handle);
+                    match record_from_words(words) {
+                        Some(DecodedRecord::Staged(rec)) => {
+                            let is_a = rec.i == rec_a[1]
+                                && rec.generation == rec_a[2]
+                                && rec.carried == [rec_a[3], rec_a[4], rec_a[5], rec_a[6], rec_a[7]];
+                            let is_b = rec.i == rec_b[1]
+                                && rec.generation == rec_b[2]
+                                && rec.carried == [rec_b[3], rec_b[4], rec_b[5], rec_b[6], rec_b[7]];
+                            assert!(
+                                is_a || is_b,
+                                "torn hybrid record decoded: i={} gen={} carried={:#x?}",
+                                rec.i,
+                                rec.generation,
+                                rec.carried
+                            );
+                            obs_r.fetch_add(1, Ordering::Relaxed);
+                        }
+                        _ => panic!("unexpected non-staged or None decode on valid flapping slot"),
+                    }
+                }
+            });
+        });
+
+        assert!(observed.load(Ordering::Relaxed) > 0, "reader should observe flapped records");
     }
 }
