@@ -435,7 +435,7 @@ pub fn load_all(host: crate::host_name::Guard) {
 #[cfg(windows)]
 fn load_winmm(host_name: Option<&str>) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, LoadLibraryW};
     use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     if larp_hle::mfg::external_loaded() {
@@ -444,9 +444,7 @@ fn load_winmm(host_name: Option<&str>) {
         let module = unsafe { GetModuleHandleW(name.as_ptr()) };
         if !module.is_null() {
             let mut path = [0u16; 520];
-            // SAFETY: our own buffer and its length.
-            let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-            let path = String::from_utf16_lossy(&path[..n as usize]);
+            let path = module_file_name_string(module, &mut path);
             let host = host_name.map_or("real name".to_owned(), |n| format!("shown as {n}"));
             tracing::info!(path = %path, host = %host, "winmm.dll already loaded by MFG Unlocker");
             println!("mods           winmm.dll: {path} (MFG Unlocker, already loaded); program {host} while it loaded");
@@ -478,9 +476,7 @@ fn load_winmm(host_name: Option<&str>) {
         return;
     }
     let mut path = [0u16; 520];
-    // SAFETY: our own buffer and its length.
-    let n = unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) };
-    let path = String::from_utf16_lossy(&path[..n as usize]);
+    let path = module_file_name_string(module, &mut path);
     let mut system = [0u16; 260];
     // SAFETY: our own buffer and its length.
     let n = unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) };
@@ -507,6 +503,40 @@ fn load_winmm(host_name: Option<&str>) {
 
 #[cfg(not(windows))]
 fn load_winmm(_host_name: Option<&str>) {}
+
+/// The full path of `module` as a `String`, into a buffer of `buf.len()` units.
+/// When the path does not fit (longer than the buffer), the buffer is grown
+/// until the call succeeds, so the whole path is returned instead of panicking
+/// on a too-long slice.
+#[cfg(windows)]
+fn module_file_name_string(module: windows_sys::Win32::Foundation::HMODULE, buf: &mut [u16]) -> String {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    // A return of exactly buf.len() means the path was truncated (or failed).
+    // GetModuleFileNameW does not report the required size for a too-small
+    // buffer, so grow the buffer geometrically until the call succeeds.
+    let size = buf.len() as u32;
+    // SAFETY: our own buffer and its length.
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), size) };
+    if n == 0 || n < size {
+        return String::from_utf16_lossy(&buf[..n as usize]);
+    }
+    let mut cap = size as usize;
+    loop {
+        cap *= 2;
+        let mut big = vec![0u16; cap];
+        // SAFETY: our own buffer and its length.
+        let n2 = unsafe { GetModuleFileNameW(module, big.as_mut_ptr(), cap as u32) };
+        if n2 != 0 && n2 < cap as u32 {
+            return String::from_utf16_lossy(&big[..n2 as usize]);
+        }
+        if n2 == 0 {
+            // The call failed: fall back to the truncated first result, which
+            // still fits the buffer.
+            return String::from_utf16_lossy(&buf[..buf.len()]);
+        }
+    }
+}
 
 #[cfg(test)]
 mod load_folders_tests {
@@ -781,5 +811,48 @@ mod fg_choice_tests {
         {
             assert_eq!(cands.last(), Some(&bin_dir.join("winmm.dll")));
         }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod module_file_name_tests {
+    use super::module_file_name_string;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+
+    /// The current module's handle (`GetModuleFileNameW(NULL)`).
+    fn current_module() -> windows_sys::Win32::Foundation::HMODULE {
+        std::ptr::null_mut()
+    }
+
+    /// With the normal 520-unit buffer the helper returns the same full path
+    /// the inline logic used to return: the whole path, no truncation.
+    #[test]
+    fn short_path_output_is_unchanged() {
+        let mut buf = [0u16; 520];
+        let via_helper = module_file_name_string(current_module(), &mut buf);
+        // The old inline logic, for comparison: slice the buffer to n.
+        // SAFETY: our own buffer and its length.
+        let n = unsafe { GetModuleFileNameW(current_module(), buf.as_mut_ptr(), buf.len() as u32) };
+        assert!(n > 0 && (n as usize) < buf.len(), "test exe path must fit in 520 units");
+        let inline = String::from_utf16_lossy(&buf[..n as usize]);
+        assert_eq!(via_helper, inline);
+        assert!(!via_helper.is_empty());
+    }
+
+    /// A buffer too small for the path must not panic (the old
+    /// `&path[..n as usize]` sliced out of bounds when n > buf.len()) and must
+    /// still return the complete path.
+    #[test]
+    fn small_buffer_returns_the_full_path_without_panicking() {
+        let mut small = [0u16; 8];
+        let via_helper = module_file_name_string(current_module(), &mut small);
+        // The complete path, from a buffer big enough to hold it.
+        let mut big = [0u16; 1024];
+        // SAFETY: our own buffer and its length.
+        let required = unsafe { GetModuleFileNameW(current_module(), big.as_mut_ptr(), big.len() as u32) };
+        assert!(required > 8, "test exe path must exceed the 8-unit buffer");
+        let full = String::from_utf16_lossy(&big[..required as usize]);
+        assert_eq!(via_helper, full);
+        assert_eq!(via_helper.encode_utf16().count(), required as usize);
     }
 }
