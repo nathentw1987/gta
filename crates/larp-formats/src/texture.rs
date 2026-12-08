@@ -1642,6 +1642,17 @@ mod tests {
     use super::*;
 
     fn verify_roundtrip(desc: Desc, mip: u32, slice: u32, extra_pitch: usize) {
+        verify_roundtrip_after(desc, mip, slice, extra_pitch, &|| {});
+    }
+
+    /// [`verify_roundtrip`], calling `ready` just before the first detile.
+    fn verify_roundtrip_after(
+        desc: Desc,
+        mip: u32,
+        slice: u32,
+        extra_pitch: usize,
+        ready: &dyn Fn(),
+    ) {
         let layout = Layout::new(&desc).expect("valid layout");
         let m = &layout.mips[mip as usize];
         let n = desc.element_bytes as usize;
@@ -1654,6 +1665,7 @@ mod tests {
             *b = ((i.wrapping_mul(131) ^ (i >> 7)) & 0xFF) as u8;
         }
         let mut linear = vec![0xAAu8; depth_pitch * m.depth as usize];
+        ready();
         layout
             .detile(&tiled, mip, slice, &mut linear, row_pitch, depth_pitch)
             .expect("detile");
@@ -1839,13 +1851,16 @@ mod tests {
     /// Large detiles on several threads at once (as the texture thread, the
     /// drains, mip readbacks and XG copy-outs can be) share the helpers and
     /// each still writes exactly its own bytes, also when some find none
-    /// free and run inline.
+    /// free and run inline. A barrier just before the first detile starts
+    /// the four together.
     #[test]
     fn large_detiles_at_once_share_the_helpers() {
+        let start = std::sync::Barrier::new(4);
         std::thread::scope(|s| {
             for extra_pitch in [0, 64, 0, 64] {
+                let start = &start;
                 s.spawn(move || {
-                    verify_roundtrip(
+                    verify_roundtrip_after(
                         Desc {
                             dimension: Dimension::Tex2d,
                             width: 2048,
@@ -1860,6 +1875,9 @@ mod tests {
                         0,
                         0,
                         extra_pitch,
+                        &|| {
+                            start.wait();
+                        },
                     );
                 });
             }
