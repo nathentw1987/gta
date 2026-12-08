@@ -123,11 +123,29 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; on a card
+    /// with a budget under [`SMALL_CARD`], a thirty-second, from
+    /// [`RESERVE_LEAST_SMALL`]: there the sixteenth (326 MB of a 6 GB laptop
+    /// card's 5229 MB) stood free beside a stream pool that stood full.
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        reserve_for(self.budget)
     }
 }
+
+/// The free space the streamed textures' heaps are held at for a card's
+/// `budget` ([`Figures::reserve`]).
+fn reserve_for(budget: u64) -> u64 {
+    if budget < SMALL_CARD {
+        (budget / 32).clamp(RESERVE_LEAST_SMALL, RESERVE_MOST)
+    } else {
+        (budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+    }
+}
+
+/// A budget under this is a small card's ([`reserve_for`], `crate::mips`'
+/// kept limit): one where the stream pool is what the card runs short of.
+pub(crate) const SMALL_CARD: u64 = 6 << 30;
+const RESERVE_LEAST_SMALL: u64 = 128 << 20;
 
 /// The least margin between the budget and the target.
 const MARGIN_LEAST: u64 = 256 << 20;
@@ -357,4 +375,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn a_small_card_holds_half_the_free_space_a_larger_one_does() {
+        const MB: u64 = 1 << 20;
+        // A 6 GB laptop card's budget: a thirty-second.
+        assert_eq!(reserve_for(5229 * MB), 5229 * MB / 32);
+        // Never under 128 MB on a small card, nor 256 MB on another.
+        assert_eq!(reserve_for(2048 * MB), 128 * MB);
+        assert_eq!(reserve_for(6 << 30), 384 * MB);
+        assert_eq!(reserve_for(8 << 30), 512 * MB);
+        assert_eq!(reserve_for(32 << 30), 1 << 30);
+    }
 }
