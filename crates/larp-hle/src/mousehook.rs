@@ -127,12 +127,17 @@ pub fn active() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
 
+/// Refreshes the cached HUD state `(radial_wheel, menu_or_shop)` from the 8 ms input poll thread.
+pub fn refresh_hud_state_cache() -> (bool, bool) {
+    let (wheel, menu_or_shop) = query_hud_state();
+    RADIAL_WHEEL_CACHED.store(wheel, Ordering::Relaxed);
+    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
+    (wheel, menu_or_shop)
+}
+
 /// Refreshes the cached radial-wheel state from the 8 ms input poll thread.
 pub fn refresh_radial_wheel_cache() -> bool {
-    let open = is_radial_wheel_active();
-    RADIAL_WHEEL_CACHED.store(open, Ordering::Relaxed);
-    RADIAL_WHEEL_CACHED_US.store(now_us(), Ordering::Release);
-    open
+    refresh_hud_state_cache().0
 }
 
 fn cached_radial_wheel_active() -> bool {
@@ -303,12 +308,11 @@ unsafe fn hud_table(base: usize) -> Option<(u64, usize)> {
     }
 }
 
-/// Whether the title shows its weapon / equipment / radio wheel
-/// (`hud_quick_select`), and no pause or shop menu.
-pub fn is_radial_wheel_active() -> bool {
+/// Queries `(radial_wheel_active, menu_or_shop_open)` from the title's HUD flags and table.
+fn query_hud_state() -> (bool, bool) {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 {
-        return false;
+        return (false, false);
     }
     // SAFETY: `BASE` is set only for the known build; the RVAs lie in its `.data`.
     unsafe {
@@ -316,20 +320,28 @@ pub fn is_radial_wheel_active() -> bool {
             || *((base + USER_PAUSE) as *const u8) != 0
             || *((base + MENU_PAUSE) as *const u8) != 0
             || *((base + SYS_PAUSE) as *const u8) != 0
-            || ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0
         {
-            return false;
+            return (false, true);
+        }
+        if ((base + LOCAL_PLAYER) as *const u64).read_unaligned() == 0 {
+            return (false, false);
         }
         if let Some((entries, count)) = hud_table(base) {
             if hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
                 || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
             {
-                return false;
+                return (false, true);
             }
-            return hud_comp_visible(base, entries, count, HUD_QUICK_SELECT);
+            return (hud_comp_visible(base, entries, count, HUD_QUICK_SELECT), false);
         }
     }
-    false
+    (false, false)
+}
+
+/// Whether the title shows its weapon / equipment / radio wheel
+/// (`hud_quick_select`), and no pause or shop menu.
+pub fn is_radial_wheel_active() -> bool {
+    query_hud_state().0
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is
