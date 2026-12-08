@@ -39,6 +39,7 @@ cbuffer Params : register(b0) {
     float exposure_mul;
     float paper_white_nits;
     uint flags;
+    float bar_u_scale;
 };
 struct Corner {
     float4 at : SV_Position;
@@ -62,7 +63,21 @@ float3 linear_to_pq(float3 nits) {
     return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
 }
 float4 texel(Corner c) : SV_Target {
-    float4 col = plane.Sample(stretch, c.uv);
+    // bar_u_scale > 1: a 16:9 interface plane over a wider native output,
+    // drawn over the whole width; its own area is the middle, and past it
+    // only the interface's opaque black rows (a cinematic's bars) go on,
+    // from its edge column, so the bars span the output (issue #1266).
+    float2 uv = c.uv;
+    bool side = false;
+    if (bar_u_scale > 1.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+        side = uv.x < 0.0 || uv.x > 1.0;
+        uv.x = saturate(uv.x);
+    }
+    float4 col = plane.Sample(stretch, uv);
+    if (side && (col.a < 0.98 || max(col.r, max(col.g, col.b)) > 0.03)) {
+        discard;
+    }
     // flags & 2: SDR UI plane over HDR10 PQ back buffer
     if ((flags & 2u) != 0u) {
         float3 lin709 = pow(saturate(col.rgb), 2.2);
@@ -175,7 +190,7 @@ impl Pass {
                     Constants: D3D12_ROOT_CONSTANTS {
                         ShaderRegister: 0,
                         RegisterSpace: 0,
-                        Num32BitValues: 3,
+                        Num32BitValues: 4,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
@@ -339,6 +354,24 @@ pub(crate) fn aspect_viewport(buf: [u32; 2]) -> Option<D3D12_VIEWPORT> {
     aspect_viewport_for(buf, win)
 }
 
+/// For a 16:9 interface plane (`plane`, its size) blended over a wider
+/// native output of `size`: how many times wider the output is than the
+/// plane's centred 16:9 area, the factor the pass's shader maps the plane
+/// with when it draws over the whole width (it keeps the interface in the
+/// middle and carries only its opaque black rows, a cinematic's bars, out
+/// to the sides; issue #1266). 0 (the plane over the whole target, as
+/// before) for an output not wider than 16:9 or a plane that is not 16:9.
+fn interface_u_scale(size: [u32; 2], plane: [u64; 2]) -> f32 {
+    if size[0] == 0 || size[1] == 0 || plane[1] == 0 || plane[0] * 9 != plane[1] * 16 {
+        return 0.0;
+    }
+    let width = size[1] as f32 * 16.0 / 9.0;
+    if width >= size[0] as f32 {
+        return 0.0;
+    }
+    size[0] as f32 / width
+}
+
 pub(crate) fn record(
     host: &crate::host::Host,
     list: &ID3D12GraphicsCommandList,
@@ -382,10 +415,8 @@ pub(crate) fn record(
         } else {
             0
         };
-        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags];
-        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         let window_viewport = aspect_viewport(size);
-        let mut vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
             Width: size[0] as f32,
@@ -393,15 +424,14 @@ pub(crate) fn record(
             MinDepth: 0.0,
             MaxDepth: 1.0,
         });
+        let mut bar_u_scale = 0.0f32;
         if blend && !crate::hud_layout::active()
             && larp_core::NATIVE_OUTPUT.get() == Some(&(size[0], size[1])) {
             let source = plane.GetDesc();
-            if source.Height > 0 && source.Width * 9 == u64::from(source.Height) * 16 {
-                let width = vp.Width * (size[1] as f32 * 16.0 / 9.0) / size[0] as f32;
-                vp.TopLeftX += (vp.Width - width) * 0.5;
-                vp.Width = width;
-            }
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
         }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
@@ -417,6 +447,21 @@ pub(crate) fn record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interface_u_scale_widens_only_past_16_9() {
+        // 32:9 and 21:9 native outputs: the 16:9 plane is the middle part.
+        assert_eq!(interface_u_scale([5120, 1440], [3840, 2160]), 2.0);
+        assert!((interface_u_scale([3440, 1440], [3840, 2160]) - 3440.0 / 2560.0).abs() < 1e-6);
+        // 16:9 and taller outputs keep the plane over the whole target.
+        assert_eq!(interface_u_scale([3840, 2160], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([2560, 1440], [3840, 2160]), 0.0);
+        assert_eq!(interface_u_scale([1920, 1200], [3840, 2160]), 0.0);
+        // A plane that is not 16:9, or an empty size, is left alone.
+        assert_eq!(interface_u_scale([5120, 1440], [5120, 1440]), 0.0);
+        assert_eq!(interface_u_scale([5120, 1440], [0, 0]), 0.0);
+        assert_eq!(interface_u_scale([0, 0], [3840, 2160]), 0.0);
+    }
 
     #[test]
     fn aspect_viewport_matches_16_9_and_letterboxes_16_10_and_21_9() {
