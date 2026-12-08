@@ -25,8 +25,30 @@ impl Config {
     /// Loads configuration from the environment.
     pub fn load() -> Result<Self> {
         let env_path = |k: &str| std::env::var_os(k).and_then(|v| env_path_value(&v));
-        let cache_dir = env_path("LARP_CACHE_DIR").map_or_else(|| default_dir("cache"), Ok)?;
-        let data_dir = env_path("LARP_DATA_DIR").map_or_else(|| default_dir("data"), Ok)?;
+        let local_appdata = windows_local_appdata();
+        let xdg_cache = std::env::var_os("XDG_CACHE_HOME");
+        let xdg_data = std::env::var_os("XDG_DATA_HOME");
+        let home = std::env::var_os("HOME");
+        let cache_dir = match env_path("LARP_CACHE_DIR") {
+            Some(dir) => dir,
+            None => default_dir_from(
+                local_appdata.as_deref(),
+                xdg_cache.as_deref(),
+                home.as_deref(),
+                Path::new(".cache"),
+                "cache",
+                "LARP_CACHE_DIR",
+            )?,
+        };
+        let data_dir = match env_path("LARP_DATA_DIR") {
+            Some(dir) => dir,
+            None => default_data_dir(
+                local_appdata.as_deref(),
+                xdg_data.as_deref(),
+                xdg_cache.as_deref(),
+                home.as_deref(),
+            )?,
+        };
         Ok(Config { game_dir: env_path("LARP_GAME_DIR"), cache_dir, data_dir })
     }
 
@@ -96,14 +118,71 @@ pub fn cache_dir_at(dir: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// `%LOCALAPPDATA%/larp/<name>` (elsewhere the XDG or home cache).
-fn default_dir(name: &str) -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("XDG_CACHE_HOME"))
+/// `LOCALAPPDATA` is a Windows variable: on Unix (notably Wine/Proton
+/// prefixes, which may export it) it must never capture the XDG/`$HOME`
+/// default, so only Windows consults it.
+#[cfg(windows)]
+fn windows_local_appdata() -> Option<std::ffi::OsString> {
+    std::env::var_os("LOCALAPPDATA")
+}
+
+#[cfg(not(windows))]
+fn windows_local_appdata() -> Option<std::ffi::OsString> {
+    None
+}
+
+/// `%LOCALAPPDATA%/larp/<name>` on Windows; elsewhere the absolute XDG base
+/// directory (or `$HOME/<home_suffix>`), then `larp/<name>`.
+fn default_dir_from(
+    local_appdata: Option<&OsStr>,
+    xdg_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    home_suffix: &Path,
+    name: &str,
+    env_var: &str,
+) -> Result<PathBuf> {
+    let base = local_appdata
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-        .context("cannot determine a user directory; set LARP_CACHE_DIR and LARP_DATA_DIR")?;
+        .or_else(|| xdg_home.filter(|v| Path::new(v).has_root()).map(PathBuf::from))
+        .or_else(|| home.map(|h| PathBuf::from(h).join(home_suffix)))
+        .with_context(|| format!("cannot determine a user directory; set {env_var}"))?;
     Ok(base.join("larp").join(name))
+}
+
+/// `%LOCALAPPDATA%/larp/data` on Windows; on Unix defaults to the XDG data
+/// home (`$XDG_DATA_HOME/larp/data` or `$HOME/.local/share/larp/data`). If
+/// that path does not yet exist on disk and a legacy cache-based data folder
+/// (`$XDG_CACHE_HOME/larp/data` or `$HOME/.cache/larp/data`) already exists,
+/// keep reading the legacy folder so existing saves and settings are preserved.
+fn default_data_dir(
+    local_appdata: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Result<PathBuf> {
+    let preferred = default_dir_from(
+        local_appdata,
+        xdg_data_home,
+        home,
+        &PathBuf::from(".local").join("share"),
+        "data",
+        "LARP_DATA_DIR",
+    )?;
+    if local_appdata.is_none() && !preferred.exists() {
+        if let Ok(legacy) = default_dir_from(
+            None,
+            xdg_cache_home,
+            home,
+            Path::new(".cache"),
+            "data",
+            "LARP_DATA_DIR",
+        ) {
+            if legacy.exists() {
+                return Ok(legacy);
+            }
+        }
+    }
+    Ok(preferred)
 }
 
 #[cfg(test)]
@@ -234,5 +313,103 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn windows_defaults_are_unchanged() {
+        let local_appdata = OsStr::new("AppData/Local");
+        let cache = default_dir_from(
+            Some(local_appdata),
+            Some(OsStr::new("/home/alice/.cache")),
+            Some(OsStr::new("/home/alice")),
+            Path::new(".cache"),
+            "cache",
+            "LARP_CACHE_DIR",
+        )
+        .expect("LOCALAPPDATA is set");
+        let data = default_data_dir(
+            Some(local_appdata),
+            Some(OsStr::new("/home/alice/.local/share")),
+            Some(OsStr::new("/home/alice/.cache")),
+            Some(OsStr::new("/home/alice")),
+        )
+        .expect("LOCALAPPDATA is set");
+        assert_eq!(cache, PathBuf::from(local_appdata).join("larp").join("cache"));
+        assert_eq!(data, PathBuf::from(local_appdata).join("larp").join("data"));
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_never_consults_local_appdata() {
+        assert_eq!(windows_local_appdata(), None);
+    }
+
+    #[test]
+    fn a_relative_xdg_value_falls_back_to_the_home() {
+        let cache = default_dir_from(
+            None,
+            Some(OsStr::new("relative/cache")),
+            Some(OsStr::new("/home/alice")),
+            Path::new(".cache"),
+            "cache",
+            "LARP_CACHE_DIR",
+        )
+        .expect("HOME is set");
+        let data = default_data_dir(
+            None,
+            Some(OsStr::new("relative/data")),
+            None,
+            Some(OsStr::new("/home/alice")),
+        )
+        .expect("HOME is set");
+        assert_eq!(cache, PathBuf::from("/home/alice/.cache/larp/cache"));
+        assert_eq!(data, PathBuf::from("/home/alice/.local/share/larp/data"));
+    }
+
+    #[test]
+    fn a_one_sided_override_needs_only_its_own_base() {
+        let cache = default_dir_from(
+            None,
+            Some(OsStr::new("/home/alice/.cache")),
+            None,
+            Path::new(".cache"),
+            "cache",
+            "LARP_CACHE_DIR",
+        )
+        .expect("XDG_CACHE_HOME is set");
+        let data = default_data_dir(None, Some(OsStr::new("/home/alice/.local/share")), None, None)
+            .expect("XDG_DATA_HOME is set");
+        assert_eq!(cache, PathBuf::from("/home/alice/.cache/larp/cache"));
+        assert_eq!(data, PathBuf::from("/home/alice/.local/share/larp/data"));
+    }
+
+    #[test]
+    fn existing_legacy_unix_data_dir_is_preserved() {
+        let root = scratch("legacy-data");
+        let home = root.join("home");
+        let legacy = home.join(".cache").join("larp").join("data");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+
+        let resolved = default_data_dir(None, None, None, Some(home.as_os_str()))
+            .expect("HOME is set");
+        assert_eq!(resolved, legacy);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_xdg_data_dir_wins_when_both_exist() {
+        let root = scratch("both-data");
+        let home = root.join("home");
+        let legacy = home.join(".cache").join("larp").join("data");
+        let preferred = home.join(".local").join("share").join("larp").join("data");
+        std::fs::create_dir_all(&legacy).expect("create legacy data dir");
+        std::fs::create_dir_all(&preferred).expect("create preferred data dir");
+
+        let resolved = default_data_dir(None, None, None, Some(home.as_os_str()))
+            .expect("HOME is set");
+        assert_eq!(resolved, preferred);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
