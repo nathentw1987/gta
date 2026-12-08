@@ -86,6 +86,15 @@ impl File {
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_in(key, value, section(page));
+    }
+
+    /// The same for one of the layer's own keys, which are in `[layer]`.
+    pub(super) fn set_layer(&mut self, key: &str, value: &str) {
+        self.set_in(key, value, "layer");
+    }
+
+    fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
             .lines
@@ -98,7 +107,7 @@ impl File {
             };
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -231,7 +240,14 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Save data folder. Where the game's saves are kept, in place of the `saves` folder beside this file. Only\n\
+         ; the saves move (this file and the rest stay). Existing saves are NOT moved or copied: copy them to the new\n\
+         ; folder first, or the game starts without them. A path with `;` or `#` in it cannot be written here (the\n\
+         ; variable takes any).\n\
+         ; Values: default, a folder's path. Takes effect at the next start. LARP_SAVES_DIR wins over it.\n\
+         saves_dir = default\n",
     );
     out
 }

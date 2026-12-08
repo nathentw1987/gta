@@ -18,6 +18,8 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod folders;
+pub use folders::{remember_storage_places, StoragePlaces};
 mod extra;
 mod file;
 mod look;
@@ -453,7 +455,7 @@ pub fn menu_value(settings: &Path, key: &str) -> Option<String> {
 
 /// The settings file's keys that are the layer's own and no option of the
 /// menu: `larp run` reads them before the title starts ([`layer_value`]).
-pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "keep_graphics_pipelines"];
+pub const LAYER_KEYS: &[&str] = &["pipeline_cache_dir", "saves_dir", "keep_graphics_pipelines"];
 
 /// The value of one of the layer's own keys ([`LAYER_KEYS`]) in the
 /// settings file at `settings`, as written (its last line); none without
@@ -473,6 +475,63 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     Some(value)
 }
 
+/// The value of one of the layer's own keys, or why the settings file
+/// cannot be read. A missing file is `Ok(None)`: nothing was asked. A file
+/// that is there but cannot be read (locked, or not UTF-8 and not UTF-16)
+/// is an error, so a saves folder written in it is not silently ignored.
+pub fn layer_value_checked(settings: &Path, key: &str) -> Result<Option<String>, String> {
+    Ok(read_settings_text(settings)?.and_then(|text| layer_value_in(&text, key)))
+}
+
+/// The settings file's text. `Ok(None)` if there is no file. UTF-8 (with or
+/// without a BOM) and UTF-16 with a BOM (Notepad's "Unicode") are read.
+fn read_settings_text(settings: &Path) -> Result<Option<String>, String> {
+    let bytes = match std::fs::read(settings) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} cannot be read ({e})", settings.display())),
+    };
+    decode_settings_bytes(&bytes)
+        .map(Some)
+        .map_err(|why| format!("{} cannot be read ({why})", settings.display()))
+}
+
+fn decode_settings_bytes(bytes: &[u8]) -> Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "it is not UTF-8 and has no UTF-16 byte order mark".to_owned())?;
+    Ok(text.trim_start_matches('\u{FEFF}').to_owned())
+}
+
+fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err("it is UTF-16 with an odd number of bytes".to_owned());
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|c| {
+            if little_endian {
+                u16::from_le_bytes([c[0], c[1]])
+            } else {
+                u16::from_be_bytes([c[0], c[1]])
+            }
+        })
+        .collect();
+    let text = String::from_utf16(&units).map_err(|_| "it is not valid UTF-16".to_owned())?;
+    Ok(text.trim_start_matches('\u{FEFF}').to_owned())
+}
+
+/// The folder the title's compiled pipelines are kept in this run (the
+/// menu's Storage tab shows it).
+pub fn pipelines_in_use(dir: PathBuf) {
+    folders::in_use_is(dir);
+}
+
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let file = file::File::parse(text);
     let mut value = None;
@@ -487,6 +546,43 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-layer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_no_saves_override_and_an_unreadable_one_is_an_error() {
+        let root = scratch("missing");
+        let missing = root.join("settings.ini");
+        assert_eq!(super::layer_value_checked(&missing, "saves_dir").unwrap(), None);
+        // A folder where the file should be cannot be read as a file.
+        let as_dir = root.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = super::layer_value_checked(&as_dir, "saves_dir").unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utf16_crlf_and_a_bom_round_trip_through_the_layer_key() {
+        let root = scratch("utf16");
+        let path = root.join("settings.ini");
+        let text = "\u{FEFF}[layer]\r\nsaves_dir = E:\\kayıtlar\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            super::layer_value_checked(&path, "saves_dir").unwrap().as_deref(),
+            Some(r"E:\kayıtlar")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
@@ -537,6 +633,35 @@ mod layer_tests {
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
+    }
+
+    #[test]
+    fn a_layer_value_set_from_the_menu_replaces_its_line_or_makes_the_section() {
+        // The default file has the key under [layer]: its line is replaced.
+        let mut file = file::File::parse(&file::default_text());
+        file.set_layer("pipeline_cache_dir", r"D:\pso");
+        let text = file.text();
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"D:\pso"));
+        assert_eq!(text.matches("pipeline_cache_dir =").count(), 1);
+        assert!(text.contains("[picture]"), "the rest of the file stays");
+        file.set_layer("pipeline_cache_dir", "default");
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // The save data folder is the file's too, and starts as `default`.
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some("default"));
+        file.set_layer("saves_dir", r"E:\my saves");
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some(r"E:\my saves"));
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // A file from before the key: it goes in a [layer] section of its own.
+        let mut old = file::File::parse("[picture]\nresolution = default\n");
+        old.set_layer("pipeline_cache_dir", r"E:\x y");
+        let text = old.text();
+        assert!(text.contains("[layer]\npipeline_cache_dir = E:\\x y"), "{text}");
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"E:\x y"));
+        // An existing [layer] section without the key gets it at its end.
+        let mut layer = file::File::parse("[layer]\n; note\n\n[picture]\nresolution = default\n");
+        layer.set_layer("pipeline_cache_dir", "default");
+        let text = layer.text();
+        assert!(text.find("pipeline_cache_dir").unwrap() < text.find("[picture]").unwrap(), "{text}");
     }
 
     #[test]

@@ -12,7 +12,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
 
-use super::{Pick, QUEUED, State, file, save, share, state};
+use super::{Pick, QUEUED, State, file, folders, save, share, state};
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;
@@ -95,10 +95,12 @@ const ABOUT_ROWS: usize = 2;
 /// Rows of when its change takes effect.
 const EFFECT_ROWS: usize = 2;
 
-const PAGE_COUNT: usize = 3;
+const PAGE_COUNT: usize = 4;
 const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
+/// The shader cache and save data folders (classic panel only).
+const TAB_STORAGE: usize = 3;
 
 /// Look sensitivity multiplier presets offered in `F10 -> Controls`.
 const SENS_STEPS: &[f32] = &[
@@ -173,6 +175,9 @@ pub(super) struct Menu {
     swallow: Option<Swallow>,
     /// A line for the next panel (a confirmation or refused change).
     pub(super) note: Option<String>,
+    /// The Storage tab's Restart row was pressed once and waits for the
+    /// second press. Not read from the note's text.
+    restart_armed: bool,
     /// The menu's own file (style, console, see-through and the start
     /// options), as key and value; `None` until read.
     values: Option<std::collections::BTreeMap<String, String>>,
@@ -369,8 +374,24 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
-    // The settings import's file dialog ran on a thread of its own: take its
-    // result, and give the title and the menu nothing while it is open.
+    // The Storage tab's folder dialog or the settings import's file dialog
+    // ran on a thread of its own: take its result, and give the title and
+    // the menu nothing while it is open.
+    if let Some(note) = folders::take_explorer_note() {
+        s.menu.note = Some(note);
+        if s.menu.open {
+            show(s);
+        }
+    }
+    if let Some((kind, result)) = folders::take_picked() {
+        apply_picked_folder(s, kind, result);
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        if s.menu.open {
+            show(s);
+        }
+        return true;
+    }
     if let Some(result) = share::take_picked() {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
@@ -381,7 +402,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return true;
     }
-    if share::picking() {
+    if folders::picking() || share::picking() {
         s.menu.held = held;
         return true;
     }
@@ -575,6 +596,10 @@ fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
     if page == TAB_CONTROLS {
         act_on_controls(s, act);
+        return;
+    }
+    if page == TAB_STORAGE {
+        act_on_storage(s, act);
         return;
     }
     let list = on_page(s, page);
@@ -868,6 +893,315 @@ fn act_on_controls(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
+/// Rows of the `Storage` tab: for each of the two folders, the folder itself
+/// (Enter picks one in the Windows dialog), the folder in use now (Enter
+/// shows it in Explorer) and the way back to the default.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageRow {
+    Folder(folders::Kind),
+    InUse(folders::Kind),
+    Reset(folders::Kind),
+    /// Closes the game and starts it again, to use what waits for the next
+    /// start (as the new look's "Restart game"; Enter twice).
+    Restart,
+}
+
+const STORAGE_ROWS: [StorageRow; 7] = {
+    use folders::Kind::{Cache, Saves};
+    [
+        StorageRow::Folder(Cache),
+        StorageRow::InUse(Cache),
+        StorageRow::Reset(Cache),
+        StorageRow::Folder(Saves),
+        StorageRow::InUse(Saves),
+        StorageRow::Reset(Saves),
+        StorageRow::Restart,
+    ]
+};
+
+impl StorageRow {
+    fn kind(self) -> folders::Kind {
+        match self {
+            StorageRow::Folder(k) | StorageRow::InUse(k) | StorageRow::Reset(k) => k,
+            // No folder of its own: the first one's, which nothing reads.
+            StorageRow::Restart => folders::Kind::Cache,
+        }
+    }
+}
+
+/// The folder of the next start (`None`: the default) and what asks for it.
+fn folder_wanted(s: &State, kind: folders::Kind) -> (Option<std::path::PathBuf>, folders::Source) {
+    let setting = super::layer_value_in(&s.file.text(), kind.key());
+    let env = std::env::var_os(kind.env());
+    folders::wanted(env.as_deref(), setting.as_deref())
+}
+
+fn fixed_note(kind: folders::Kind) -> String {
+    larp_core::i18n::format("storage.fixed", &[&kind.env()])
+}
+
+/// The old saves folder, and whether the next start uses a different one.
+fn saves_change(s: &State) -> (Option<std::path::PathBuf>, bool) {
+    let old = folders::Kind::Saves.in_use();
+    let (wanted, _) = folder_wanted(s, folders::Kind::Saves);
+    let next = wanted.or_else(folders::default_saves);
+    let pending = match (&old, &next) {
+        (Some(old), Some(next)) => !larp_core::config::folders_same(old, next),
+        _ => false,
+    };
+    (old, pending)
+}
+
+fn saves_warning(old: Option<&std::path::Path>) -> String {
+    let old = old
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "the default saves folder".to_owned());
+    larp_core::i18n::format("storage.saves_warning", &[&old])
+}
+
+fn act_on_storage(s: &mut State, act: u32) {
+    let at = s.menu.cursor[TAB_STORAGE].min(STORAGE_ROWS.len() - 1);
+    let row = STORAGE_ROWS[at];
+    let kind = row.kind();
+    let armed = s.menu.restart_armed && matches!(row, StorageRow::Restart);
+    if act & (UP | DOWN | LEFT | RIGHT | PREV_PAGE | NEXT_PAGE | BACK) != 0 || !matches!(row, StorageRow::Restart) {
+        s.menu.restart_armed = false;
+    }
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[TAB_STORAGE] = (at + STORAGE_ROWS.len() - 1) % STORAGE_ROWS.len();
+    } else if act & DOWN != 0 {
+        s.menu.cursor[TAB_STORAGE] = (at + 1) % STORAGE_ROWS.len();
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (TAB_STORAGE + PAGE_COUNT - 1) % PAGE_COUNT;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (TAB_STORAGE + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 {
+        let (wanted, source) = folder_wanted(s, kind);
+        match row {
+            StorageRow::Restart => {
+                if !armed {
+                    s.menu.restart_armed = true;
+                    s.menu.note = Some(larp_core::i18n::text("look.restart.again").to_owned());
+                } else if super::extra::restart() {
+                    s.menu.restart_armed = false;
+                    s.menu.note = Some(String::new());
+                } else {
+                    s.menu.restart_armed = false;
+                    s.menu.note = Some(larp_core::i18n::text("look.restart.failed").to_owned());
+                }
+            }
+            StorageRow::InUse(_) => {
+                s.menu.note = Some(match kind.in_use() {
+                    None => larp_core::i18n::text("storage.in_use_unknown").to_owned(),
+                    Some(dir) => match folders::open_in_explorer(&dir) {
+                        Ok(()) => larp_core::i18n::format("storage.opened", &[&dir.display()]),
+                        Err(e) => e,
+                    },
+                });
+            }
+            _ if source == folders::Source::Env => {
+                s.menu.note = Some(fixed_note(kind));
+            }
+            StorageRow::Folder(_) => {
+                let start = wanted.or_else(|| kind.in_use());
+                s.menu.note = Some(if folders::start_picker(kind, start) {
+                    larp_core::i18n::text("storage.choose_dialog").to_owned()
+                } else {
+                    larp_core::i18n::text("storage.dialog_unavailable").to_owned()
+                });
+            }
+            StorageRow::Reset(_) => {
+                if wanted.is_none() {
+                    s.menu.note = Some(larp_core::i18n::text("storage.already_default").to_owned());
+                } else {
+                    set_folder(s, kind, None);
+                }
+            }
+        }
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    keep_cursor_in_view(s);
+}
+
+/// What the folder dialog gave: checked by the start's own rules, then kept.
+fn apply_picked_folder(s: &mut State, kind: folders::Kind, result: Result<Option<std::path::PathBuf>, String>) {
+    s.menu.note = Some(match result {
+        Ok(None) => larp_core::i18n::text("storage.cancelled").to_owned(),
+        // The dialog's own failure, or the check of the folder it gave.
+        Err(e) => e,
+        // Already checked on the dialog's thread (`folders::start_picker`).
+        Ok(Some(dir)) => {
+            set_folder(s, kind, Some(&dir));
+            return;
+        }
+    });
+}
+
+/// The folder's key of the settings file set to `dir` (`None`: `default`) and
+/// the file written. Taken at the next start; no file is moved or copied.
+fn set_folder(s: &mut State, kind: folders::Kind, dir: Option<&std::path::Path>) {
+    let value = match dir {
+        None => "default".to_owned(),
+        Some(d) => match d.to_str() {
+            Some(text) => text.to_owned(),
+            None => {
+                s.menu.note = Some(larp_core::i18n::text("storage.not_unicode").to_owned());
+                return;
+            }
+        },
+    };
+    s.file.set_layer(kind.key(), &value);
+    let file_name = s.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    match save(&s.path, &s.file.text()) {
+        Ok(()) => {
+            println!(
+                "settings       menu: {} -> {value}, at the next start; written to {}",
+                kind.key(),
+                s.path.display()
+            );
+            let what = if dir.is_some() { value.as_str() } else { "default folder" };
+            s.menu.note = Some(match kind {
+                folders::Kind::Cache => larp_core::i18n::format("storage.saved_cache", &[&file_name, &what]),
+                folders::Kind::Saves => larp_core::i18n::format("storage.saved_saves", &[&file_name, &what]),
+            });
+        }
+        Err(e) => {
+            s.menu.note = Some(larp_core::i18n::format("storage.not_saved", &[&file_name, &e]));
+        }
+    }
+}
+
+fn show_storage(s: &State) {
+    let at = s.menu.cursor[TAB_STORAGE].min(STORAGE_ROWS.len() - 1);
+    let row_now = STORAGE_ROWS[at];
+    let kind_now = row_now.kind();
+    let picking = folders::picking_kind();
+    let value_width = (WHEN_AT - VALUE_AT - 2) as usize;
+    let mut rows = Vec::new();
+    rows.push(title_row(TAB_STORAGE));
+    rows.push(row(
+        Band::Plain,
+        vec![
+            span(1, larp_core::i18n::text("storage.subtitle"), Tone::Dim),
+            span(WHEN_AT + 6, format!("{}/{}", at + 1, STORAGE_ROWS.len()), Tone::Dim),
+        ],
+    ));
+    rows.push(rule());
+    for (i, item) in STORAGE_ROWS.iter().enumerate() {
+        let selected = i == at;
+        let kind = item.kind();
+        let (wanted, source) = folder_wanted(s, kind);
+        let fixed = source == folders::Source::Env;
+        let wanted_text = wanted.as_ref().map(|p| p.display().to_string());
+        let in_use = kind.in_use().map(|p| p.display().to_string());
+        let label_tone = if selected { Tone::Heading } else { Tone::Text };
+        let (label, value, tag, tag_tone) = match item {
+            StorageRow::Folder(_) => (
+                kind.label().to_owned(),
+                if picking == Some(kind) && selected {
+                    "[ choosing... ]".to_owned()
+                } else {
+                    folders::shorten(wanted_text.as_deref().unwrap_or("default"), value_width)
+                },
+                if fixed { larp_core::i18n::text("menu.when.env") } else { source.label() },
+                if fixed { Tone::Fixed } else { Tone::Later },
+            ),
+            StorageRow::InUse(_) => (
+                larp_core::i18n::text("storage.in_use").to_owned(),
+                folders::shorten(in_use.as_deref().unwrap_or("(not known)"), value_width),
+                larp_core::i18n::text("storage.tag.explorer"),
+                Tone::Dim,
+            ),
+            StorageRow::Reset(_) => (
+                larp_core::i18n::text("storage.reset").to_owned(),
+                String::new(),
+                if fixed { larp_core::i18n::text("menu.when.env") } else { larp_core::i18n::text("menu.when.start") },
+                if fixed { Tone::Fixed } else { Tone::Later },
+            ),
+            StorageRow::Restart => (
+                larp_core::i18n::text("look.restart.label").to_owned(),
+                larp_core::i18n::text("look.restart.value").to_owned(),
+                larp_core::i18n::text("storage.tag.twice"),
+                Tone::Later,
+            ),
+        };
+        rows.push(row(
+            if selected { Band::Selected } else { Band::Plain },
+            vec![
+                span(LABEL_AT, label, label_tone),
+                span(VALUE_AT, value, Tone::Value),
+                span(WHEN_AT, tag, tag_tone),
+            ],
+        ));
+    }
+    for _ in STORAGE_ROWS.len()..VISIBLE {
+        rows.push(row(Band::Plain, Vec::new()));
+    }
+    rows.push(rule());
+    let (wanted, source) = folder_wanted(s, kind_now);
+    let wanted_text = wanted.as_ref().map(|p| p.display().to_string());
+    let in_use = kind_now.in_use().map(|p| p.display().to_string());
+    let about = match row_now {
+        StorageRow::Folder(_) => larp_core::i18n::format(
+            "storage.about.folder",
+            &[
+                &wanted_text.as_deref().unwrap_or(kind_now.default_name()),
+                &source.label(),
+            ],
+        ),
+        StorageRow::InUse(_) => larp_core::i18n::format(
+            "storage.about.in_use",
+            &[&in_use.as_deref().unwrap_or("a folder not known to the menu")],
+        ),
+        StorageRow::Reset(_) => {
+            larp_core::i18n::format("storage.about.reset", &[&kind_now.key(), &kind_now.default_name()])
+        }
+        StorageRow::Restart => larp_core::i18n::text("look.restart.about").to_owned(),
+    };
+    let mut about = wrap(&about, (COLUMNS - 2) as usize);
+    about.resize(ABOUT_ROWS, String::new());
+    for line in about.into_iter().take(ABOUT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Text)]));
+    }
+    let (old_saves, saves_pending) = saves_change(s);
+    let (effect, effect_tone) = if matches!(row_now, StorageRow::Restart) && saves_pending {
+        (saves_warning(old_saves.as_deref()), Tone::Later)
+    } else if matches!(row_now, StorageRow::Restart) {
+        (larp_core::i18n::text("storage.effect.restart").to_owned(), Tone::Later)
+    } else if source == folders::Source::Env && !matches!(row_now, StorageRow::InUse(_)) {
+        (fixed_note(kind_now), Tone::Fixed)
+    } else if picking.is_some() {
+        (larp_core::i18n::text("storage.effect.dialog").to_owned(), Tone::Later)
+    } else if kind_now == folders::Kind::Saves {
+        (saves_warning(old_saves.as_deref()), Tone::Later)
+    } else {
+        (larp_core::i18n::text("storage.effect.cache").to_owned(), Tone::Later)
+    };
+    let mut effect = wrap(&effect, (COLUMNS - 2) as usize);
+    effect.resize(EFFECT_ROWS, String::new());
+    for line in effect.into_iter().take(EFFECT_ROWS) {
+        rows.push(row(Band::Plain, vec![span(1, line, effect_tone)]));
+    }
+    let status = s
+        .menu
+        .note
+        .clone()
+        .unwrap_or_else(|| format!("File: {}", s.path.display()));
+    rows.push(row(Band::Plain, vec![span(1, folders::shorten(&status, (COLUMNS - 2) as usize), Tone::Later)]));
+    rows.push(rule());
+    rows.push(row(
+        Band::Plain,
+        vec![span(1, larp_core::i18n::text("storage.hints"), Tone::Dim)],
+    ));
+    overlay::show(Panel {
+        columns: COLUMNS,
+        rows,
+    });
+}
+
 /// The file's value of option `o` becomes `to`: written to the file at
 /// once, and given to the title at once or at the next start.
 pub(super) fn change(s: &mut State, o: usize, to: Pick) {
@@ -1005,6 +1339,7 @@ fn title_row(page: usize) -> Row {
         larp_core::i18n::text("menu.page.picture"),
         larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls"),
         larp_core::i18n::text("menu.page.untested"),
+        larp_core::i18n::lookup("menu.page.storage").unwrap_or("Storage"),
     ];
     let tabs_width: u16 = page_names
         .iter()
@@ -1245,6 +1580,10 @@ fn show_classic(s: &State) {
         show_controls(s);
         return;
     }
+    if page == TAB_STORAGE {
+        show_storage(s);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
@@ -1392,6 +1731,121 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::{Menu, State, CONFIRM, DOWN, TAB_STORAGE, UP, act_on_storage, apply_picked_folder, folders};
+    use crate::settings::{file, layer_value_in};
+
+    fn state_in(dir: &std::path::Path) -> State {
+        State {
+            path: dir.join("settings.ini"),
+            file: file::File::parse(&file::default_text()),
+            opts: Vec::new(),
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        }
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-storage-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn storage_navigation_moves_the_cursor_and_reset_writes_default() {
+        let root = scratch("nav");
+        let mut s = state_in(&root);
+        s.menu.cursor[TAB_STORAGE] = 0;
+        act_on_storage(&mut s, DOWN);
+        assert_eq!(s.menu.cursor[TAB_STORAGE], 1);
+        act_on_storage(&mut s, UP);
+        assert_eq!(s.menu.cursor[TAB_STORAGE], 0);
+        // Reset row of the saves folder is index 5.
+        s.file.set_layer("saves_dir", r"E:\my saves");
+        s.menu.cursor[TAB_STORAGE] = 5;
+        act_on_storage(&mut s, CONFIRM);
+        assert_eq!(layer_value_in(&s.file.text(), "saves_dir").as_deref(), Some("default"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_is_armed_by_a_flag_and_moving_away_disarms_it() {
+        let root = scratch("arm");
+        let mut s = state_in(&root);
+        s.menu.cursor[TAB_STORAGE] = 6;
+        act_on_storage(&mut s, CONFIRM);
+        assert!(s.menu.restart_armed);
+        act_on_storage(&mut s, UP);
+        assert!(!s.menu.restart_armed);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn picking_the_folder_in_use_again_after_a_reset_writes_that_folder() {
+
+        // The run started with `chosen` (its file line has since been reset to
+        // default): picking `chosen` again must write it, not `default`.
+        let root = scratch("repick");
+        let chosen = root.join("pipelines");
+        folders::in_use_is(chosen.clone());
+        let mut s = state_in(&root);
+        assert_eq!(layer_value_in(&s.file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        apply_picked_folder(&mut s, folders::Kind::Cache, Ok(Some(chosen.clone())));
+        let written = layer_value_in(&s.file.text(), "pipeline_cache_dir").expect("the key is in the file");
+        assert_eq!(std::path::PathBuf::from(&written), std::path::absolute(&chosen).unwrap());
+        assert_ne!(written, "default");
+        // And on disk, where the next start reads it.
+        let on_disk = std::fs::read_to_string(root.join("settings.ini")).unwrap();
+        assert_eq!(layer_value_in(&on_disk, "pipeline_cache_dir"), Some(written));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picked_saves_folder_is_written_and_nothing_in_it_or_the_old_one_is_touched() {
+        let root = scratch("saves");
+        let old = root.join("saves");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("slot1.sav"), b"old save").unwrap();
+        let new = root.join("elsewhere").join("saves");
+        let mut s = state_in(&root);
+        let checked = folders::validate(folders::Kind::Saves, &new).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        assert!(layer_value_in(&s.file.text(), "saves_dir").is_some_and(|v| v != "default"));
+        assert_eq!(std::fs::read(old.join("slot1.sav")).unwrap(), b"old save");
+        assert_eq!(std::fs::read_dir(&new).unwrap().count(), 0, "nothing was copied");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_picked_for_the_saves_is_refused_and_the_file_stays() {
+        let root = scratch("root");
+        let mut s = state_in(&root);
+        let before = s.file.text();
+        let checked = folders::validate(folders::Kind::Saves, std::path::Path::new(r"E:\")).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        assert_eq!(s.file.text(), before);
+        assert!(!root.join("settings.ini").exists(), "nothing was written");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("drive root")), "{:?}", s.menu.note);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_with_a_semicolon_names_the_saves_variable_for_the_saves() {
+        let root = scratch("semi");
+        let mut s = state_in(&root);
+        let checked = folders::validate(folders::Kind::Saves, &root.join("a;b")).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        let note = s.menu.note.clone().unwrap();
+        assert!(note.contains("LARP_SAVES_DIR") && !note.contains("LARP_PIPELINE_CACHE_DIR"), "{note}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 #[cfg(test)]

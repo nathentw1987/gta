@@ -39,6 +39,8 @@ fn host_gpu_failed(what: &str) -> ! {
 /// `pipelines` (beside it, `<cache>/pipelines`, unless the user names
 /// another folder: `LARP_PIPELINE_CACHE_DIR`).
 pub fn use_shader_cache(dir: std::path::PathBuf, pipelines: std::path::PathBuf) {
+    // For the F10 menu's Storage tab, which shows where they are kept this run.
+    crate::settings::pipelines_in_use(pipelines.clone());
     larp_gpu::pipeline::use_pipeline_cache(pipelines);
     larp_gpu::shader_cache::use_shader_cache(dir);
 }
