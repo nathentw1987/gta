@@ -540,6 +540,10 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
     }
     let opt = crate::perf_flags::opt_release_held();
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
+    // Who released (`Releaser`: 0 queue calls, 1 present, 2 fence, 3 the
+    // landing helper, 4 the value watcher), on the place's zone's inner one.
+    let releaser = larp_tracy::zone!("release_held: by");
+    releaser.value(by as u64);
     // Only speculative queue/helper/watcher passes may return on contention;
     // fence signals stay synchronous so a rapid fence rewind cannot hide an
     // intermediate signal value, and present drains synchronously.
@@ -551,11 +555,15 @@ pub(crate) fn release_held(all: bool, by: Releaser) {
             Err(std::sync::TryLockError::WouldBlock) => return,
         }
     } else {
+        let _zone = larp_tracy::zone!("release_held: the lock");
         releasing(by)
     };
     loop {
         RECHECK.store(false, Ordering::SeqCst);
-        drain_held(all);
+        {
+            let _zone = larp_tracy::zone!("release_held: a pass over the queues");
+            drain_held(all);
+        }
         drop(guard);
         if !crate::perf_flags::opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
             break;
@@ -576,12 +584,19 @@ fn release_held_at_present(late: bool) {
         return;
     }
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
-    let guard = releasing(Releaser::Present);
+    let guard = {
+        let _zone = larp_tracy::zone!("release_held: the lock");
+        releasing(Releaser::Present)
+    };
     RECHECK.store(false, Ordering::SeqCst);
     if late {
+        let _zone = larp_tracy::zone!("release_held: a pass over the queues");
         drain_held(false);
     }
-    drain_held(true);
+    {
+        let _zone = larp_tracy::zone!("release_held: the forced pass at the present");
+        drain_held(true);
+    }
     drop(guard);
     if crate::perf_flags::opt_release_held() && RECHECK.load(Ordering::SeqCst) {
         release_held(false, Releaser::Present);
