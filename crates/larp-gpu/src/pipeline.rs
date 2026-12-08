@@ -61,6 +61,14 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Cached [`Shader::is_builder_spilled`] result. Pipeline creation
+    /// (`create_graphics` / `create_compute` / `create_compute_x` / `create_stream` ->
+    /// [`hand_out`]) calls [`of_builder`] before queuing host translation (`make::created`),
+    /// so the first `is_builder_spilled()` call normally parses `larp_shader::native_programs`
+    /// and populates this cell, avoiding repeat XBCH decodes when a shader is reused across
+    /// pipelines. [`translate`] / [`untranslated`] also populate it when translation runs first
+    /// (for example during `make::listed` warmup).
+    builder_spilled: OnceLock<bool>,
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
@@ -110,6 +118,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                builder_spilled: OnceLock::new(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
             })
@@ -121,14 +130,14 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
 pub(crate) struct Translated {
     pub(crate) host: larp_shader::emit::HostShader,
     pub(crate) used: Vec<larp_shader::UsedResource>,
-    /// Whether the shader's code can store to buffer memory ([`stores`]);
+    /// Whether the shader's code can store to buffer memory ([`store_flags`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
-    /// Whether it can store through raw addresses ([`stores_by_address`]);
+    /// Whether it can store through raw addresses ([`store_flags`]);
     /// true when its code is not known.
     pub(crate) stores_by_address: bool,
     /// Whether it can store to textures through unordered access
-    /// ([`stores_images`]); true when its code is not known.
+    /// ([`store_flags`]); true when its code is not known.
     pub(crate) stores_images: bool,
     /// A compute program's thread-group size on the console (`numthreads`;
     /// a host group runs one console group, whatever its own size).
@@ -138,20 +147,48 @@ pub(crate) struct Translated {
 }
 
 impl Shader {
+    /// Returns whether this compute shader has a spilled user-data table
+    /// (indicating the console's ray-tracing structure builder), caching the
+    /// result in `builder_spilled`.
+    ///
+    /// Because [`hand_out`] calls [`of_builder`] before queuing host
+    /// translation, the first check for a shader normally parses
+    /// `larp_shader::native_programs` here and populates `builder_spilled`,
+    /// preventing repeated XBCH decodes when the same shader is reused in later
+    /// pipelines. If [`Shader::translated`] already ran first (e.g., via
+    /// `make::listed` warmup), it fills this cell from its own parse.
+    pub(crate) fn is_builder_spilled(&self) -> bool {
+        if self.stage != "compute" {
+            return false;
+        }
+        *self.builder_spilled.get_or_init(|| {
+            use larp_shader::{Container, FourCC};
+            let Ok(c) = Container::parse(&self.container) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| larp_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {
         timed(
             &self.translated,
             || {
+                // Fill `builder_spilled` if translation runs before `of_builder`
+                // (e.g., `make::listed` warmup); no-op when `hand_out` already probed it.
+                let spill_cell = (self.stage == "compute").then_some(&self.builder_spilled);
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
-                let mut done = translate(&self.container, false);
+                let mut done = translate(&self.container, false, spill_cell);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
                 // from the console layout (`shader_replace::without_translation`).
                 let mut without = false;
                 if let Err(e) = &done
-                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage)
+                    && let Some(t) = untranslated(&self.container, &self.hash, self.stage, spill_cell)
                 {
                     tracing::debug!(
                         stage = self.stage,
@@ -277,7 +314,7 @@ impl Shader {
                     return None;
                 }
                 let zone = larp_tracy::zone!("shader translation (quad mask variant)", "{}", self.hash);
-                let done = translate(&self.container, true);
+                let done = translate(&self.container, true, None);
                 drop(zone);
                 match done {
                     Ok(t) => {
@@ -378,18 +415,34 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         container: Vec::new(),
+        builder_spilled: OnceLock::new(),
         translated,
         quad: OnceLock::new(),
     }))
 }
 
+/// Populates `builder_spilled` once from `programs` if not already cached.
+fn cache_builder_spilled(cell: Option<&OnceLock<bool>>, programs: &[larp_shader::NativeProgram]) {
+    if let Some(cell) = cell {
+        cell.get_or_init(|| programs.iter().any(larp_shader::spill::is_spilled));
+    }
+}
+
 /// For a program that does not translate, what its replacement binds when
 /// the folder has one with an interface (`shader_replace::without_translation`),
 /// and the console resources its code reads, as [`translate`] gives them.
-fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated> {
+/// When `builder_spilled` is `Some`, populates it if not already set by
+/// [`Shader::is_builder_spilled`].
+fn untranslated(
+    container: &[u8],
+    hash: &str,
+    stage: &str,
+    builder_spilled: Option<&OnceLock<bool>>,
+) -> Option<Translated> {
     use larp_shader::{Container, FourCC};
     let c = Container::parse(container).ok()?;
     let programs = larp_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    cache_builder_spilled(builder_spilled, &programs);
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
@@ -397,8 +450,13 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
-/// (`larp_shader::emit::translate_quad_masked`).
-fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> {
+/// (`larp_shader::emit::translate_quad_masked`). When `builder_spilled` is
+/// `Some`, populates it if not already set by [`Shader::is_builder_spilled`].
+fn translate(
+    container: &[u8],
+    quad_masked: bool,
+    builder_spilled: Option<&OnceLock<bool>>,
+) -> Result<Translated, String> {
     use larp_shader::{Container, FourCC};
     // The translation depends on it (a view index past a capped heap).
     crate::descriptor::host::probe_view_limit();
@@ -407,6 +465,7 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
         Some(part) => larp_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
+    cache_builder_spilled(builder_spilled, &programs);
     let host = if quad_masked {
         crate::shader_cache::host_shader_quad_masked(container)?
     } else {
@@ -418,9 +477,20 @@ fn translate(container: &[u8], quad_masked: bool) -> Result<Translated, String> 
 /// [`Translated`] of `host` and the console programs of its container.
 fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::NativeProgram>) -> Translated {
     use larp_shader::HwStage;
-    let stores = programs.is_empty() || programs.iter().any(stores);
-    let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
-    let stores_images = programs.is_empty() || programs.iter().any(stores_images);
+    let (mut stores, mut stores_by_address, mut stores_images) = if programs.is_empty() {
+        (true, true, true)
+    } else {
+        (false, false, false)
+    };
+    for program in &programs {
+        if stores && stores_by_address && stores_images {
+            break;
+        }
+        let (s, a, i) = store_flags(program);
+        stores |= s;
+        stores_by_address |= a;
+        stores_images |= i;
+    }
     let threads = programs.iter().find_map(|p| match p.io {
         larp_shader::native::StageIo::Cs(cs) => Some(cs.threads),
         _ => None,
@@ -445,17 +515,8 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
 /// one is dropped (`draw.rs`).
 /// Whether `shaders` are a pipeline of the structure builder.
 fn of_builder(shaders: &[Arc<Shader>]) -> bool {
-    use larp_shader::{Container, FourCC};
     let [shader] = shaders else { return false };
-    if shader.stage != "compute" {
-        return false;
-    }
-    let Ok(c) = Container::parse(&shader.container) else {
-        return false;
-    };
-    c.part(FourCC::DXIL)
-        .and_then(|part| larp_shader::native_programs(part.data).ok())
-        .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+    shader.is_builder_spilled()
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -463,67 +524,50 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
-/// Whether a console program can store to buffer memory: it has a buffer,
-/// typed-buffer, scalar-memory, flat or global store or atomic, or code
-/// that is not all known (an instruction of those kinds outside our table,
-/// an indirect jump, code that does not decode). Stores to textures
-/// (image instructions) and to the program's own scratch memory do not
-/// count: neither reaches a buffer's host copy. After upstream #413,
-/// which leaves scalar-memory stores out and counts image stores.
-fn stores(program: &larp_shader::NativeProgram) -> bool {
+/// Classifies a console program's store capabilities in a single GFX10 decode pass:
+/// `(stores, stores_by_address, stores_images)`. Unknown/undecodable programs or indirect
+/// jumps fail closed (`true`). Scratch stores never count as buffer or address stores.
+fn store_flags(program: &larp_shader::NativeProgram) -> (bool, bool, bool) {
     use larp_shader::gfx10::{Encoding, decode};
     let Ok(code) = decode(&program.code) else {
-        return true;
+        return (true, true, true);
     };
-    code.iter().any(|i| {
+    let is_mem_store = |name: Option<&str>| {
+        name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+    };
+    let (mut stores, mut by_address, mut images) = (false, false, false);
+    for i in &code {
         let name = i.name();
         match i.encoding {
-            Encoding::Mubuf
-            | Encoding::Mtbuf
-            | Encoding::Smem
-            | Encoding::Flat
-            | Encoding::Global => name.is_none_or(|n| {
-                (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
-            }),
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
-        }
-    })
-}
-
-/// Whether a console program can store to a texture through unordered
-/// access: an image store or atomic, or code that does not decode. With
-/// [`stores`] these are all of a program's unordered-access writes.
-fn stores_images(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        matches!(i.encoding, Encoding::Mimg) && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
-    })
-}
-
-/// Whether a console program can store through a raw address (title
-/// memory by address, `memory.rs`): a flat, global or scalar-memory store
-/// or atomic, or code that is not all known. A program that reads by
-/// address and stores only through its views writes no copy of title
-/// memory by address.
-fn stores_by_address(program: &larp_shader::NativeProgram) -> bool {
-    use larp_shader::gfx10::{Encoding, decode};
-    let Ok(code) = decode(&program.code) else {
-        return true;
-    };
-    code.iter().any(|i| {
-        let name = i.name();
-        match i.encoding {
-            Encoding::Smem | Encoding::Flat | Encoding::Global => {
-                name.is_none_or(|n| (n.contains("store") || n.contains("atomic")) && !n.contains("scratch"))
+            Encoding::Mubuf | Encoding::Mtbuf => {
+                if is_mem_store(name) {
+                    stores = true;
+                }
             }
-            Encoding::Sop1 => name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")),
-            _ => false,
+            Encoding::Smem | Encoding::Flat | Encoding::Global => {
+                if is_mem_store(name) {
+                    stores = true;
+                    by_address = true;
+                }
+            }
+            Encoding::Mimg => {
+                if name.is_none_or(|n| n.contains("store") || n.contains("atomic")) {
+                    images = true;
+                }
+            }
+            Encoding::Sop1 => {
+                if name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64")) {
+                    stores = true;
+                    by_address = true;
+                }
+            }
+            _ => {}
         }
-    })
+        if stores && by_address && images {
+            break;
+        }
+    }
+    (stores, by_address, images)
 }
 
 #[repr(C)]
@@ -1119,5 +1163,636 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+
+    #[test]
+    fn store_flags_classifies_instructions_in_single_pass() {
+        let program = |words: &[u32]| larp_shader::NativeProgram {
+            stage: larp_shader::HwStage::Cs,
+            wave64: true,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: larp_shader::native::StageIo::default(),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let endpgm = 0xBF81_0000_u32;
+        assert_eq!(super::store_flags(&program(&[endpgm])), (false, false, false));
+
+        // SMEM s_scratch_store_dword (op 0x15) and FLAT seg=1 scratch_store_dword (op 0x1c):
+        // scratch stores never count.
+        let smem_scratch = [(0x3Du32 << 26) | (0x15 << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&smem_scratch)), (false, false, false));
+        let scratch_store = [(0x37u32 << 26) | (0x1c << 18) | (1 << 14), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&scratch_store)), (false, false, false));
+
+        // MUBUF buffer_store_dword (op 0x1c) and MTBUF tbuffer_store_format_xyzw (op 0x07):
+        // buffer store only.
+        let mubuf_store = [(0x38u32 << 26) | (0x1c << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&mubuf_store)), (true, false, false));
+        let mtbuf_store = [(0x3Au32 << 26) | (0x07 << 16), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&mtbuf_store)), (true, false, false));
+
+        // GLOBAL global_store_dword_addtid (op 0x17, seg=2) and FLAT flat_store_dword (op 0x1c, seg=0):
+        // buffer + address store.
+        let global_store = [(0x37u32 << 26) | (0x17 << 18) | (2 << 14), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&global_store)), (true, true, false));
+        let flat_store = [(0x37u32 << 26) | (0x1c << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&flat_store)), (true, true, false));
+
+        // MIMG image_store (op 0x08): image store only.
+        let image_store = [(0x3Cu32 << 26) | (0x08 << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&image_store)), (false, false, true));
+
+        // SOP1 s_setpc_b64 (op 0x20) / s_swappc_b64 (op 0x21): indirect jumps set buffer + address stores.
+        let indirect_jump = [(0x17Du32 << 23) | (0x20 << 8), endpgm];
+        assert_eq!(super::store_flags(&program(&indirect_jump)), (true, true, false));
+        let swappc_jump = [(0x17Du32 << 23) | (0x21 << 8), endpgm];
+        assert_eq!(super::store_flags(&program(&swappc_jump)), (true, true, false));
+
+        // Unknown opcodes in store-capable encodings fail closed for their category.
+        let unknown_mubuf = [(0x38u32 << 26) | (0x7F << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&unknown_mubuf)), (true, false, false));
+        let unknown_mimg = [(0x3Cu32 << 26) | (0x7F << 18), 0, endpgm];
+        assert_eq!(super::store_flags(&program(&unknown_mimg)), (false, false, true));
+
+        // Empty or invalid/truncated instruction streams fail closed.
+        assert_eq!(super::store_flags(&program(&[])), (true, true, true));
+        let mut bad = program(&[]);
+        bad.code = vec![0xFF, 0xFF];
+        assert_eq!(super::store_flags(&bad), (true, true, true));
+    }
+
+    struct BenchAlloc;
+
+    static ALLOC_TRACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static ALLOC_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static ALLOC_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    // SAFETY: delegates directly to `std::alloc::System` with identical layouts while
+    // optionally counting allocations when `ALLOC_TRACK` is enabled during the ignored
+    // single-threaded release benchmark.
+    unsafe impl std::alloc::GlobalAlloc for BenchAlloc {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if ALLOC_TRACK.load(std::sync::atomic::Ordering::Relaxed) {
+                ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: identical layout passed to `std::alloc::System`.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: pointer was allocated by `std::alloc::System` with `layout`.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            if ALLOC_TRACK.load(std::sync::atomic::Ordering::Relaxed) {
+                ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(layout.size() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: identical layout passed to `std::alloc::System`.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            if ALLOC_TRACK.load(std::sync::atomic::Ordering::Relaxed) {
+                ALLOC_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ALLOC_BYTES.fetch_add(new_size as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            // SAFETY: pointer and layout come from `std::alloc::System`.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static BENCH_ALLOC: BenchAlloc = BenchAlloc;
+
+    fn synthetic_compute_container(spilled: bool, code_words: &[u32]) -> Vec<u8> {
+        let write_word = |bytes: &mut [u8], at: usize, value: u32| {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let write_qword = |bytes: &mut [u8], at: usize, value: u64| {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        };
+        const COMPUTE_RECORD: usize = 0x68;
+        const STAGE_DATA: usize = COMPUTE_RECORD + 0x54;
+        const ROOT_LAYOUT: usize = STAGE_DATA + 0x34;
+        const CODE: usize = ROOT_LAYOUT + 20;
+        let code_bytes: Vec<u8> = code_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+
+        let mut payload = vec![0u8; CODE];
+        write_qword(&mut payload, 0, 6);
+        for slot in [0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x48] {
+            write_qword(&mut payload, slot, 0xDEAD_BEEF_DEAD_BEEF);
+        }
+        write_qword(&mut payload, 0x60, COMPUTE_RECORD as u64);
+        write_qword(&mut payload, COMPUTE_RECORD, CODE as u64);
+        write_qword(&mut payload, COMPUTE_RECORD + 8, code_bytes.len() as u64);
+        write_word(&mut payload, COMPUTE_RECORD + 0x14, 1 << 5);
+        write_qword(&mut payload, COMPUTE_RECORD + 0x28, ROOT_LAYOUT as u64);
+        write_word(&mut payload, COMPUTE_RECORD + 0x38, 1);
+        write_word(&mut payload, COMPUTE_RECORD + 0x50, 8);
+        let user_sgprs = if spilled { 2 } else { 16 };
+        write_word(&mut payload, STAGE_DATA + 0x24, user_sgprs << 1);
+        write_word(&mut payload, STAGE_DATA + 0x28, 64);
+        write_word(&mut payload, STAGE_DATA + 0x2c, 1);
+        write_word(&mut payload, STAGE_DATA + 0x30, 1);
+        write_word(&mut payload, ROOT_LAYOUT, 1);
+        write_word(&mut payload, ROOT_LAYOUT + 8, 2);
+        payload[ROOT_LAYOUT + 16] = if spilled { 16 } else { 0 };
+        payload.extend_from_slice(&code_bytes);
+
+        let mut fssm = b"FSSM".to_vec();
+        fssm.extend(0x101_u32.to_le_bytes());
+        fssm.extend((payload.len() as u64).to_le_bytes());
+        fssm.extend(payload);
+        let mut compressed = vec![0u8; zlib_rs::compress_bound(fssm.len())];
+        let (packed, status) = zlib_rs::compress_slice(&mut compressed, &fssm, Default::default());
+        assert_eq!(status, zlib_rs::ReturnCode::Ok);
+
+        const DXIL_PART: usize = 36;
+        const PART_DATA: usize = DXIL_PART + 8;
+        const XDAT: usize = PART_DATA + 24;
+        const NATIVE_BLOB: usize = XDAT + 24;
+
+        let mut container = vec![0u8; NATIVE_BLOB];
+        container[..4].copy_from_slice(b"DXBC");
+        write_word(&mut container, 20, 1);
+        write_word(&mut container, 28, 1);
+        write_word(&mut container, 32, DXIL_PART as u32);
+        container[DXIL_PART..DXIL_PART + 4].copy_from_slice(b"DXIL");
+        write_word(&mut container, PART_DATA, 0x50066);
+        container[PART_DATA + 8..PART_DATA + 12].copy_from_slice(b"DXIL");
+        write_word(&mut container, PART_DATA + 12, 0x106);
+        container[XDAT..XDAT + 4].copy_from_slice(b"XDAT");
+        write_word(&mut container, XDAT + 4, 1);
+        write_word(&mut container, XDAT + 8, 0x24);
+        write_word(&mut container, XDAT + 12, 0x0d);
+        write_word(&mut container, XDAT + 16, (NATIVE_BLOB - PART_DATA) as u32);
+        write_word(&mut container, XDAT + 20, (24 + packed.len()) as u32);
+        container.extend(b"XBCH");
+        container.extend(3_u32.to_le_bytes());
+        container.extend((packed.len() as u64).to_le_bytes());
+        container.extend((fssm.len() as u64).to_le_bytes());
+        container.extend_from_slice(packed);
+
+        let size = container.len().next_multiple_of(4);
+        container.resize(size, 0);
+        write_word(&mut container, 24, size as u32);
+        write_word(&mut container, DXIL_PART + 4, (size - PART_DATA) as u32);
+        write_word(&mut container, PART_DATA + 4, ((size - PART_DATA) / 4) as u32);
+        container
+    }
+
+    #[test]
+    fn is_builder_spilled_caches_and_reuses_parsed_result() {
+        let make_shader = |stage: &'static str, container: Vec<u8>| super::Shader {
+            stage,
+            hash: "0000000000000000".to_owned(),
+            container,
+            builder_spilled: std::sync::OnceLock::new(),
+            translated: std::sync::OnceLock::new(),
+            quad: std::sync::OnceLock::new(),
+        };
+
+        let endpgm = [0xBF81_0000_u32];
+        let spilled_bytes = synthetic_compute_container(true, &endpgm);
+        let spilled = make_shader("compute", spilled_bytes.clone());
+        assert!(spilled.is_builder_spilled());
+        assert_eq!(spilled.builder_spilled.get(), Some(&true));
+        super::cache_builder_spilled(Some(&spilled.builder_spilled), &[]);
+        assert!(spilled.is_builder_spilled());
+
+        let plain = make_shader("compute", synthetic_compute_container(false, &endpgm));
+        assert!(!plain.is_builder_spilled());
+        assert_eq!(plain.builder_spilled.get(), Some(&false));
+
+        let pixel = make_shader("pixel", spilled_bytes.clone());
+        assert!(!pixel.is_builder_spilled());
+        assert_eq!(pixel.builder_spilled.get(), None);
+
+        let prewarmed = make_shader("compute", Vec::new());
+        let parsed = larp_shader::Container::parse(&spilled_bytes).unwrap();
+        let programs =
+            larp_shader::native_programs(parsed.part(larp_shader::FourCC::DXIL).unwrap().data)
+                .unwrap();
+        super::cache_builder_spilled(Some(&prewarmed.builder_spilled), &programs);
+        assert!(prewarmed.is_builder_spilled());
+    }
+
+    #[test]
+    #[ignore = "isolated release A/B benchmark; run alone with --release --ignored --nocapture"]
+    fn benchmark_store_flags_and_builder_spilled_ab() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::{Relaxed, SeqCst};
+        use std::time::Instant;
+
+        fn legacy_stores(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Mubuf
+                    | Encoding::Mtbuf
+                    | Encoding::Smem
+                    | Encoding::Flat
+                    | Encoding::Global => name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }),
+                    Encoding::Sop1 => {
+                        name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    }
+                    _ => false,
+                }
+            })
+        }
+
+        fn legacy_stores_images(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                matches!(i.encoding, Encoding::Mimg)
+                    && i.name().is_none_or(|n| n.contains("store") || n.contains("atomic"))
+            })
+        }
+
+        fn legacy_stores_by_address(program: &larp_shader::NativeProgram) -> bool {
+            use larp_shader::gfx10::{Encoding, decode};
+            let Ok(code) = decode(&program.code) else {
+                return true;
+            };
+            code.iter().any(|i| {
+                let name = i.name();
+                match i.encoding {
+                    Encoding::Smem | Encoding::Flat | Encoding::Global => name.is_none_or(|n| {
+                        (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
+                    }),
+                    Encoding::Sop1 => {
+                        name.is_none_or(|n| matches!(n, "s_setpc_b64" | "s_swappc_b64"))
+                    }
+                    _ => false,
+                }
+            })
+        }
+
+        fn legacy_of_builder(shaders: &[Arc<super::Shader>]) -> bool {
+            use larp_shader::{Container, FourCC};
+            let [shader] = shaders else { return false };
+            if shader.stage != "compute" {
+                return false;
+            }
+            let Ok(c) = Container::parse(&shader.container) else {
+                return false;
+            };
+            c.part(FourCC::DXIL)
+                .and_then(|part| larp_shader::native_programs(part.data).ok())
+                .is_some_and(|programs| programs.iter().any(larp_shader::spill::is_spilled))
+        }
+
+        struct AllocGuard;
+        impl Drop for AllocGuard {
+            fn drop(&mut self) {
+                std::sync::atomic::compiler_fence(SeqCst);
+                ALLOC_TRACK.store(false, SeqCst);
+            }
+        }
+
+        fn measure_allocs<R>(f: impl FnOnce() -> R) -> (R, u64, u64, u64) {
+            ALLOC_COUNT.store(0, SeqCst);
+            ALLOC_BYTES.store(0, SeqCst);
+            std::sync::atomic::compiler_fence(SeqCst);
+            let started = Instant::now();
+            ALLOC_TRACK.store(true, SeqCst);
+            let _guard = AllocGuard;
+            let result = f();
+            std::sync::atomic::compiler_fence(SeqCst);
+            ALLOC_TRACK.store(false, SeqCst);
+            let elapsed_ns = started.elapsed().as_nanos() as u64;
+            drop(_guard);
+            (
+                result,
+                elapsed_ns,
+                ALLOC_COUNT.load(Relaxed),
+                ALLOC_BYTES.load(Relaxed),
+            )
+        }
+
+        const CORPUS_LEN: usize = 5_000;
+        const ROUNDS: usize = 10;
+        const ENDPGM: u32 = 0xBF81_0000;
+        let program_of = |words: &[u32]| larp_shader::NativeProgram {
+            stage: larp_shader::HwStage::Cs,
+            wave64: true,
+            vgprs: 0,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: larp_shader::native::StageIo::default(),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+
+        // Synthetic 5,000-program GFX10 corpus (not a captured title shader dump).
+        let corpus: Vec<larp_shader::NativeProgram> = (0..CORPUS_LEN)
+            .map(|idx| {
+                if idx % 25 == 24 {
+                    let mut p = program_of(&[]);
+                    p.code = if idx % 50 == 24 {
+                        vec![]
+                    } else {
+                        vec![0xFF, 0xFF]
+                    };
+                    return p;
+                }
+                let pad_len = 12 + (idx % 28);
+                let mut words = Vec::with_capacity(pad_len + 8);
+                for k in 0..pad_len {
+                    let dst = (k % 32) as u32;
+                    let src1 = ((k + 1) % 32) as u32;
+                    let src0 = 256 + ((k + 2) % 32) as u32;
+                    let w = match k % 3 {
+                        0 => (0x03 << 25) | (dst << 17) | (src1 << 9) | src0,
+                        1 => (0x07 << 25) | (dst << 17) | (src1 << 9) | src0,
+                        _ => (0x3F << 25) | (dst << 17) | (0x06 << 9) | src0,
+                    };
+                    words.push(w);
+                }
+                match idx % 10 {
+                    0 | 1 => {} // pure VALU, no stores
+                    2 => words.extend_from_slice(&[(0x3Du32 << 26) | (0x15 << 18), 0]), // SMEM scratch
+                    3 => words.extend_from_slice(&[(0x38u32 << 26) | (0x1C << 18), 0]), // MUBUF store
+                    4 => words.extend_from_slice(&[(0x3Au32 << 26) | (0x07 << 16), 0]), // MTBUF store
+                    5 => words.extend_from_slice(&[(0x37u32 << 26) | (0x17 << 18) | (2 << 14), 0]), // GLOBAL store
+                    6 => words.extend_from_slice(&[(0x3Cu32 << 26) | (0x08 << 18), 0]), // MIMG store
+                    7 => words.push((0x17Du32 << 23) | (0x20 << 8)), // s_setpc_b64
+                    8 => {
+                        words.extend_from_slice(&[(0x38u32 << 26) | (0x1C << 18), 0]);
+                        words.extend_from_slice(&[(0x3Cu32 << 26) | (0x08 << 18), 0]);
+                    }
+                    _ => {
+                        words.extend_from_slice(&[(0x37u32 << 26) | (0x1C << 18), 0]);
+                        words.extend_from_slice(&[(0x3Cu32 << 26) | (0x08 << 18), 0]);
+                    }
+                }
+                words.push(ENDPGM);
+                program_of(&words)
+            })
+            .collect();
+
+        // Verify 5,000/5,000 identical store flag classifications and tally observed classes.
+        let mut classes = [0usize; 8];
+        for p in &corpus {
+            let legacy = (
+                legacy_stores(p),
+                legacy_stores_by_address(p),
+                legacy_stores_images(p),
+            );
+            let single = super::store_flags(p);
+            assert_eq!(single, legacy, "store_flags mismatch against legacy 3-pass");
+            let mask = usize::from(single.0)
+                | (usize::from(single.1) << 1)
+                | (usize::from(single.2) << 2);
+            classes[mask] += 1;
+        }
+        println!("store_flags_parity matched={CORPUS_LEN}/{CORPUS_LEN} classes={classes:?}");
+
+        // Warmup both paths once before timed rounds.
+        for p in &corpus[..64] {
+            black_box((
+                legacy_stores(p),
+                legacy_stores_by_address(p),
+                legacy_stores_images(p),
+            ));
+            black_box(super::store_flags(p));
+        }
+
+        let (mut legacy_ns, mut legacy_allocs, mut legacy_bytes) = (0u64, 0u64, 0u64);
+        let (mut head_ns, mut head_allocs, mut head_bytes) = (0u64, 0u64, 0u64);
+        for round in 0..ROUNDS {
+            let run_legacy = || {
+                measure_allocs(|| {
+                    let mut acc = 0usize;
+                    for p in &corpus {
+                        let flags = (
+                            legacy_stores(p),
+                            legacy_stores_by_address(p),
+                            legacy_stores_images(p),
+                        );
+                        acc += usize::from(flags.0) + usize::from(flags.1) + usize::from(flags.2);
+                    }
+                    black_box(acc)
+                })
+            };
+            let run_head = || {
+                measure_allocs(|| {
+                    let mut acc = 0usize;
+                    for p in &corpus {
+                        let flags = super::store_flags(p);
+                        acc += usize::from(flags.0) + usize::from(flags.1) + usize::from(flags.2);
+                    }
+                    black_box(acc)
+                })
+            };
+            let ((_, l_ns, l_a, l_b), (_, h_ns, h_a, h_b)) = if round % 2 == 0 {
+                (run_legacy(), run_head())
+            } else {
+                let h = run_head();
+                let l = run_legacy();
+                (l, h)
+            };
+            legacy_ns += l_ns;
+            legacy_allocs += l_a;
+            legacy_bytes += l_b;
+            head_ns += h_ns;
+            head_allocs += h_a;
+            head_bytes += h_b;
+        }
+        let evals = (CORPUS_LEN * ROUNDS) as f64;
+        println!(
+            "store_flags_ab rounds={ROUNDS} corpus={CORPUS_LEN} evals={} \
+             legacy_ms={:.3} legacy_ns_per_prog={:.1} legacy_allocs={legacy_allocs} legacy_bytes={legacy_bytes} \
+             head_ms={:.3} head_ns_per_prog={:.1} head_allocs={head_allocs} head_bytes={head_bytes} \
+             speedup={:.2}x alloc_ratio={:.2}x",
+            CORPUS_LEN * ROUNDS,
+            legacy_ns as f64 / 1e6,
+            legacy_ns as f64 / evals,
+            head_ns as f64 / 1e6,
+            head_ns as f64 / evals,
+            legacy_ns as f64 / head_ns as f64,
+            legacy_allocs as f64 / head_allocs as f64,
+        );
+
+        // Part 2: `Shader::is_builder_spilled()` call counts, wall-clock time, and allocations
+        // over 5,000 `of_builder` probes per round (500 unique synthetic compute shaders reused
+        // 10x each across pipeline creations), plus pure cache-hit and non-compute paths.
+        const UNIQUE_SHADERS: usize = 500;
+        const REUSE_FACTOR: usize = CORPUS_LEN / UNIQUE_SHADERS;
+        let container_bytes: Vec<Vec<u8>> = (0..UNIQUE_SHADERS)
+            .map(|i| {
+                let code: Vec<u32> = (0..(8 + (i % 16)))
+                    .map(|k| (0x03 << 25) | (((k % 16) as u32) << 17) | 256)
+                    .chain(std::iter::once(ENDPGM))
+                    .collect();
+                synthetic_compute_container(i % 2 == 0, &code)
+            })
+            .collect();
+        let build_pipelines = || -> Vec<[Arc<super::Shader>; 1]> {
+            let unique: Vec<Arc<super::Shader>> = container_bytes
+                .iter()
+                .enumerate()
+                .map(|(i, bytes)| {
+                    Arc::new(super::Shader {
+                        stage: "compute",
+                        hash: format!("{i:016x}"),
+                        container: bytes.clone(),
+                        builder_spilled: std::sync::OnceLock::new(),
+                        translated: std::sync::OnceLock::new(),
+                        quad: std::sync::OnceLock::new(),
+                    })
+                })
+                .collect();
+            let mut pipelines = Vec::with_capacity(CORPUS_LEN);
+            for _ in 0..REUSE_FACTOR {
+                for s in &unique {
+                    pipelines.push([Arc::clone(s)]);
+                }
+            }
+            pipelines
+        };
+
+        let legacy_sets: Vec<Vec<[Arc<super::Shader>; 1]>> =
+            (0..ROUNDS).map(|_| build_pipelines()).collect();
+        let head_sets: Vec<Vec<[Arc<super::Shader>; 1]>> =
+            (0..ROUNDS).map(|_| build_pipelines()).collect();
+
+        // Warmup once outside measurements.
+        let warmup = build_pipelines();
+        for p in &warmup[..32] {
+            black_box(legacy_of_builder(p));
+            black_box(super::of_builder(p));
+        }
+
+        let (mut leg_b_ns, mut leg_b_a, mut leg_b_bytes) = (0u64, 0u64, 0u64);
+        let (mut head_b_ns, mut head_b_a, mut head_b_bytes) = (0u64, 0u64, 0u64);
+        let (mut leg_hits, mut head_hits) = (0usize, 0usize);
+        for round in 0..ROUNDS {
+            let leg_p = &legacy_sets[round];
+            let head_p = &head_sets[round];
+            let run_leg = || {
+                measure_allocs(|| {
+                    let mut spilled = 0usize;
+                    for p in leg_p {
+                        spilled += usize::from(legacy_of_builder(p));
+                    }
+                    spilled
+                })
+            };
+            let run_head = || {
+                measure_allocs(|| {
+                    let mut spilled = 0usize;
+                    for p in head_p {
+                        spilled += usize::from(super::of_builder(p));
+                    }
+                    spilled
+                })
+            };
+            let ((lc, l_ns, l_a, l_b), (hc, h_ns, h_a, h_b)) = if round % 2 == 0 {
+                (run_leg(), run_head())
+            } else {
+                let h = run_head();
+                let l = run_leg();
+                (l, h)
+            };
+            assert_eq!(lc, hc);
+            leg_hits += lc;
+            head_hits += hc;
+            leg_b_ns += l_ns;
+            leg_b_a += l_a;
+            leg_b_bytes += l_b;
+            head_b_ns += h_ns;
+            head_b_a += h_a;
+            head_b_bytes += h_b;
+        }
+        assert_eq!(leg_hits, head_hits);
+        let builder_calls = (CORPUS_LEN * ROUNDS) as f64;
+        println!(
+            "of_builder_reuse_ab rounds={ROUNDS} calls_per_round={CORPUS_LEN} unique={UNIQUE_SHADERS} \
+             reuse={REUSE_FACTOR}x total_calls={} \
+             legacy_xbch_parses={} legacy_ms={:.3} legacy_ns_per_call={:.1} legacy_allocs={leg_b_a} legacy_bytes={leg_b_bytes} \
+             head_cold_parses={} head_cache_hits={} head_ms={:.3} head_ns_per_call={:.1} head_allocs={head_b_a} head_bytes={head_b_bytes} \
+             speedup={:.2}x alloc_ratio={:.2}x byte_ratio={:.2}x",
+            CORPUS_LEN * ROUNDS,
+            CORPUS_LEN * ROUNDS,
+            leg_b_ns as f64 / 1e6,
+            leg_b_ns as f64 / builder_calls,
+            UNIQUE_SHADERS * ROUNDS,
+            (CORPUS_LEN - UNIQUE_SHADERS) * ROUNDS,
+            head_b_ns as f64 / 1e6,
+            head_b_ns as f64 / builder_calls,
+            leg_b_ns as f64 / head_b_ns as f64,
+            leg_b_a as f64 / head_b_a as f64,
+            leg_b_bytes as f64 / head_b_bytes as f64,
+        );
+
+        // Pure warm cache-hit path (OnceLock already initialized on all 500 shaders) vs uncached.
+        let warm_pipes = &head_sets[0];
+        let (mut warm_leg_ns, mut warm_leg_a, mut warm_leg_bytes) = (0u64, 0u64, 0u64);
+        let (mut warm_head_ns, mut warm_head_a, mut warm_head_bytes) = (0u64, 0u64, 0u64);
+        for round in 0..ROUNDS {
+            let run_leg = || {
+                measure_allocs(|| {
+                    let mut spilled = 0usize;
+                    for p in warm_pipes {
+                        spilled += usize::from(legacy_of_builder(p));
+                    }
+                    black_box(spilled)
+                })
+            };
+            let run_head = || {
+                measure_allocs(|| {
+                    let mut spilled = 0usize;
+                    for p in warm_pipes {
+                        spilled += usize::from(super::of_builder(p));
+                    }
+                    black_box(spilled)
+                })
+            };
+            let ((_, l_ns, l_a, l_b), (_, h_ns, h_a, h_b)) = if round % 2 == 0 {
+                (run_leg(), run_head())
+            } else {
+                let h = run_head();
+                let l = run_leg();
+                (l, h)
+            };
+            warm_leg_ns += l_ns;
+            warm_leg_a += l_a;
+            warm_leg_bytes += l_b;
+            warm_head_ns += h_ns;
+            warm_head_a += h_a;
+            warm_head_bytes += h_b;
+        }
+        println!(
+            "of_builder_warm_hit_ab rounds={ROUNDS} total_calls={} \
+             legacy_ms={:.3} legacy_ns_per_call={:.1} legacy_allocs={warm_leg_a} legacy_bytes={warm_leg_bytes} \
+             head_ms={:.3} head_ns_per_call={:.2} head_allocs={warm_head_a} head_bytes={warm_head_bytes} \
+             speedup={:.1}x",
+            CORPUS_LEN * ROUNDS,
+            warm_leg_ns as f64 / 1e6,
+            warm_leg_ns as f64 / builder_calls,
+            warm_head_ns as f64 / 1e6,
+            warm_head_ns as f64 / builder_calls,
+            warm_leg_ns as f64 / warm_head_ns.max(1) as f64,
+        );
     }
 }
