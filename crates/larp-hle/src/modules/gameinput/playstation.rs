@@ -426,6 +426,152 @@ fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
     }
 }
 
+/// The least time a pad that did not take an output report is left alone
+/// before the report is tried again: a write waits up to 100 ms, and a pad
+/// that takes none must not hold its reader's input up at every report.
+/// The reader looks at what is owed each time an input report arrives, so
+/// the next try comes with the first report after the pause (a pad in use
+/// reports many times a second), not on the dot; a pad that has gone
+/// silent is not written to until it reports again.
+#[cfg(any(windows, test))]
+const RESEND_MS: u64 = 250;
+
+/// The longest pause between tries of the same report: each time in a row
+/// it does not go out doubles the pause, from [`RESEND_MS`] up to this, so
+/// a pad that reads but takes no output report costs its reader one
+/// write's wait every few seconds and not twice a second. One that goes
+/// out ends it, and so does the title wanting something else, which waits
+/// [`RESEND_MS`] only.
+#[cfg(any(windows, test))]
+const RESEND_MOST_MS: u64 = 4000;
+
+/// What a pad was last sent, as far as it is known to hold it: the motor
+/// speeds, the trigger effects and the lightbar colour. A report that did
+/// not go out (a Bluetooth write that timed out) changes none of it, so
+/// what the title wants is still owed and sent again after a pause
+/// ([`RESEND_MS`], longer while reports keep failing): else motors the title stopped ran on, and a trigger it released stayed
+/// stiff, until the title next changed them.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Held {
+    motors: (u16, u16),
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    /// The last report, if it did not go out.
+    failed: Option<Failed>,
+}
+
+/// What a pad is asked to hold: motor speeds, trigger effects, lightbar.
+#[cfg(any(windows, test))]
+type Target = ((u16, u16), Triggers, Option<[u8; 3]>);
+
+/// A report that did not go out: when, what it asked for, and how many
+/// reports asking for the same in a row have failed, it among them. The
+/// growing pause is for that same report tried again; once the title
+/// wants something else, the short pause is all that is waited.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Failed {
+    at: std::time::Instant,
+    target: Target,
+    failures: u32,
+}
+
+#[cfg(any(windows, test))]
+impl Held {
+    /// A new connection: its motors are still. A pad keeps the last trigger
+    /// effect it was sent (a run that ended, or crashed, with one set
+    /// leaves it stiff); as if one were set, so the first report releases
+    /// both triggers.
+    fn new() -> Self {
+        Self {
+            motors: (0, 0),
+            triggers: Triggers {
+                left: [0xFF; 11],
+                right: [0xFF; 11],
+            },
+            lightbar: None,
+            failed: None,
+        }
+    }
+
+    /// The pause after the `failures`th report in a row that did not go
+    /// out: [`RESEND_MS`], doubled by each one, at most [`RESEND_MOST_MS`].
+    fn pause(failures: u32) -> std::time::Duration {
+        let ms = RESEND_MS << failures.saturating_sub(1).min(16);
+        std::time::Duration::from_millis(ms.min(RESEND_MOST_MS))
+    }
+
+    /// Whether the pad is owed a report now: what is wanted is not what it
+    /// holds, and the pause after a report that did not go out is over.
+    /// That pause grows only for the report that failed: something else
+    /// wanted since waits the short one, counted from the same failure, so
+    /// it is not held behind a pause earned by a report nobody wants now.
+    fn owes(
+        &self,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        now: std::time::Instant,
+    ) -> bool {
+        let differs = motors != self.motors
+            || triggers != self.triggers
+            || (lightbar.is_some() && lightbar != self.lightbar);
+        differs
+            && self.failed.is_none_or(|failed| {
+                let same = failed.target == (motors, triggers, lightbar);
+                now >= failed.at + Self::pause(if same { failed.failures } else { 1 })
+            })
+    }
+
+    /// Writes a report with these through `write` (true if it went out)
+    /// and notes how it went: whether it went out. The time is read from
+    /// `clock` once `write` is back, not before: a write that does not go
+    /// out can take its whole wait (100 ms), and the pause counts from the
+    /// end of the failed write, so it is not that much shorter.
+    fn send(
+        &mut self,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        write: impl FnOnce() -> bool,
+        clock: impl FnOnce() -> std::time::Instant,
+    ) -> bool {
+        let ok = write();
+        self.wrote(ok, motors, triggers, lightbar, clock());
+        ok
+    }
+
+    /// A report with these was written: `ok` if it went out; `now` is when
+    /// the write came back.
+    fn wrote(
+        &mut self,
+        ok: bool,
+        motors: (u16, u16),
+        triggers: Triggers,
+        lightbar: Option<[u8; 3]>,
+        now: std::time::Instant,
+    ) {
+        if ok {
+            *self = Self {
+                motors,
+                triggers,
+                lightbar,
+                failed: None,
+            };
+        } else {
+            let target = (motors, triggers, lightbar);
+            // Counted on from the last failure only if it asked the same.
+            let before = self.failed.filter(|failed| failed.target == target);
+            self.failed = Some(Failed {
+                at: now,
+                target,
+                failures: before.map_or(1, |failed| failed.failures.saturating_add(1)),
+            });
+        }
+    }
+}
+
 /// Resolves the hardware report triggers from the previous sent state and the
 /// newly desired state: if a previously active trigger (`mode != 0 && mode != 0x05`)
 /// drops to zero, emit `effect_off()` (`0x05`) so the hardware releases it.
@@ -1708,17 +1854,10 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
-        // A pad keeps the last trigger effect it was sent (a run that ended,
-        // or crashed, with one set leaves it stiff); as if one were set, so
-        // the first report releases both triggers.
-        let mut sent_triggers = Triggers {
-            left: [0xFF; 11],
-            right: [0xFF; 11],
-        };
-        let mut sent_lightbar: Option<[u8; 3]> = None;
+        // What the pad holds of what it was sent, and the speeds the title
+        // wants.
+        let mut held = super::Held::new();
+        let mut wanted = (0, 0);
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1732,15 +1871,11 @@ mod host {
             }
             let wanted_triggers = triggers();
             let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            if held.owes(wanted, wanted_triggers, lightbar, Instant::now())
                 && reports.output > 0
                 && !wrote.is_null()
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
+                let outgoing_triggers = resolve_trigger_transition(held.triggers, wanted_triggers);
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1750,8 +1885,19 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                // One that did not go out is still owed, and sent again,
+                // a pause after the write came back.
+                let ok = held.send(
+                    wanted,
+                    wanted_triggers,
+                    lightbar,
+                    || write(handle, wrote, &report),
+                    Instant::now,
+                );
+                if ok {
+                    // Said again the next time reports stop going out.
+                    write_failed = false;
+                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1882,7 +2028,7 @@ mod host {
             }
             if reports.output > 0 && !wrote.is_null() {
                 let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                    release_report(kind, bluetooth, reports.output, held.lightbar.is_some());
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2046,6 +2192,143 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    /// A report the pad did not take (a Bluetooth write that timed out) is
+    /// still owed: the motors the title stopped are stopped by a later
+    /// report, not left running until the title next changes them.
+    #[test]
+    fn a_report_that_did_not_go_out_is_sent_again() {
+        use super::{RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let released = Triggers::default();
+        let mut held = super::Held::new();
+        // The title starts the motors and the report goes out.
+        assert!(held.owes((0x8000, 0x8000), released, None, start));
+        held.wrote(true, (0x8000, 0x8000), released, None, start);
+        assert!(!held.owes((0x8000, 0x8000), released, None, start), "held: nothing owed");
+        // The title stops them; that report does not go out.
+        assert!(held.owes((0, 0), released, None, start));
+        held.wrote(false, (0, 0), released, None, start);
+        assert_eq!(held.motors, (0x8000, 0x8000), "the pad still runs its motors");
+        // Not at every input report (a write waits up to 100 ms)...
+        assert!(!held.owes((0, 0), released, None, start + Duration::from_millis(RESEND_MS - 1)));
+        // ...but again once the pause is over, until one goes out.
+        let later = start + Duration::from_millis(RESEND_MS);
+        assert!(held.owes((0, 0), released, None, later), "the stop is still owed");
+        held.wrote(true, (0, 0), released, None, later);
+        assert!(!held.owes((0, 0), released, None, later));
+        assert_eq!(held.motors, (0, 0));
+    }
+
+    /// A pad that keeps refusing its output report is tried less and less
+    /// often, up to a longest pause; one report that goes out starts over.
+    #[test]
+    fn reports_that_keep_failing_are_tried_less_often() {
+        use super::{Held, RESEND_MOST_MS, RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let pauses: Vec<u64> = (1..=7).map(|n| Held::pause(n).as_millis() as u64).collect();
+        assert_eq!(pauses, [250, 500, 1000, 2000, 4000, 4000, 4000]);
+        assert_eq!(Held::pause(u32::MAX), ms(RESEND_MOST_MS));
+        let released = Triggers::default();
+        let mut now = Instant::now();
+        let mut held = Held::new();
+        for pause in [RESEND_MS, 2 * RESEND_MS, 4 * RESEND_MS] {
+            assert!(held.owes((1, 1), released, None, now));
+            held.wrote(false, (1, 1), released, None, now);
+            assert!(!held.owes((1, 1), released, None, now + ms(pause - 1)));
+            now += ms(pause);
+        }
+        // One goes out: the next failure waits the short pause again.
+        held.wrote(true, (1, 1), released, None, now);
+        held.wrote(false, (0, 0), released, None, now);
+        assert!(held.owes((0, 0), released, None, now + ms(RESEND_MS)));
+    }
+
+    /// A write that does not go out takes its wait (100 ms) before it is
+    /// back: the pause counts from then, not from when the write started.
+    #[test]
+    fn the_pause_counts_from_the_end_of_a_failed_write() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let released = Triggers::default();
+        let started = Instant::now();
+        // The clock the reader reads: the failed write moves it on 100 ms.
+        let clock = Cell::new(started);
+        let mut held = Held::new();
+        assert!(held.owes((1, 1), released, None, clock.get()));
+        let ok = held.send(
+            (1, 1),
+            released,
+            None,
+            || {
+                clock.set(clock.get() + ms(100));
+                false
+            },
+            || clock.get(),
+        );
+        assert!(!ok);
+        let back = started + ms(100);
+        // A whole pause after the write started is too early by its wait.
+        assert!(!held.owes((1, 1), released, None, started + ms(RESEND_MS)));
+        assert!(!held.owes((1, 1), released, None, back + ms(RESEND_MS - 1)));
+        assert!(held.owes((1, 1), released, None, back + ms(RESEND_MS)));
+        // One that goes out is held, whenever the clock is read.
+        assert!(held.send((1, 1), released, None, || true, || back + ms(RESEND_MS)));
+        assert!(!held.owes((1, 1), released, None, back + ms(RESEND_MS)));
+    }
+
+    /// What the title wants next is not held behind the long pause earned
+    /// by a report it no longer wants: it waits the short pause at most.
+    #[test]
+    fn a_new_target_does_not_wait_out_the_pause_of_the_one_that_failed() {
+        use super::{Held, RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let ms = Duration::from_millis;
+        let released = Triggers::default();
+        let (a, b) = ((0x8000, 0x8000), (0x1000, 0));
+        let mut now = Instant::now();
+        let mut held = Held::new();
+        held.wrote(true, (0, 0), released, None, now);
+        // A fails four times in a row: its next try is 2 s away.
+        for pause in [RESEND_MS, 2 * RESEND_MS, 4 * RESEND_MS] {
+            held.wrote(false, a, released, None, now);
+            now += ms(pause);
+        }
+        held.wrote(false, a, released, None, now);
+        assert!(!held.owes(a, released, None, now + ms(8 * RESEND_MS - 1)), "A: the long pause");
+        // The title now wants B: owed after the short pause, not A's.
+        assert!(!held.owes(b, released, None, now + ms(RESEND_MS - 1)));
+        assert!(held.owes(b, released, None, now + ms(RESEND_MS)), "B is not behind A's pause");
+        // B failing starts its own count, and A's is gone with it.
+        now += ms(RESEND_MS);
+        held.wrote(false, b, released, None, now);
+        assert!(held.owes(b, released, None, now + ms(RESEND_MS)));
+        assert!(held.owes(a, released, None, now + ms(RESEND_MS)));
+        // Wanting what the pad already holds owes nothing, whatever failed.
+        assert!(!held.owes((0, 0), released, None, now + ms(RESEND_MS)));
+    }
+
+    /// A new connection is owed the release of both triggers, and keeps
+    /// being owed it while that report does not go out.
+    #[test]
+    fn a_new_pad_is_owed_the_release_of_its_triggers_until_it_takes_it() {
+        use super::{RESEND_MS, Triggers};
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let mut held = super::Held::new();
+        assert!(held.owes((0, 0), Triggers::default(), None, start));
+        held.wrote(false, (0, 0), Triggers::default(), None, start);
+        let later = start + Duration::from_millis(RESEND_MS);
+        assert!(held.owes((0, 0), Triggers::default(), None, later));
+        held.wrote(true, (0, 0), Triggers::default(), None, later);
+        assert!(!held.owes((0, 0), Triggers::default(), None, later));
+        // A lightbar colour is owed only once there is one to show.
+        assert!(held.owes((0, 0), Triggers::default(), Some([1, 2, 3]), later));
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
