@@ -43,8 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
 
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
@@ -109,7 +123,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -171,4 +185,93 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
         .ok_or(PrepareError::Patch("header field outside of file"))?
         .copy_from_slice(v);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{prepare, prepare_owned};
+
+    fn put_u16(bytes: &mut [u8], at: usize, value: u16) {
+        bytes[at..at + 2].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u32(bytes: &mut [u8], at: usize, value: u32) {
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn put_u64(bytes: &mut [u8], at: usize, value: u64) {
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn minimal_pe() -> Vec<u8> {
+        const PE: usize = 0x80;
+        const FILE: usize = PE + 4;
+        const OPTIONAL: usize = FILE + 20;
+        const SECTION: usize = OPTIONAL + 0xF0;
+
+        let mut bytes = vec![0; 0x400];
+        bytes[..2].copy_from_slice(b"MZ");
+        put_u32(&mut bytes, 0x3C, PE as u32);
+        bytes[PE..PE + 4].copy_from_slice(b"PE\0\0");
+
+        put_u16(&mut bytes, FILE, 0x8664);
+        put_u16(&mut bytes, FILE + 2, 1);
+        put_u16(&mut bytes, FILE + 16, 0xF0);
+        put_u16(&mut bytes, FILE + 18, 0x0022);
+
+        put_u16(&mut bytes, OPTIONAL, 0x020B);
+        put_u32(&mut bytes, OPTIONAL + 4, 0x200);
+        put_u32(&mut bytes, OPTIONAL + 16, 0x1000);
+        put_u32(&mut bytes, OPTIONAL + 20, 0x1000);
+        put_u64(&mut bytes, OPTIONAL + 24, 0x140000000);
+        put_u32(&mut bytes, OPTIONAL + 32, 0x1000);
+        put_u32(&mut bytes, OPTIONAL + 36, 0x200);
+        put_u32(&mut bytes, OPTIONAL + 56, 0x2000);
+        put_u32(&mut bytes, OPTIONAL + 60, 0x200);
+        put_u16(&mut bytes, OPTIONAL + 68, 3);
+        put_u16(&mut bytes, OPTIONAL + 70, 0x0140);
+        put_u64(&mut bytes, OPTIONAL + 72, 0x100000);
+        put_u64(&mut bytes, OPTIONAL + 80, 0x1000);
+        put_u64(&mut bytes, OPTIONAL + 88, 0x100000);
+        put_u64(&mut bytes, OPTIONAL + 96, 0x1000);
+        put_u32(&mut bytes, OPTIONAL + 108, 16);
+
+        bytes[SECTION..SECTION + 5].copy_from_slice(b".text");
+        put_u32(&mut bytes, SECTION + 8, 0x200);
+        put_u32(&mut bytes, SECTION + 12, 0x1000);
+        put_u32(&mut bytes, SECTION + 16, 0x200);
+        put_u32(&mut bytes, SECTION + 20, 0x200);
+        put_u32(&mut bytes, SECTION + 36, 0x60000020);
+        bytes
+    }
+
+    #[test]
+    fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
+        let original = minimal_pe();
+        let borrowed = prepare(&original).expect("borrowed preparation should accept the fixture");
+
+        let owned_input = original.clone();
+        let input_ptr = owned_input.as_ptr();
+        let owned =
+            prepare_owned(owned_input).expect("owned preparation should accept the fixture");
+
+        assert_eq!(
+            owned.bytes.as_ptr(),
+            input_ptr,
+            "owned preparation must reuse the input allocation"
+        );
+        assert_eq!(
+            owned.bytes, borrowed.bytes,
+            "owned and borrowed paths must produce identical patched bytes"
+        );
+        assert_eq!(
+            owned.original_hash,
+            blake3::hash(&original),
+            "hash must identify the unmodified image"
+        );
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(owned.info.machine, borrowed.info.machine);
+        assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
+        assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
+    }
 }
