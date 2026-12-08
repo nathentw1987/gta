@@ -23,12 +23,11 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use larp_formats::bcpack::{self, Tables};
@@ -158,7 +157,10 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
     let id = store::FileId::of(&name, &file);
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file, id });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File::new(file, id),
+    );
     put(out, file)
 }
 
@@ -287,6 +289,225 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// How the workers read it ([`Io`]).
+    io: Io,
+    /// Handles opened again from `file`, each when first read through
+    /// (`None` in a slot: the host refused; the read goes through `file`).
+    /// None for `Io::One`, one shared for `Io::Overlapped`, and one for each
+    /// worker index for `Io::Handles`.
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+}
+
+/// How files are read (`LARP_DSTORAGE_IO`), chosen once per process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    /// Unset or `one`: every worker reads through the title's handle, as
+    /// before. The host serves the synchronous reads of one handle one
+    /// after another.
+    One,
+    /// `handles`: each worker reads through its own handle to the file, so
+    /// their reads are in flight side by side.
+    Handles,
+    /// `overlapped`: one handle opened for overlapped reads, which the host
+    /// serves side by side; each worker waits for its own.
+    Overlapped,
+}
+
+/// The `LARP_DSTORAGE_IO` value's mode: `one`, `handles` or `overlapped`
+/// (trimmed, any case); unset or anything else is `one`.
+fn io_from(value: Option<&str>) -> Io {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
+        Some(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
+        _ => Io::One,
+    }
+}
+
+impl Io {
+    fn chosen() -> Io {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let asked = std::env::var("LARP_DSTORAGE_IO").ok();
+            let io = io_from(asked.as_deref());
+            tracing::info!(?io, asked = asked.as_deref(), "dstorage: LARP_DSTORAGE_IO");
+            io
+        })
+    }
+}
+
+/// The most workers there can be (`LARP_DSTORAGE_WORKERS` is clamped to
+/// it): the number of handle slots of an `Io::Handles` file.
+const MAX_WORKERS: usize = 64;
+
+impl File {
+    fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
+        File::with_io(file, id, Io::chosen())
+    }
+
+    fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
+        let others = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles => MAX_WORKERS,
+        };
+        File {
+            file,
+            id,
+            io,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// Reads at `offset`, as [`FileExt::seek_read`], through the handle
+    /// this thread reads this file through.
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match (self.io, self.other_handle()) {
+            (Io::Overlapped, Some(file)) => match done_event() {
+                Some(done) => read_overlapped(file, done, out, offset),
+                // No event for this thread: the title's handle reads it.
+                None => self.file.seek_read(out, offset),
+            },
+            (_, file) => file.unwrap_or(&self.file).seek_read(out, offset),
+        }
+    }
+
+    /// The handle opened again for this thread (`Io::Handles`: a worker's
+    /// own; other threads have none) or for all (`Io::Overlapped`).
+    fn other_handle(&self) -> Option<&std::fs::File> {
+        let slot = match self.io {
+            Io::One => return None,
+            Io::Overlapped => self.others.first(),
+            Io::Handles => this_worker().and_then(|i| self.others.get(i)),
+        }?;
+        slot.get_or_init(|| reopen(&self.file, read_flags(self.io)))
+            .as_ref()
+    }
+}
+
+thread_local! {
+    /// This thread's worker index, given when it starts ([`scheduler`]);
+    /// `usize::MAX` on any other thread.
+    static WORKER: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+}
+
+/// This thread's worker index, if it is a worker.
+fn this_worker() -> Option<usize> {
+    Some(WORKER.with(std::cell::Cell::get)).filter(|&i| i != usize::MAX)
+}
+
+/// The flags a handle is opened again with for `io`: random access
+/// (`FILE_FLAG_RANDOM_ACCESS`), so the host does not read ahead of the
+/// scattered offsets the archives are read at, and overlapped reads for
+/// `Io::Overlapped`.
+fn read_flags(io: Io) -> u32 {
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    match io {
+        Io::One | Io::Handles => FILE_FLAG_RANDOM_ACCESS,
+        Io::Overlapped => FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+    }
+}
+
+/// Another handle to `file`, for reading; `None` if the host gives none
+/// (the read then goes through `file`).
+///
+/// Opened from the title's own handle (`ReOpenFile`, never a new open by
+/// path), so paths on our virtual drives keep working. It shares writing
+/// and deleting as well as reading: a new handle must share every access
+/// another open handle to the file already has.
+fn reopen(file: &std::fs::File, flags: u32) -> Option<std::fs::File> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, ReOpenFile,
+    };
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    // SAFETY: a file we hold open.
+    let handle = unsafe { ReOpenFile(file.as_raw_handle(), GENERIC_READ, share, flags) };
+    if handle == INVALID_HANDLE_VALUE {
+        let error = std::io::Error::last_os_error();
+        tracing::warn!(
+            %error,
+            flags,
+            "dstorage: a file could not be opened again"
+        );
+        return None;
+    }
+    // SAFETY: a handle just opened, ours alone.
+    Some(unsafe { std::fs::File::from_raw_handle(handle) })
+}
+
+/// This thread's event for its overlapped reads (manual reset; `ReadFile`
+/// clears it when a read starts), made on its first one and closed when
+/// the thread ends; `None` if the host gave none.
+fn done_event() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Threading::CreateEventW;
+    struct Event(HANDLE);
+    impl Drop for Event {
+        fn drop(&mut self) {
+            // SAFETY: our own event, never null.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    thread_local! {
+        static DONE: Option<Event> = {
+            // SAFETY: a plain unnamed manual-reset event.
+            let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+            if event.is_null() {
+                let error = std::io::Error::last_os_error();
+                tracing::warn!(%error, "dstorage: no event for overlapped reads");
+                None
+            } else {
+                Some(Event(event))
+            }
+        };
+    }
+    DONE.with(|done| done.as_ref().map(|e| e.0))
+}
+
+/// A read through a handle opened for overlapped reads, waited for on
+/// `done` ([`done_event`]).
+fn read_overlapped(
+    file: &std::fs::File,
+    done: windows_sys::Win32::Foundation::HANDLE,
+    out: &mut [u8],
+    offset: u64,
+) -> std::io::Result<usize> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, ERROR_IO_PENDING};
+    use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
+    let mut overlapped = OVERLAPPED {
+        hEvent: done,
+        ..Default::default()
+    };
+    overlapped.Anonymous.Anonymous.Offset = offset as u32;
+    overlapped.Anonymous.Anonymous.OffsetHigh = (offset >> 32) as u32;
+    let len = out.len().min(1 << 30) as u32;
+    let mut n = 0;
+    // SAFETY: `out` and `overlapped` stay until the read is done, which
+    // is waited for.
+    let mut read = unsafe {
+        ReadFile(
+            file.as_raw_handle(),
+            out.as_mut_ptr(),
+            len,
+            std::ptr::null_mut(),
+            &mut overlapped,
+        )
+    } != 0;
+    let mut error = std::io::Error::last_os_error();
+    if read || error.raw_os_error() == Some(ERROR_IO_PENDING as i32) {
+        // SAFETY: as above.
+        read = unsafe { GetOverlappedResult(file.as_raw_handle(), &overlapped, &mut n, 1) } != 0;
+        error = std::io::Error::last_os_error();
+    }
+    match error.raw_os_error() {
+        _ if read => Ok(n as usize),
+        Some(code) if code == ERROR_HANDLE_EOF as i32 => Ok(0),
+        _ => Err(error),
+    }
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -509,13 +730,17 @@ fn scheduler() -> Option<&'static Scheduler> {
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .map(|n| n.clamp(1, 64))
+            .map(|n| n.clamp(1, MAX_WORKERS))
             .unwrap_or(default_workers);
         let started = (0..workers)
-            .filter(|i| {
+            .filter(|&i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(move || {
+                        // Its own handle's slot (`File::other_handle`).
+                        WORKER.with(|w| w.set(i));
+                        work(scheduler)
+                    })
                     .is_ok()
             })
             .count();
@@ -1119,10 +1344,12 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
+            let mut data = ScratchBuf::take(ScratchSlot::Source, size);
+            read_into(request, data.as_mut_slice()).map_err(|hr| fail(hr, "reading the plain source"))?;
             Some(data)
-        } else { None };
+        } else {
+            None
+        };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
                 if let Some(data) = &bytes { out.copy_from_slice(data); }
@@ -1192,15 +1419,201 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Largest per-worker scratch buffer retained per slot between requests
+/// (4 MiB per slot). Larger outlier requests allocate and free immediately
+/// without evicting the warm thread-local buffer.
+const SCRATCH_RETAIN_CAP: usize = 4 << 20;
+
+/// Process-wide ceiling on total retained scratch capacity across all workers
+/// combined (64 MiB). Even with `LARP_DSTORAGE_WORKERS` set up to its max (64),
+/// total retained scratch across all threads cannot exceed this budget.
+const PROCESS_SCRATCH_BUDGET: usize = 64 << 20;
+
+/// Total `Vec::capacity()` bytes currently retained inside all threads'
+/// [`WORKER_SCRATCH`] slots.
+static RETAINED_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+fn try_reserve_in(counter: &AtomicUsize, bytes: usize, budget: usize) -> bool {
+    if bytes == 0 {
+        return true;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > budget {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_retained(bytes: usize) {
+    if bytes > 0 {
+        RETAINED_BYTES.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ScratchSlot {
+    /// Compressed or plain file read bounce buffer.
+    Source,
+    /// Intermediate buffer between zlib inflate and BCPack decode.
+    Intermediate,
+}
+
+struct WorkerScratch {
+    source: Vec<u8>,
+    intermediate: Vec<u8>,
+}
+
+impl WorkerScratch {
+    const fn new() -> Self {
+        Self {
+            source: Vec::new(),
+            intermediate: Vec::new(),
+        }
+    }
+
+    fn slot_mut(&mut self, slot: ScratchSlot) -> &mut Vec<u8> {
+        match slot {
+            ScratchSlot::Source => &mut self.source,
+            ScratchSlot::Intermediate => &mut self.intermediate,
+        }
+    }
+}
+
+impl Drop for WorkerScratch {
+    fn drop(&mut self) {
+        release_retained(self.source.capacity() + self.intermediate.capacity());
+    }
+}
+
+thread_local! {
+    static WORKER_SCRATCH: std::cell::RefCell<WorkerScratch> =
+        const { std::cell::RefCell::new(WorkerScratch::new()) };
+}
+
+/// Reusable per-worker byte buffer checked out from [`WORKER_SCRATCH`] and
+/// returned on drop (subject to both [`SCRATCH_RETAIN_CAP`] and the
+/// process-wide [`PROCESS_SCRATCH_BUDGET`]).
+///
+/// The backing `Vec<u8>` keeps its high-water initialized length so repeat
+/// requests avoid per-request `VirtualAlloc`/`VirtualFree` TLB shootdowns and
+/// redundant zero-fills while remaining 100% safe Rust.
+struct ScratchBuf {
+    buf: Vec<u8>,
+    len: usize,
+    slot: ScratchSlot,
+}
+
+impl ScratchBuf {
+    fn take(slot: ScratchSlot, len: usize) -> Self {
+        if len == 0 {
+            return Self {
+                buf: Vec::new(),
+                len: 0,
+                slot,
+            };
+        }
+        if len > SCRATCH_RETAIN_CAP {
+            return Self {
+                buf: vec![0; len],
+                len,
+                slot,
+            };
+        }
+        let mut buf = WORKER_SCRATCH.with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut scratch| {
+                    let taken = std::mem::take(scratch.slot_mut(slot));
+                    release_retained(taken.capacity());
+                    taken
+                })
+                .unwrap_or_default()
+        });
+        if buf.len() < len {
+            if buf.capacity() < len {
+                // Allocate fresh power-of-two capacity clamped to `SCRATCH_RETAIN_CAP`
+                // so requests near the cap stay retainable and never memcpy stale bytes.
+                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
+                buf = Vec::with_capacity(target);
+            }
+            buf.resize(len, 0);
+        }
+        Self { buf, len, slot }
+    }
+
+    fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf[..self.len]
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.len = self.len.min(len);
+    }
+}
+
+impl std::ops::Deref for ScratchBuf {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for ScratchBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        let cap = buf.capacity();
+        if cap > 0 && cap <= SCRATCH_RETAIN_CAP {
+            let slot = self.slot;
+            let _ = WORKER_SCRATCH.try_with(|cell| {
+                if let Ok(mut scratch) = cell.try_borrow_mut() {
+                    let retained = scratch.slot_mut(slot);
+                    let old_cap = retained.capacity();
+                    if cap > old_cap || (cap == old_cap && buf.len() > retained.len()) {
+                        let delta = cap - old_cap;
+                        if try_reserve_in(&RETAINED_BYTES, delta, PROCESS_SCRATCH_BUDGET) {
+                            *retained = buf;
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Source bytes for the decode stage: either borrowed directly from a memory
+/// source or backed by a reusable per-worker [`ScratchBuf`].
+enum SourceBytes {
+    Borrowed(&'static [u8]),
+    Scratch(ScratchBuf),
+}
+
+impl std::ops::Deref for SourceBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Scratch(buf) => buf,
+        }
+    }
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn unpacked_source(request: &Request, bc: u8) -> Result<SourceBytes, HRESULT> {
     let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
+        let mut packed = ScratchBuf::take(ScratchSlot::Intermediate, request.intermediate_size as usize);
+        let n = inflate(&source, packed.as_mut_slice()).map_err(|hr| fail(request, hr, "zlib"))?;
         packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        return Ok(SourceBytes::Scratch(packed));
     }
     Ok(source)
 }
@@ -1292,18 +1705,18 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into a reusable per-worker scratch buffer.
+fn read_source(request: &Request) -> Result<SourceBytes, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(SourceBytes::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = ScratchBuf::take(ScratchSlot::Source, size);
+    read_into(request, bytes.as_mut_slice())?;
+    Ok(SourceBytes::Scratch(bytes))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1319,15 +1732,13 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut done = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match file.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => done += n,
             Err(error) => break Err(from_win32(&error)),
@@ -1413,6 +1824,139 @@ pub(crate) fn module() -> HleModule {
 mod queue_tests {
     use super::*;
 
+    #[test]
+    fn the_io_switch_names_one_handles_or_overlapped() {
+        assert_eq!(io_from(None), Io::One, "unset: one handle, as before");
+        assert_eq!(io_from(Some("one")), Io::One);
+        assert_eq!(io_from(Some("handles")), Io::Handles);
+        assert_eq!(io_from(Some(" Handles ")), Io::Handles, "trimmed, any case");
+        assert_eq!(io_from(Some("overlapped")), Io::Overlapped);
+        assert_eq!(io_from(Some("OVERLAPPED")), Io::Overlapped);
+        assert_eq!(io_from(Some("")), Io::One);
+        assert_eq!(io_from(Some("direct")), Io::One, "not a mode: one");
+        assert_eq!(io_from(Some("handle")), Io::One);
+    }
+
+    #[test]
+    fn each_mode_opens_its_own_handles_with_its_flags() {
+        const RANDOM: u32 = 0x1000_0000;
+        const OVERLAPPED: u32 = 0x4000_0000;
+        assert_eq!(read_flags(Io::One), RANDOM);
+        assert_eq!(read_flags(Io::Handles), RANDOM);
+        assert_eq!(read_flags(Io::Overlapped), RANDOM | OVERLAPPED);
+        let path = std::env::temp_dir().join(format!("larp-io-slots-{}.bin", std::process::id()));
+        std::fs::write(&path, [7u8; 64]).unwrap();
+        let open = |io| File::with_io(std::fs::File::open(&path).unwrap(), None, io);
+        assert_eq!(open(Io::One).others.len(), 0);
+        assert_eq!(open(Io::Overlapped).others.len(), 1);
+        assert_eq!(open(Io::Handles).others.len(), MAX_WORKERS);
+        // A thread that is no worker reads `handles` through the title's
+        // handle, and `one` never opens another.
+        let file = open(Io::Handles);
+        let mut out = [0u8; 8];
+        assert_eq!(file.read_at(&mut out, 4).unwrap(), 8);
+        assert!(file.others.iter().all(|slot| slot.get().is_none()));
+        let file = open(Io::One);
+        assert_eq!(file.read_at(&mut out, 0).unwrap(), 8);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Every mode gives a file's bytes from several workers and a thread
+    /// that is not one, at once, at offsets that are not sectors, and
+    /// `handles` gives each worker its own handle.
+    #[test]
+    fn every_way_of_reading_a_file_gives_its_bytes() {
+        let path = std::env::temp_dir().join(format!("larp-io-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..300_000u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped] {
+            let file =
+                std::sync::Arc::new(File::with_io(std::fs::File::open(&path).unwrap(), None, io));
+            let threads: Vec<_> = (0..5usize)
+                .map(|t| {
+                    let (file, data) = (file.clone(), data.clone());
+                    std::thread::spawn(move || {
+                        if t < 4 {
+                            WORKER.with(|w| w.set(t));
+                        }
+                        for k in 0..50usize {
+                            let (at, len) =
+                                ((t * 7919 + k * 4001) % 200_000, 1 + (k * 977) % 50_000);
+                            let mut out = vec![0u8; len];
+                            let mut done = 0;
+                            while done < len {
+                                let n = file.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                                assert!(n > 0, "{io:?}");
+                                done += n;
+                            }
+                            assert_eq!(out, data[at..at + len], "{io:?}");
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+            let opened = file
+                .others
+                .iter()
+                .filter(|s| s.get().is_some_and(Option::is_some));
+            let expected = match io {
+                Io::One => 0,
+                Io::Overlapped => 1,
+                Io::Handles => 4,
+            };
+            assert_eq!(opened.count(), expected, "{io:?}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Every mode reads up to the end of the file, then 0 at and past it,
+    /// and a file the host will not open again (held without sharing) is
+    /// read through the title's handle.
+    #[test]
+    fn every_mode_reads_to_the_end_and_falls_back_when_not_reopened() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("larp-io-eof-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped] {
+            for exclusive in [false, true] {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                if exclusive {
+                    options.share_mode(0);
+                }
+                let file =
+                    std::sync::Arc::new(File::with_io(options.open(&path).unwrap(), None, io));
+                let (reader, data) = (file.clone(), data.clone());
+                std::thread::spawn(move || {
+                    WORKER.with(|w| w.set(0));
+                    let mut out = vec![0u8; 4096];
+                    assert_eq!(reader.read_at(&mut out, 8_000).unwrap(), 2_000, "{io:?}");
+                    assert_eq!(out[..2_000], data[8_000..], "{io:?}");
+                    assert_eq!(reader.read_at(&mut out, 10_000).unwrap(), 0, "{io:?}");
+                    assert_eq!(reader.read_at(&mut out, 20_000).unwrap(), 0, "{io:?}");
+                })
+                .join()
+                .unwrap();
+                let opened = file
+                    .others
+                    .iter()
+                    .filter(|s| s.get().is_some_and(Option::is_some))
+                    .count();
+                let expected = usize::from(io != Io::One && !exclusive);
+                assert_eq!(
+                    opened, expected,
+                    "{io:?}, held without sharing: {exclusive}"
+                );
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
     /// The queue's table has spare slots past the 2020 ones, each its own
     /// logging stub, so a newer method never jumps past the table.
     #[test]
@@ -1481,6 +2025,200 @@ mod queue_tests {
         assert!(!destination_in_flight(at, 32));
         release(a);
         release(b);
+    }
+
+    #[test]
+    fn worker_scratch_reuses_buffers_keeps_slots_disjoint_and_drops_outliers() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Run on a fresh thread so TLS starts completely empty.
+        std::thread::spawn(|| {
+            // 1. Initial take allocates power-of-two capacity and returns on drop.
+            let ptr_64k = {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 64 << 10);
+                assert_eq!(s.len(), 64 << 10);
+                s.as_mut_slice()[0] = 0xAA;
+                s.as_ptr()
+            };
+
+            // 2. Smaller subsequent request reuses the exact allocation without reallocation.
+            {
+                let mut s = ScratchBuf::take(ScratchSlot::Source, 32 << 10);
+                assert_eq!(s.len(), 32 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+                s.truncate(12 << 10);
+                assert_eq!(s.len(), 12 << 10);
+                assert_eq!(s.buf.len(), 64 << 10);
+            }
+
+            // 3. Zero-length request must not evict the retained buffer.
+            {
+                let z = ScratchBuf::take(ScratchSlot::Source, 0);
+                assert!(z.is_empty());
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 48 << 10);
+                assert_eq!(s.as_ptr(), ptr_64k);
+            }
+
+            // 4. Growth near SCRATCH_RETAIN_CAP (2.5 MiB -> 3.5 MiB) stays within cap and reuses buffer.
+            let ptr_4m = {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2_560 << 10);
+                assert_eq!(s.len(), 2_560 << 10);
+                assert!(s.buf.capacity() <= SCRATCH_RETAIN_CAP);
+                s.as_ptr()
+            };
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 3_584 << 10);
+                assert_eq!(s.len(), 3_584 << 10);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 5. Outlier above SCRATCH_RETAIN_CAP allocates independently and leaves warm buffer intact.
+            {
+                let big = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_eq!(big.len(), SCRATCH_RETAIN_CAP + (1 << 20));
+                assert_ne!(big.as_ptr(), ptr_4m);
+            }
+            {
+                let s = ScratchBuf::take(ScratchSlot::Source, 2 << 20);
+                assert_eq!(s.as_ptr(), ptr_4m);
+            }
+
+            // 6. Source and Intermediate slots can be held simultaneously (two-stage zlib -> BCPack).
+            {
+                let src = ScratchBuf::take(ScratchSlot::Source, 128 << 10);
+                let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, 256 << 10);
+                assert_eq!(src.as_ptr(), ptr_4m);
+                assert_ne!(src.as_ptr(), mid.as_ptr());
+                mid.as_mut_slice()[0] = 0x55;
+                mid.truncate(100);
+                assert_eq!(mid.len(), 100);
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    static SCRATCH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn failed_read_returns_scratch_safely_and_process_budget_caps_retention() {
+        let _guard = SCRATCH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+        // 1. A failed read (returning Err mid-use) returns the scratch buffer safely via Drop,
+        // and oversized requests never retain or increment RETAINED_BYTES.
+        std::thread::spawn(|| {
+            fn simulated_read(fail: bool, size: usize) -> Result<(*const u8, usize), ()> {
+                let mut scratch = ScratchBuf::take(ScratchSlot::Source, size);
+                let ptr = scratch.as_ptr();
+                let cap = scratch.buf.capacity();
+                scratch.as_mut_slice().fill(if fail { 0xCC } else { 0x42 });
+                if fail {
+                    return Err(());
+                }
+                Ok((ptr, cap))
+            }
+
+            let (ptr1, cap1) = simulated_read(false, 256 << 10).unwrap();
+            assert!(RETAINED_BYTES.load(Ordering::Acquire) >= cap1);
+            // Failed read checks out the warm buffer, dirties it, and returns Err -> Drop returns it cleanly.
+            assert!(simulated_read(true, 256 << 10).is_err());
+            let (ptr2, _) = simulated_read(false, 256 << 10).unwrap();
+            assert_eq!(ptr2, ptr1, "failed read must return the scratch buffer safely for reuse");
+
+            // Oversized request (> SCRATCH_RETAIN_CAP) is never retained and leaves retained bytes unchanged.
+            let retained_before = RETAINED_BYTES.load(Ordering::Acquire);
+            assert!(simulated_read(true, SCRATCH_RETAIN_CAP + (512 << 10)).is_err());
+            assert!(simulated_read(false, SCRATCH_RETAIN_CAP + (512 << 10)).is_ok());
+            assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), retained_before);
+        })
+        .join()
+        .unwrap();
+
+        // 2. Process-wide byte budget caps total retained memory across many worker threads
+        // even when workers * 2 * SCRATCH_RETAIN_CAP (20 * 8 MiB = 160 MiB) exceeds the 64 MiB budget.
+        let threads = 20usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let b = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                {
+                    let mut src = ScratchBuf::take(ScratchSlot::Source, SCRATCH_RETAIN_CAP);
+                    let mut mid = ScratchBuf::take(ScratchSlot::Intermediate, SCRATCH_RETAIN_CAP);
+                    src.as_mut_slice()[0] = 1;
+                    mid.as_mut_slice()[0] = 2;
+                }
+                // Wait while all 20 threads hold whatever fit under PROCESS_SCRATCH_BUDGET.
+                b.wait();
+                assert!(
+                    RETAINED_BYTES.load(Ordering::Acquire) <= PROCESS_SCRATCH_BUDGET,
+                    "retained bytes {} exceeded process budget {}",
+                    RETAINED_BYTES.load(Ordering::Acquire),
+                    PROCESS_SCRATCH_BUDGET
+                );
+                b.wait();
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // After all worker threads exit, WorkerScratch::drop releases their retained bytes.
+        assert_eq!(RETAINED_BYTES.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_worker_scratch_vs_fresh_alloc() {
+        use std::time::Instant;
+
+        let sizes = [512 << 10, 1 << 20, 2 << 20, 768 << 10];
+        let threads = 8usize;
+        let iters = 250usize;
+
+        let t0 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = vec![0u8; size];
+                        buf[0] = i as u8;
+                        buf[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(buf[0]) + u64::from(buf[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let old_dt = t0.elapsed();
+
+        let t1 = Instant::now();
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                s.spawn(|| {
+                    let mut sum = 0u64;
+                    for i in 0..iters {
+                        let size = sizes[i & 3];
+                        let mut buf = ScratchBuf::take(ScratchSlot::Source, size);
+                        let slice = buf.as_mut_slice();
+                        slice[0] = i as u8;
+                        slice[size - 1] = (i >> 2) as u8;
+                        sum = sum.wrapping_add(u64::from(slice[0]) + u64::from(slice[size - 1]));
+                    }
+                    std::hint::black_box(sum);
+                });
+            }
+        });
+        let new_dt = t1.elapsed();
+
+        eprintln!(
+            "8T x {iters} scratch buffers (512 KiB–2 MiB): old(vec![0; size])={:.2} ms -> new(ScratchBuf TLS)={:.2} ms, speedup={:.2}x",
+            old_dt.as_secs_f64() * 1e3,
+            new_dt.as_secs_f64() * 1e3,
+            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
+        );
     }
 
     #[test]
