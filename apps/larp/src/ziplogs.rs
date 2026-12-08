@@ -406,6 +406,15 @@ fn validate_zip_sizes(entries: &[(&str, usize)]) -> Result<()> {
     Ok(())
 }
 
+/// `data` as raw Deflate (zip method 8) when that is smaller, else `None`
+/// (the entry is stored as it is). Logs shrink about tenfold.
+fn deflated(data: &[u8]) -> Option<Vec<u8>> {
+    let mut out = vec![0u8; zlib_rs::compress_bound(data.len())];
+    let config = zlib_rs::DeflateConfig { window_bits: -15, ..zlib_rs::DeflateConfig::new(6) };
+    let (packed, code) = zlib_rs::compress_slice(&mut out, data, config);
+    (code == zlib_rs::ReturnCode::Ok && packed.len() < data.len()).then(|| packed.to_vec())
+}
+
 fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     let sizes: Vec<(&str, usize)> = entries.iter().map(|(n, d)| (n.as_str(), d.len())).collect();
     validate_zip_sizes(&sizes)?;
@@ -421,8 +430,15 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
     for (name, data) in entries {
         let name_bytes = name.as_bytes();
         let crc = crc32(data);
-        // Checked above by validate_zip_sizes: both fit in u32.
+        // Checked above by validate_zip_sizes: both fit in u32 (a deflated
+        // entry is smaller than its data).
         let size = u32::try_from(data.len()).expect("entry size validated before writing");
+        let packed = deflated(data);
+        let (method, body) = match &packed {
+            Some(p) => (8u16, p.as_slice()),
+            None => (0u16, data.as_slice()),
+        };
+        let packed_size = u32::try_from(body.len()).expect("entry size validated before writing");
 
         // Local file header
         let mut local = Vec::with_capacity(30 + name_bytes.len());
@@ -430,29 +446,29 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         local.extend_from_slice(&20u16.to_le_bytes()); // version needed
         const UTF8_NAMES: u16 = 1 << 11;
         local.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        local.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        local.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
         local.extend_from_slice(&0u16.to_le_bytes()); // mod time
         local.extend_from_slice(&0u16.to_le_bytes()); // mod date
         local.extend_from_slice(&crc.to_le_bytes());
-        local.extend_from_slice(&size.to_le_bytes());
+        local.extend_from_slice(&packed_size.to_le_bytes());
         local.extend_from_slice(&size.to_le_bytes());
         local.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         local.extend_from_slice(&0u16.to_le_bytes()); // extra len
         local.extend_from_slice(name_bytes);
 
         f.write_all(&local)?;
-        f.write_all(data)?;
+        f.write_all(body)?;
 
         // Central directory header
         central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
         central.extend_from_slice(&20u16.to_le_bytes()); // version made by
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&UTF8_NAMES.to_le_bytes());
-        central.extend_from_slice(&0u16.to_le_bytes()); // method = Store
+        central.extend_from_slice(&method.to_le_bytes()); // 0 = Store, 8 = Deflate
         central.extend_from_slice(&0u16.to_le_bytes()); // mod time
         central.extend_from_slice(&0u16.to_le_bytes()); // mod date
         central.extend_from_slice(&crc.to_le_bytes());
-        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&packed_size.to_le_bytes());
         central.extend_from_slice(&size.to_le_bytes());
         central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
         central.extend_from_slice(&0u16.to_le_bytes()); // extra len
@@ -464,7 +480,7 @@ fn write_zip(dest: &Path, entries: &[(String, Vec<u8>)]) -> Result<()> {
         central.extend_from_slice(name_bytes);
 
         // Checked above: the running offset cannot exceed u32::MAX.
-        offset += u32::try_from(local.len() + data.len()).expect("entry size validated before writing");
+        offset += u32::try_from(local.len() + body.len()).expect("entry size validated before writing");
     }
 
     let cd_offset = offset;
@@ -517,12 +533,15 @@ fn write_zip_unique_with(
 /// The controls file larp reads, the first of its places that is a file,
 /// in the order `gameinput::mouse` tries them: `LARP_CONTROLS_INI`
 /// (`explicit`, trimmed), `<root>\controls.ini`,
-/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, then the working folder's (`cwd`).
+/// `<root>\data\7952987A\controls.ini`, `<bin>\controls.ini`, the working
+/// folder's (`cwd`), then the folder of the title's `settings.ini`
+/// (`settings_dir`: `<data>\7952987A` of the data folder larp uses).
 fn controls_file(
     explicit: Option<&str>,
     root: &Path,
     bin_dir: &Path,
     cwd: Option<&Path>,
+    settings_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     let explicit = explicit.map(str::trim).filter(|p| !p.is_empty()).map(PathBuf::from);
     explicit
@@ -533,6 +552,7 @@ fn controls_file(
             bin_dir.join("controls.ini"),
         ])
         .chain(cwd.map(|d| d.join("controls.ini")))
+        .chain(settings_dir.map(|d| d.join("controls.ini")))
         .find(|p| p.is_file())
 }
 
@@ -550,7 +570,76 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
+/// How many logs besides `play.log` go into the zip: the newest. The
+/// launchers start a new dated log each run and never delete one, so
+/// taking them all made an archive too big to attach after a few sessions.
+const OTHER_LOGS: usize = 5;
+/// A log longer than this keeps only its start ([`LOG_HEAD`]: the version,
+/// the GPU and the settings) and its end ([`LOG_TAIL`]: what went wrong).
+const LOG_MAX: usize = 16 << 20;
+const LOG_HEAD: usize = 1 << 20;
+const LOG_TAIL: usize = 12 << 20;
+
+/// A log found in `logs\` or `bin\logs\`: its name in the zip, its path and
+/// when it was last written.
+struct FoundLog {
+    zip_name: String,
+    path: PathBuf,
+    modified: SystemTime,
+}
+
+/// The logs to take, in the order they go into the zip, and those left out:
+/// every `play.log` (larp's own, in folder order), then the [`OTHER_LOGS`]
+/// newest of the others, newest first. Pure: no file is read.
+fn pick_logs(mut found: Vec<FoundLog>, keep: usize) -> (Vec<FoundLog>, Vec<FoundLog>) {
+    let is_play =
+        |l: &FoundLog| l.path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("play.log"));
+    let (mut taken, mut others): (Vec<_>, Vec<_>) = found.drain(..).partition(is_play);
+    others.sort_by(|a, b| b.modified.cmp(&a.modified).then_with(|| a.zip_name.cmp(&b.zip_name)));
+    let left_out = others.split_off(keep.min(others.len()));
+    taken.extend(others);
+    (taken, left_out)
+}
+
+/// `text` whole when it is at most `max` bytes, else its first `head` and
+/// last `tail` bytes, each cut at a line end, with one line between them
+/// saying how much was left out. Where a window holds no line end (a log of
+/// one huge line), that cut falls at a character boundary instead: the start
+/// and the end of the line are kept, never half a character, and the marker
+/// is still a line of its own.
+fn head_and_tail(text: String, max: usize, head: usize, tail: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = head.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let end = text[..end].rfind('\n').map_or(end, |i| i + 1);
+    let mut start = text.len().saturating_sub(tail).max(end);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let start = if text.as_bytes()[start - 1] == b'\n' {
+        start
+    } else {
+        text[start..].find('\n').map_or(start, |i| start + i + 1)
+    };
+    let cut = start - end;
+    let gap = if text[..end].ends_with('\n') || end == 0 { "" } else { "\n" };
+    format!(
+        "{}{gap}[zip-logs: {:.1} MB cut from the middle of this log]\n{}",
+        &text[..end],
+        cut as f64 / (1 << 20) as f64,
+        &text[start..]
+    )
+}
+
+/// Adds the logs [`pick_logs`] takes from `logs\` and `bin\logs\`, each
+/// decoded, redacted and cut to [`head_and_tail`]; the zip names of those
+/// left out.
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) -> Vec<String> {
+    let mut found = Vec::new();
     for (dir, prefix) in [
         (root.join("logs"), "logs"),
         (bin_dir.join("logs"), "bin/logs"),
@@ -560,12 +649,24 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
                     if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
+                        let modified =
+                            ent.metadata().and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
+                        let zip_name = format!("{prefix}/{name}");
+                        found.push(FoundLog { zip_name, path: p, modified });
                     }
                 }
             }
         }
     }
+    let (taken, left_out) = pick_logs(found, OTHER_LOGS);
+    for log in taken {
+        if let Ok(bytes) = fs::read(&log.path) {
+            let clean = redact(&decode_text(&bytes), own_profile());
+            let clean = head_and_tail(clean, LOG_MAX, LOG_HEAD, LOG_TAIL);
+            entries.push((log.zip_name, clean.into_bytes()));
+        }
+    }
+    left_out.into_iter().map(|l| l.zip_name).collect()
 }
 
 pub fn run() -> Result<()> {
@@ -574,7 +675,7 @@ pub fn run() -> Result<()> {
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
     let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
+    let older_logs = add_logs(&mut entries, root, bin_dir);
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
@@ -582,14 +683,20 @@ pub fn run() -> Result<()> {
     if options.is_file() {
         add_file("options.ini".to_owned(), &options);
     }
+    // The data folder larp uses, and whether `LARP_DATA_DIR` names it, read
+    // as larp reads the variable (spaces and quotes trimmed, empty = unset).
+    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    let env_set = larp_core::config::env_path("LARP_DATA_DIR").is_some();
     let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+    let cwd = std::env::current_dir().ok();
+    let settings_dir = configured.as_ref().map(|d| d.join("7952987A"));
+    if let Some(controls) =
+        controls_file(explicit.as_deref(), root, bin_dir, cwd.as_deref(), settings_dir.as_deref())
+    {
         add_file("controls.ini".to_owned(), &controls);
     }
 
     // 3. data\*\crashes.log & settings.ini
-    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
-    let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
         if let Ok(rd) = fs::read_dir(&data_dir) {
             for ent in rd.flatten() {
@@ -619,6 +726,12 @@ pub fn run() -> Result<()> {
 
     for (name, _) in &entries {
         println!("in the zip: {name}");
+    }
+    if !older_logs.is_empty() {
+        println!(
+            "left out, older than the {OTHER_LOGS} newest logs: {}",
+            older_logs.join(", ")
+        );
     }
     if entries.is_empty() {
         println!("No log files found yet.");
@@ -835,6 +948,41 @@ mod zip_path_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A log is deflated (method 8) and reads back whole, with the sizes
+    /// and CRC the headers give; a short entry that would grow stays stored.
+    #[test]
+    fn a_log_is_deflated_and_reads_back_whole() {
+        let log: Vec<u8> =
+            (0..5000).flat_map(|i| format!("INFO larp_gpu::host: frame {i}\n").into_bytes()).collect();
+        let dir = std::env::temp_dir().join(format!("larp-zip-deflate-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("t.zip");
+        let _ = std::fs::remove_file(&dest);
+        let entries = vec![("logs/play.log".to_owned(), log.clone()), ("a".to_owned(), b"ab".to_vec())];
+        write_zip(&dest, &entries).unwrap();
+        let zip = std::fs::read(&dest).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let u16_at = |at: usize| u16::from_le_bytes([zip[at], zip[at + 1]]);
+        let u32_at = |at: usize| u32::from_le_bytes(zip[at..at + 4].try_into().unwrap());
+        // First entry: Deflate, much smaller, inflates to the log.
+        assert_eq!(u16_at(8), 8);
+        let (packed, size) = (u32_at(18) as usize, u32_at(22) as usize);
+        assert_eq!(size, log.len());
+        assert!(packed * 5 < size, "{packed} of {size}");
+        let name_len = u16_at(26) as usize;
+        let body = &zip[30 + name_len..30 + name_len + packed];
+        let mut out = vec![0u8; size];
+        let (inflated, code) =
+            zlib_rs::decompress_slice(&mut out, body, zlib_rs::InflateConfig { window_bits: -15 });
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        assert_eq!(inflated, log.as_slice());
+        assert_eq!(u32_at(14), super::crc32(&log));
+        // Second entry: stored as it is.
+        let second = 30 + name_len + packed;
+        assert_eq!(u16_at(second + 8), 0);
+        assert_eq!(&zip[second + 31..second + 33], b"ab");
+    }
+
     #[test]
     fn write_zip_never_truncates_an_existing_archive() {
         let dir = std::env::temp_dir().join(format!("larp-zip-create-{}", std::process::id()));
@@ -865,6 +1013,82 @@ mod encoding_tests {
             assert_ne!(u16::from_le_bytes([zip[flags], zip[flags + 1]]) & (1 << 11), 0);
             assert_eq!(&zip[filename..filename + name.len()], name.as_bytes());
         }
+    }
+
+    fn found(zip_name: &str, secs: u64) -> super::FoundLog {
+        super::FoundLog {
+            zip_name: zip_name.to_owned(),
+            path: std::path::PathBuf::from(zip_name),
+            modified: std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+        }
+    }
+
+    /// Every play.log, then the newest others, newest first; the rest are
+    /// named as left out.
+    #[test]
+    fn the_play_logs_and_the_newest_others_are_taken() {
+        let logs = vec![
+            found("logs/larp-series-s-20261201-100000.log", 1),
+            found("logs/play.log", 2),
+            found("logs/larp-series-s-20261203-100000.log", 3),
+            found("logs/larp-series-x-20261205-100000.log", 5),
+            found("bin/logs/play.log", 1),
+            found("logs/larp-series-s-20261204-100000.log", 4),
+        ];
+        let (taken, left_out) = super::pick_logs(logs, 2);
+        let names =
+            |l: &[super::FoundLog]| l.iter().map(|l| l.zip_name.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            names(&taken),
+            [
+                "logs/play.log",
+                "bin/logs/play.log",
+                "logs/larp-series-x-20261205-100000.log",
+                "logs/larp-series-s-20261204-100000.log",
+            ]
+        );
+        assert_eq!(
+            names(&left_out),
+            ["logs/larp-series-s-20261203-100000.log", "logs/larp-series-s-20261201-100000.log"]
+        );
+        // Fewer than the limit: all of them, none left out.
+        let (taken, left_out) = super::pick_logs(vec![found("logs/a.log", 1)], 5);
+        assert_eq!((taken.len(), left_out.len()), (1, 0));
+    }
+
+    /// A long log keeps its first and last lines, whole, and says how much
+    /// of the middle went; a short one is left as it is.
+    #[test]
+    fn a_long_log_keeps_its_start_and_its_end() {
+        let text: String = (0..1000).map(|i| format!("line {i:04}\n")).collect();
+        assert_eq!(super::head_and_tail(text.clone(), text.len(), 30, 30), text);
+        let cut = super::head_and_tail(text.clone(), 100, 30, 30);
+        let lines: Vec<&str> = cut.lines().collect();
+        // 30 bytes hold 3 whole lines of 10, at both ends.
+        assert_eq!(&lines[..3], ["line 0000", "line 0001", "line 0002"]);
+        assert!(lines[3].starts_with("[zip-logs: "));
+        assert!(lines[3].ends_with("cut from the middle of this log]"));
+        assert_eq!(&lines[4..], ["line 0997", "line 0998", "line 0999"]);
+        // A cut inside a line keeps only whole lines on both sides.
+        let cut = super::head_and_tail(text.clone(), 100, 35, 35);
+        let lines: Vec<&str> = cut.lines().collect();
+        assert_eq!(lines[2], "line 0002");
+        assert_eq!(&lines[4..], ["line 0997", "line 0998", "line 0999"]);
+    }
+
+    /// A log of one huge line has no line end to cut at: the cuts fall at
+    /// character boundaries (never half of a multi-byte character), the start
+    /// and the end of the line are kept, and the marker is a line of its own.
+    #[test]
+    fn a_log_without_line_ends_is_cut_at_character_boundaries() {
+        let wide: String = "é".repeat(100);
+        let cut = super::head_and_tail(wide, 50, 21, 21);
+        let lines: Vec<&str> = cut.lines().collect();
+        assert_eq!(lines.len(), 3, "{cut}");
+        // 21 bytes hold 10 whole two-byte characters at each end.
+        assert_eq!(lines[0], "é".repeat(10));
+        assert!(lines[1].starts_with("[zip-logs: ") && lines[1].ends_with("of this log]"));
+        assert_eq!(lines[2], "é".repeat(10));
     }
 
     #[test]
@@ -960,26 +1184,49 @@ mod place_tests {
         let title = root.join("data").join("7952987A");
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&title).unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), None);
+        assert_eq!(controls_file(None, &root, &bin, None, None), None);
         // The working folder comes last, as in the game's loader.
         let cwd = root.join("cwd");
         std::fs::create_dir_all(&cwd).unwrap();
         std::fs::write(cwd.join("controls.ini"), "w").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(cwd.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(cwd.join("controls.ini")));
         std::fs::write(bin.join("controls.ini"), "a").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(bin.join("controls.ini")));
-        assert_eq!(controls_file(None, &root, &bin, Some(&cwd)), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(bin.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, Some(&cwd), None), Some(bin.join("controls.ini")));
         std::fs::write(title.join("controls.ini"), "b").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(title.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(title.join("controls.ini")));
         std::fs::write(root.join("controls.ini"), "c").unwrap();
-        assert_eq!(controls_file(None, &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(controls_file(None, &root, &bin, None, None), Some(root.join("controls.ini")));
         let elsewhere = root.join("mine.ini");
         std::fs::write(&elsewhere, "d").unwrap();
         let given = format!(" {} ", elsewhere.display());
-        assert_eq!(controls_file(Some(&given), &root, &bin, None), Some(elsewhere.clone()));
+        assert_eq!(controls_file(Some(&given), &root, &bin, None, None), Some(elsewhere.clone()));
         // A path given that is not there: larp goes on to its own places.
         let missing = root.join("missing.ini").display().to_string();
-        assert_eq!(controls_file(Some(&missing), &root, &bin, None), Some(root.join("controls.ini")));
+        assert_eq!(
+            controls_file(Some(&missing), &root, &bin, None, None),
+            Some(root.join("controls.ini"))
+        );
+        // The folder of the title's settings.ini comes after them all, as in the
+        // game's loader: a file there is the one taken when no other place has one.
+        let data = root.join("user-data").join("7952987A");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("controls.ini"), "e").unwrap();
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(root.join("controls.ini"))
+        );
+        for p in [root.join("controls.ini"), title.join("controls.ini"), bin.join("controls.ini")] {
+            std::fs::remove_file(p).unwrap();
+        }
+        assert_eq!(
+            controls_file(None, &root, &bin, None, Some(&data)),
+            Some(data.join("controls.ini"))
+        );
+        assert_eq!(
+            controls_file(None, &root, &bin, Some(&cwd), Some(&data)),
+            Some(cwd.join("controls.ini"))
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
