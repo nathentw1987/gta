@@ -64,6 +64,9 @@ pub(crate) struct Shader {
     translated: OnceLock<Option<Translated>>,
     /// A pixel program's quad mask variant ([`Shader::quad_translated`]).
     quad: OnceLock<Option<Translated>>,
+    /// A compute program the stand-in for the indirect light follows
+    /// (`crate::ambient`).
+    pub(crate) ambient: Option<crate::ambient::Role>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -112,6 +115,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 container: bytes.to_vec(),
                 translated: OnceLock::new(),
                 quad: OnceLock::new(),
+                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
             })
         })
         .clone()
@@ -380,6 +384,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         container: Vec::new(),
         translated,
         quad: OnceLock::new(),
+        ambient: None,
     }))
 }
 

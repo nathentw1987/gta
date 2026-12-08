@@ -2537,6 +2537,8 @@ pub(crate) fn host() -> Option<&'static Host> {
         Ok(host) => {
             require_shader_caps(&host.device);
             require_ray_queries(&host.device);
+            // Below tier 1.1 the translator keeps the title's walks (no host queries to refuse).
+            larp_shader::emit::sites::set_host_queries(crate::rt::queries_at(raytracing_tier(&host.device)));
             Some(host)
         }
         Err(e) => {
