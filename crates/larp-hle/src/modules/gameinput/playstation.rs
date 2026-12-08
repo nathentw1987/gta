@@ -2568,9 +2568,30 @@ mod tests {
     #[ignore = "needs a pad: cargo test -p larp-hle connected_playstation_triggers -- --ignored --nocapture"]
     fn connected_playstation_triggers() {
         use std::time::{Duration, Instant};
-        // `test_mode` is read once, and nothing else has asked yet.
-        // SAFETY: this test runs by itself; no other thread reads the environment.
-        unsafe { std::env::set_var("LARP_DS_TRIGGERS", "2") };
+        // `test_mode` is read once a process, so the fixed effect would stay on
+        // for every later test of this one. It runs in a process of its own,
+        // started with the variable set; its messages go to this one's stderr.
+        const CHILD: &str = "LARP_TEST_PLAYSTATION_TRIGGERS_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let out =
+                std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                    .args([
+                        "--exact",
+                        "modules::gameinput::playstation::tests::connected_playstation_triggers",
+                        "--ignored",
+                        "--nocapture",
+                        "--test-threads=1",
+                    ])
+                    .env(CHILD, "1")
+                    .env("LARP_DS_TRIGGERS", "2")
+                    .stderr(std::process::Stdio::inherit())
+                    .output()
+                    .expect("the test binary started again");
+            let said = String::from_utf8_lossy(&out.stdout);
+            // One test run: a name that matches none passes with 0.
+            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+            return;
+        }
         let found = Instant::now();
         while pads().is_empty() && found.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(100));

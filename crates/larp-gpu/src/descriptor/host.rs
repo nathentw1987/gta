@@ -4664,6 +4664,38 @@ mod tests {
         assert_ne!(unsafe { buffer.Anonymous.Buffer }.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0, 0);
     }
 
+    /// Turning the debug layer on removes every device the process has made
+    /// already, the host's that the other hardware tests share among them,
+    /// and every later one then fails to make a device (0x887A0007). So a
+    /// test that turns it on runs in a process of its own: outside it, this
+    /// starts the test binary again for the ignored test `name` alone, checks
+    /// it passed and returns true; inside it, it returns false and the test
+    /// goes on.
+    fn ran_in_own_process(name: &str) -> bool {
+        const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return false;
+        }
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                &format!("descriptor::host::tests::{name}"),
+                "--ignored",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        true
+    }
+
     /// The host takes every null view the layer makes: with the debug layer
     /// on it says nothing of any, for every format number and dimension a
     /// title's description may hold, and the device stays.
@@ -4672,30 +4704,7 @@ mod tests {
     fn the_host_takes_every_null_view_description() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::core::Interface;
-        // Turning the debug layer on removes every device the process has
-        // made already, the host's that the other hardware tests share among
-        // them, and every later one then fails to make a device (0x887A0007).
-        // So this runs in a process of its own.
-        const CHILD: &str = "LARP_TEST_DEBUG_LAYER_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let out =
-                std::process::Command::new(std::env::current_exe().expect("this test binary"))
-                    .args([
-                        "--exact",
-                        "descriptor::host::tests::the_host_takes_every_null_view_description",
-                        "--ignored",
-                        "--test-threads=1",
-                    ])
-                    .env(CHILD, "1")
-                    .output()
-                    .expect("the test binary started again");
-            let said = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            // One test run: a name that matches none passes with 0.
-            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
+        if ran_in_own_process("the_host_takes_every_null_view_description") {
             return;
         }
         // SAFETY: plain D3D12 calls on objects made here; slot 0 of the heap.
@@ -5226,11 +5235,15 @@ mod tests {
     /// slot mirrored, by each of its callers): no sampler is made there and
     /// the slot gets a null view, which the debug layer says nothing of.
     /// (A `CreateSampler` at a view slot ends this process on an RX 9070 XT,
-    /// debug layer on: the fault this guards against.) Run alone: the host is
-    /// made with the debug layer on.
+    /// debug layer on: the fault this guards against.) It runs in a process
+    /// of its own: the host is made with the debug layer on, and the control
+    /// at the end removes its device.
     #[test]
-    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools)"]
     fn a_sampler_record_in_a_heap_of_views_makes_no_sampler() {
+        if ran_in_own_process("a_sampler_record_in_a_heap_of_views_makes_no_sampler") {
+            return;
+        }
         // SAFETY: set before the host is made, on the one test thread that uses it.
         unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
         let host = host().expect("a D3D12 host");
