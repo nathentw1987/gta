@@ -174,11 +174,26 @@ pub fn format(key: &str, args: &[&dyn Display]) -> String {
     format_template(text(key), args)
 }
 
+/// Mn/Me combining marks that sit inside the wide ranges below. They attach to
+/// the preceding glyph and occupy no column of their own.
+const COMBINING_MARKS: &[std::ops::RangeInclusive<u32>] = &[
+    0x302A..=0x302D, // Mn combining CJK tone marks
+    0x302E..=0x302F, // Me combining CJK iterative reading marks
+    0x3099..=0x309A, // Mn combining kana voiced / semi-voiced sound marks
+    0xA9E0..=0xA9FE, // Mn combining Inhangul tone marks
+    0xAA29..=0xAA32, // Mn combining Latin small letters (Cham script)
+    0xAA35..=0xAA36, // Mn combining Latin small letters (Cham script)
+    0xFE20..=0xFE2F, // Mn/Me combining half marks
+];
+
 /// Terminal / overlay column width of a single Unicode scalar value:
-/// 2 for CJK / full-width characters, 1 for ASCII and European Latin.
+/// 0 for combining marks, 2 for CJK / full-width characters, 1 for ASCII and
+/// European Latin.
 pub fn char_width(c: char) -> usize {
     let cp = c as u32;
-    if matches!(
+    if COMBINING_MARKS.iter().any(|range| range.contains(&cp)) {
+        0
+    } else if matches!(
         cp,
         0x1100..=0x115F
             | 0x2E80..=0x303E
@@ -264,6 +279,29 @@ mod tests {
         assert_eq!(display_width("Français / Türkçe / Łódź"), 24);
         assert_eq!(display_width("设置 Settings"), 13);
         assert_eq!(display_width("繁體中文"), 8);
+    }
+
+    #[test]
+    fn display_width_counts_combining_marks_as_zero_columns() {
+        // Mn/Me marks inside the wide 0x3040..=0xA4CF / 0xFE10..=0xFE6F ranges
+        // attach to the preceding glyph and must not claim a column.
+        assert_eq!(char_width('\u{3099}'), 0);
+        assert_eq!(char_width('\u{309A}'), 0);
+        assert_eq!(char_width('\u{302A}'), 0);
+        assert_eq!(char_width('\u{302F}'), 0);
+        assert_eq!(char_width('\u{A9E0}'), 0);
+        assert_eq!(char_width('\u{AA29}'), 0);
+        assert_eq!(char_width('\u{FE2F}'), 0);
+        assert_eq!(display_width("\u{3099}"), 0);
+        assert_eq!(display_width("\u{302F}"), 0);
+        // A mark only ever subtracts from the glyph it follows.
+        assert_eq!(display_width("か\u{3099}"), 2);
+        assert_eq!(display_width("设置\u{3099}"), 4);
+        // Neighbours of the mark blocks keep their previous widths.
+        assert_eq!(char_width('\u{3041}'), 2);
+        assert_eq!(char_width('\u{A9DF}'), 1);
+        assert_eq!(char_width('\u{A9FF}'), 1);
+        assert_eq!(char_width('\u{FE30}'), 2);
     }
 
     fn placeholders(text: &str) -> BTreeSet<&str> {
