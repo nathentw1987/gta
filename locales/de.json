@@ -173,6 +173,8 @@
         "look.start.vehicle_auto_center.label": "Kamera beim Fahren automatisch zentrieren",
         "look.start.wheel_invert.about": "Das Mausrad scrollt in die andere Richtung.",
         "look.start.wheel_invert.label": "Mausrad umkehren",
+        "look.start.xbox_trigger_effects.about": "Schaltet Spieleffekte auf den LT- und RT-Motoren sofort ein oder aus. Erfordert ein einzelnes SDL-Gamepad mit Trigger-Vibration.",
+        "look.start.xbox_trigger_effects.label": "Xbox-Trigger-Vibration",
         "look.tab.controls": "Steuerung",
         "look.tab.display": "Anzeige",
         "look.tab.frames": "Bilder",

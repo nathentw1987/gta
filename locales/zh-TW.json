@@ -172,6 +172,8 @@
         "look.start.vehicle_auto_center.label": "駕駛時鏡頭自動回正",
         "look.start.wheel_invert.about": "滾輪反向捲動。",
         "look.start.wheel_invert.label": "反轉滑鼠滾輪",
+        "look.start.xbox_trigger_effects.about": "即時開啟或關閉遊戲在 LT 和 RT 扳機馬達上的效果。需要且只能連接一個支援扳機震動的 SDL 控制器。",
+        "look.start.xbox_trigger_effects.label": "Xbox 扳機震動",
         "look.tab.controls": "控制",
         "look.tab.display": "顯示",
         "look.tab.frames": "影格",

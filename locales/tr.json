@@ -170,6 +170,8 @@
         "look.start.vehicle_auto_center.label": "Sürerken kamerayı otomatik ortala",
         "look.start.wheel_invert.about": "Tekerlek ters yönde kaydırır.",
         "look.start.wheel_invert.label": "Fare tekerleğini ters çevir",
+        "look.start.xbox_trigger_effects.about": "Oyunun LT ve RT motorlarındaki efektlerini anında açar veya kapatır. Tetik titreşimini destekleyen tek bir SDL oyun kumandası gerekir.",
+        "look.start.xbox_trigger_effects.label": "Xbox tetik titreşimi",
         "look.tab.controls": "Kontroller",
         "look.tab.display": "Ekran",
         "look.tab.frames": "Kareler",

@@ -64,6 +64,12 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_PROMPTS"),
     },
     Start {
+        key: "xbox_trigger_effects",
+        store: Store::Menu,
+        values: OFF_ON,
+        first: Some("LARP_XBOX_TRIGGER_EFFECTS"),
+    },
+    Start {
         key: "ds_triggers",
         store: Store::Menu,
         values: &[("auto", "menu.choice.auto"), ("1", "menu.choice.on"), ("0", "menu.choice.off")],
@@ -286,6 +292,9 @@ pub(super) fn current(s: &State, i: usize) -> usize {
         return usize::from(performance_backup_available(s));
     }
     let o = &STARTS[i];
+    if o.key == "xbox_trigger_effects" && fixed(i) {
+        return usize::from(crate::modules::gameinput::xbox_trigger_effects_enabled());
+    }
     if o.key == "panel_shown" {
         // (What shows now: F9 changes it too.)
         return larp_gpu::overlay::perf::size() as usize;
@@ -348,6 +357,10 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // Also at once, as Alt+Enter does.
         let now = larp_gpu::set_borderless(value == "borderless");
         println!("settings       menu: display_mode -> {}{}", name(o.values[to].1), if now { "" } else { " at the next start" });
+        return;
+    }
+    if o.key == "xbox_trigger_effects" {
+        crate::modules::gameinput::set_xbox_trigger_effects(value == "1");
         return;
     }
     if o.key == "ds_trigger_strength" {

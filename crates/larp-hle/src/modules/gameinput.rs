@@ -34,6 +34,7 @@ mod sdl;
 mod stats;
 #[cfg(any(windows, test))]
 mod touchpad;
+mod xbox_triggers;
 
 /// Whether a PlayStation pad (DualSense, DualSense Edge, or DualShock 4) is connected over HID.
 pub fn playstation_pad_present() -> bool {
@@ -132,12 +133,26 @@ pub fn set_dualsense_trigger_intensity(spec: &str) {
     playstation::set_live_trigger_intensity(spec);
 }
 
-/// Releases DualSense adaptive triggers (`0x05`), stops rumble motors on all
-/// connected PlayStation and XInput pads, and stops USB PadHaptics streaming.
+pub(crate) fn xbox_trigger_effects_enabled() -> bool {
+    lock(&xbox_triggers::EFFECTS).enabled()
+}
+
+pub(crate) fn xbox_trigger_hook_ready() -> bool {
+    xbox_triggers::hook_ready()
+}
+
+/// The SDL thread applies the new setting to both trigger motors on its next tick.
+pub(crate) fn set_xbox_trigger_effects(enabled: bool) {
+    lock(&xbox_triggers::EFFECTS).set_enabled(enabled);
+    tracing::info!(enabled, "Xbox Impulse Triggers: menu setting changed");
+}
+
+/// Releases adaptive triggers, stops pad rumble and USB PadHaptics streaming.
 /// Safe to call from any exit path (`lifecycle::end`, `kernel::exit`, crashes).
 pub fn shutdown() {
     #[cfg(windows)]
     {
+        sdl::shutdown();
         haptics::stop();
         playstation::stop_rumble();
         host::stop_xinput_rumble();
@@ -641,12 +656,13 @@ pub struct Device {
     hub: *const Hub,
     index: usize,
     info: DeviceInfo,
+    trigger_info: DeviceInfo,
 }
 
 /// What a device says about itself. The title reads `id` (+0x20); the rest
 /// follows the public layout and is zero where we have nothing to say.
 #[repr(C)]
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 #[allow(dead_code)] // read by title code
 struct DeviceInfo {
     size: u32,
@@ -678,7 +694,7 @@ fn kind(index: usize) -> u32 {
 }
 
 impl Device {
-    fn new(index: usize) -> Device {
+    fn new(index: usize, native_dualsense_triggers: bool) -> Device {
         let mut id = [0; 32];
         id[..4].copy_from_slice(b"larp");
         id[31] = index as u8 + 1;
@@ -687,11 +703,12 @@ impl Device {
             id,
             root_id: id,
             supported_input: kind(index),
-            // Low and high frequency, plus trigger motors when DualSense
-            // adaptive triggers are not explicitly disabled (allows late-connected
-            // PlayStation pads to receive trigger rumble fallback too).
             rumble_motors: if index < PADS {
-                if playstation::hooks_enabled() { 0xF } else { 0x3 }
+                if native_dualsense_triggers {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -702,6 +719,19 @@ impl Device {
             hub: std::ptr::null(),
             index,
             info,
+            trigger_info: DeviceInfo {
+                rumble_motors: 0xF,
+                ..info
+            },
+        }
+    }
+
+    fn info_for_trigger_slot(&self, slot: Option<usize>) -> &DeviceInfo {
+        // A fresh query selects the current immutable snapshot. Previously returned pointers stay valid.
+        if self.index < PADS && slot == Some(self.index) {
+            &self.trigger_info
+        } else {
+            &self.info
         }
     }
 
@@ -824,6 +854,7 @@ struct State {
 pub struct Hub {
     object: Object,
     devices: [Device; DEVICES],
+    uses_sdl: bool,
     /// Apart from the state: XInput can be slow, and the title reads
     /// readings every frame.
     source: Mutex<Box<dyn Source>>,
@@ -856,13 +887,15 @@ fn now() -> u64 {
 }
 
 impl Hub {
-    fn new(source: Box<dyn Source>) -> &'static Hub {
+    fn new(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let native_dualsense_triggers = !uses_sdl && playstation::hooks_enabled();
         let hub = Box::into_raw(Box::new(Hub {
             object: Object {
                 vtable: &INPUT,
                 hub: std::ptr::null(),
             },
-            devices: std::array::from_fn(Device::new),
+            devices: std::array::from_fn(|index| Device::new(index, native_dualsense_triggers)),
+            uses_sdl,
             rumbler: Mutex::new(source.rumbler()),
             rumble: [const { AtomicU64::new(0) }; PADS],
             source: Mutex::new(source),
@@ -887,8 +920,8 @@ impl Hub {
     }
 
     /// A hub over the host's input, polled from now on.
-    fn start(source: Box<dyn Source>) -> &'static Hub {
-        let hub = Hub::new(source);
+    fn start(source: Box<dyn Source>, uses_sdl: bool) -> &'static Hub {
+        let hub = Hub::new(source, uses_sdl);
         larp_gpu::on_every_report(stats::report);
         larp_gpu::queue::on_present(stats::presented);
         hub.poll();
@@ -952,6 +985,14 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        if self.uses_sdl && xbox_trigger_hook_ready() {
+            let mut effects = lock(&xbox_triggers::EFFECTS);
+            let driving = !blocked
+                && effects.enabled()
+                && effects.slot().is_some()
+                && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+            effects.set_driving(driving);
+        }
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1080,18 +1121,21 @@ impl State {
 }
 
 /// The host's input: pads from SDL when it starts, else from XInput; the
-/// keyboard either way.
-fn host() -> Box<dyn Source> {
+/// keyboard either way. Only SDL can deliver the Xbox trigger effects.
+fn host() -> (Box<dyn Source>, bool) {
     match sdl::start() {
-        Ok(sdl) => sdl,
+        Ok(sdl) => (sdl, true),
         Err(why) => {
             tracing::warn!("host pads: from XInput, which sees no DualShock 4 or DualSense: {why}");
-            Box::new(host::Host::default())
+            (Box::new(host::Host::default()), false)
         }
     }
 }
 
-static HUB: LazyLock<&'static Hub> = LazyLock::new(|| Hub::start(script::wrap(host())));
+static HUB: LazyLock<&'static Hub> = LazyLock::new(|| {
+    let (source, uses_sdl) = host();
+    Hub::start(script::wrap(source), uses_sdl)
+});
 
 type This = *const Object;
 type Out = *mut *const c_void;
@@ -1492,7 +1536,21 @@ static INPUT: Table<22> = Table([
 
 extern "system" fn device_info(this: *const Device) -> *const DeviceInfo {
     // SAFETY: one of our devices.
-    unsafe { &(*this).info }
+    let device = unsafe { &*this };
+    if device.index >= PADS || !device.hub().uses_sdl || !xbox_triggers::hook_ready() {
+        return &device.info;
+    }
+    let mut effects = lock(&xbox_triggers::EFFECTS);
+    let info = device.info_for_trigger_slot(effects.slot());
+    if xbox_triggers::log_enabled() && let Some(topology) = effects.first_info_query(device.index) {
+        tracing::info!(
+            topology,
+            slot = device.index,
+            rumble_motors = format_args!("{:#x}", info.rumble_motors),
+            "Xbox Impulse Triggers: GetDeviceInfo queried"
+        );
+    }
+    info
 }
 extern "system" fn device_status(this: *const Device) -> u32 {
     // SAFETY: one of our devices.
@@ -1503,9 +1561,8 @@ extern "system" fn device_status(this: *const Device) -> u32 {
         0
     }
 }
-// shortcut: trigger motors are dropped. XInput has none; SDL drives them
-// (`SDL_RumbleGamepadTriggers`) on pads that have them, and is not asked to.
-// The title sends trigger levels in slot 0x50.
+// The title sends DualSense fallback levels in slot 0x50. Xbox Impulse
+// Triggers use the effects captured by the title's pad apply hook.
 extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     // SAFETY: one of our devices.
     let device = unsafe { &*this };

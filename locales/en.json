@@ -170,6 +170,8 @@
         "look.start.vehicle_auto_center.label": "Auto-center the camera when driving",
         "look.start.wheel_invert.about": "The wheel scrolls the other way.",
         "look.start.wheel_invert.label": "Invert mouse wheel",
+        "look.start.xbox_trigger_effects.about": "Toggles game effects on the LT and RT motors instantly. Requires a single SDL gamepad with trigger rumble support.",
+        "look.start.xbox_trigger_effects.label": "Xbox Impulse Triggers",
         "look.tab.controls": "Controls",
         "look.tab.display": "Display",
         "look.tab.frames": "Frames",

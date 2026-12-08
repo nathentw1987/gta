@@ -173,6 +173,8 @@
         "look.start.vehicle_auto_center.label": "驾驶时镜头自动回正",
         "look.start.wheel_invert.about": "滚轮反向滚动。",
         "look.start.wheel_invert.label": "反转鼠标滚轮",
+        "look.start.xbox_trigger_effects.about": "即时开启或关闭游戏在 LT 和 RT 扳机马达上的效果。需要且只能连接一个支持扳机震动的 SDL 手柄。",
+        "look.start.xbox_trigger_effects.label": "Xbox 扳机震动",
         "look.tab.controls": "控制",
         "look.tab.display": "显示",
         "look.tab.frames": "帧",

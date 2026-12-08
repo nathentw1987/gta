@@ -169,6 +169,8 @@
         "look.start.vehicle_auto_center.label": "Automatyczne centrowanie kamery w pojeździe",
         "look.start.wheel_invert.about": "Kółko przewija w przeciwną stronę.",
         "look.start.wheel_invert.label": "Odwróć kółko myszy",
+        "look.start.xbox_trigger_effects.about": "Natychmiast włącza lub wyłącza efekty gry na silnikach LT i RT. Wymaga jednego pada SDL z obsługą wibracji spustów.",
+        "look.start.xbox_trigger_effects.label": "Wibracje spustów Xbox",
         "look.tab.controls": "Sterowanie",
         "look.tab.display": "Ekran",
         "look.tab.frames": "Klatki",

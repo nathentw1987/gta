@@ -173,6 +173,8 @@
         "look.start.vehicle_auto_center.label": "Recentrer la caméra en conduisant",
         "look.start.wheel_invert.about": "La molette défile dans l’autre sens.",
         "look.start.wheel_invert.label": "Inverser la molette",
+        "look.start.xbox_trigger_effects.about": "Active ou désactive immédiatement les effets du jeu sur les moteurs LT et RT. Nécessite une seule manette SDL avec gâchettes vibrantes.",
+        "look.start.xbox_trigger_effects.label": "Vibration des gâchettes Xbox",
         "look.tab.controls": "Commandes",
         "look.tab.display": "Affichage",
         "look.tab.frames": "Images",

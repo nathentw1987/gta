@@ -170,6 +170,8 @@
         "look.start.vehicle_auto_center.label": "Centra automaticamente la telecamera in guida",
         "look.start.wheel_invert.about": "La rotellina scorre nel verso opposto.",
         "look.start.wheel_invert.label": "Inverti la rotellina del mouse",
+        "look.start.xbox_trigger_effects.about": "Attiva o disattiva subito gli effetti del gioco sui motori LT e RT. Richiede un solo controller SDL con vibrazione dei grilletti.",
+        "look.start.xbox_trigger_effects.label": "Vibrazione dei grilletti Xbox",
         "look.tab.controls": "Comandi",
         "look.tab.display": "Schermo",
         "look.tab.frames": "Frame",

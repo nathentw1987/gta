@@ -171,6 +171,8 @@
         "look.start.vehicle_auto_center.label": "Autocentrar la cámara al conducir",
         "look.start.wheel_invert.about": "La rueda desplaza en el otro sentido.",
         "look.start.wheel_invert.label": "Invertir la rueda del ratón",
+        "look.start.xbox_trigger_effects.about": "Activa o desactiva al instante los efectos del juego en los motores de LT y RT. Requiere un solo mando SDL con vibración en los gatillos.",
+        "look.start.xbox_trigger_effects.label": "Vibración de gatillos Xbox",
         "look.tab.controls": "Controles",
         "look.tab.display": "Pantalla",
         "look.tab.frames": "Fotogramas",

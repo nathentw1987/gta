@@ -167,6 +167,8 @@
     "look.start.vehicle_auto_center.label": "Автоцентр камеры в авто",
     "look.start.wheel_invert.about": "Инвертирует направление прокрутки колёсика мыши.",
     "look.start.wheel_invert.label": "Инверсия колеса мыши",
+    "look.start.xbox_trigger_effects.about": "Включает и отключает вибрацию LT и RT на лету. Нужен один SDL-геймпад с моторами в курках.",
+    "look.start.xbox_trigger_effects.label": "Вибрация курков Xbox",
     "look.tab.controls": "Управление",
     "look.tab.display": "Экран",
     "look.tab.frames": "Кадры",

@@ -169,6 +169,8 @@
         "look.start.vehicle_auto_center.label": "Centralizar a câmera ao dirigir",
         "look.start.wheel_invert.about": "A roda rola no sentido contrário.",
         "look.start.wheel_invert.label": "Inverter roda do mouse",
+        "look.start.xbox_trigger_effects.about": "Ativa ou desativa na hora os efeitos do jogo nos motores de LT e RT. Requer um único controle SDL com vibração nos gatilhos.",
+        "look.start.xbox_trigger_effects.label": "Vibração dos gatilhos Xbox",
         "look.tab.controls": "Controles",
         "look.tab.display": "Tela",
         "look.tab.frames": "Quadros",
