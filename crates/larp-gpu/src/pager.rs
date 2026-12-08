@@ -204,8 +204,9 @@ fn budget_from(from: u8) -> &'static str {
 }
 
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
-/// ratio. Where the launch asked for none and the adapter's dedicated
+/// the place of the title's, with the large category budgets lowered in
+/// its ratio and the small ones kept ([`category_budget`]). Where the
+/// launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
 /// process's card budget is asked for instead ([`auto_stream_budget`]).
 ///
@@ -256,8 +257,10 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
-            at.write_volatile(c[1]);
+            c[1] = category_budget(c[0], asked, own);
+            if c[1] != c[0] {
+                at.write_volatile(c[1]);
+            }
         }
     }
     // SAFETY: the title's pool budget, as above.
@@ -272,6 +275,25 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// The largest of the title's category budgets [`lower_budget`] leaves at
+/// the title's size.
+const SMALL_CATEGORY: u64 = 16 << 20;
+
+/// One of the title's category budgets (`category`) once the pool's goes
+/// from `own` to `asked` ([`lower_budget`]). A small category (at most
+/// [`SMALL_CATEGORY`]) keeps the title's budget, capped at the new pool
+/// budget: lowering those with the pool (1 to 16 MB at the title's, halved
+/// at a 2000 MB pool) left the map screen on its loading screen for good.
+/// A larger one is lowered by the pool's ratio, a multiple of 64 KiB, so
+/// that the largest does not take most of a lowered pool.
+fn category_budget(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= SMALL_CATEGORY {
+        category.min(asked)
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
 }
 
 /// The arena `[base, base + len)` was reserved (in place of
@@ -1262,6 +1284,31 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn small_category_budgets_keep_the_titles_and_large_ones_scale() {
+        const MB: u64 = 1 << 20;
+        // The title's ten budgets, and a pool lowered from its 3977 MB to 2000 MB.
+        let (own, asked) = (3977 * MB, 2000 * MB);
+        for c in [16 * MB, 8 * MB, MB, 0] {
+            assert_eq!(
+                category_budget(c, asked, own),
+                c,
+                "a small category keeps the title's"
+            );
+        }
+        for c in [1029 * MB, 100 * MB, 96 * MB, 80 * MB] {
+            let got = category_budget(c, asked, own);
+            let exact = c * (asked / MB) / (own / MB);
+            assert!(
+                got <= exact && exact - got < 64 * 1024,
+                "{c}: {got} is not {exact} to 64 KiB"
+            );
+            assert_eq!(got & 0xFFFF, 0, "a multiple of 64 KiB");
+        }
+        // A small category never passes the pool's budget.
+        assert_eq!(category_budget(16 * MB, 8 * MB, own), 8 * MB);
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
