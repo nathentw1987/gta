@@ -119,9 +119,13 @@ def parse_counter_fields(text: str, keys: set[str]) -> dict[str, int | None]:
     values: dict[str, int | None] = {key: None for key in keys}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) < 2 or parts[0] not in keys:
+        if len(parts) < 2:
             continue
-        values[parts[0]] = _parse_integer(parts[1])
+        # /proc/<pid>/status labels include a trailing colon (for example
+        # "Threads:"), while /proc/vmstat labels do not.
+        name = parts[0].removesuffix(":")
+        if name in keys:
+            values[name] = _parse_integer(parts[1])
     return values
 
 

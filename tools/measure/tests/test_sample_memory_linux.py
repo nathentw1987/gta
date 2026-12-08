@@ -37,6 +37,10 @@ class ProcfsParserTests(unittest.TestCase):
         self.assertEqual(parsed["pgscan_kswapd"], 78)
         self.assertIsNone(parsed["pgscan_direct"])
 
+    def test_status_thread_count_accepts_trailing_colon(self):
+        parsed = sampler.parse_counter_fields("Threads:\t22\n", {"Threads"})
+        self.assertEqual(parsed["Threads"], 22)
+
     def test_psi_parser_keeps_percent_and_microsecond_units_separate(self):
         parsed = sampler.parse_psi(
             "some avg10=12.50 avg60=3.25 avg300=1.00 total=123456\n"
@@ -157,6 +161,7 @@ class ProcfsParserTests(unittest.TestCase):
             self.assertEqual(row["process_rss_anon_bytes"], 3000 * 1024)
             self.assertEqual(row["process_rss_file_bytes"], 2000 * 1024)
             self.assertEqual(row["process_rss_shmem_bytes"], 1000 * 1024)
+            self.assertEqual(row["process_threads"], 22)
             self.assertEqual(row["system_mem_available_bytes"], 1000 * 1024 * 1024)
             self.assertEqual(row["system_swap_used_bytes"], 6000 * 1024 * 1024)
             self.assertEqual(row["system_commit_used_bytes"], 18000 * 1024 * 1024)
