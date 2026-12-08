@@ -98,7 +98,8 @@ pub enum AutoCenterMode {
     /// Stock title behavior: auto-center vehicle camera normally.
     #[default]
     On = 0,
-    /// Hold camera free for 1.5 s after mouse motion, then auto-center smoothly.
+    /// Hold camera free for `vehicle_auto_center_delay` after mouse motion,
+    /// then auto-center smoothly.
     Auto = 1,
     /// Never auto-center vehicle camera while in a vehicle.
     Off = 2,
@@ -140,6 +141,11 @@ impl AutoCenterMode {
 }
 
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
+/// `vehicle_auto_center_delay` in `controls.ini`: how long `auto` holds, seconds.
+static AUTO_CENTER_DELAY_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_AUTO_CENTER_DELAY: f32 = 1.5;
+const MIN_AUTO_CENTER_DELAY: f32 = 0.5;
+const MAX_AUTO_CENTER_DELAY: f32 = 10.0;
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
@@ -762,6 +768,7 @@ struct LiveStore {
     invert_y: bool,
     wheel_invert: bool,
     vehicle_auto_center: AutoCenterMode,
+    auto_center_delay: f32,
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
@@ -1041,6 +1048,8 @@ fn sync_atomics(s: &LiveStore) {
     WHEEL_INVERT.store(s.wheel_invert, Ordering::Relaxed);
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
+    AUTO_CENTER_DELAY_BITS.store(s.auto_center_delay.to_bits(), Ordering::Relaxed);
+    crate::vehicle::set_auto_center_delay(s.auto_center_delay);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
@@ -1211,7 +1220,14 @@ fn store() -> &'static Mutex<LiveStore> {
                 "mouse & keyboard: puzzle drag / pilot-seat flight keys"
             );
         }
+        let auto_center_delay = custom
+            .get("vehicle_auto_center_delay")
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map_or(DEFAULT_AUTO_CENTER_DELAY, |v| v.clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY));
         tracing::info!(
+            vehicle_auto_center = auto_center.as_str(),
+            vehicle_auto_center_delay = auto_center_delay,
             sensitivity = sens,
             invert_y,
             wheel_invert = wheel_inv,
@@ -1229,6 +1245,7 @@ fn store() -> &'static Mutex<LiveStore> {
             invert_y,
             wheel_invert: wheel_inv,
             vehicle_auto_center: auto_center,
+            auto_center_delay,
             keyboard_driving,
             enabled,
             profile,
@@ -1350,13 +1367,45 @@ pub(crate) fn set_wheel_invert(on: bool) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathBuf, String> {
+    mutate_and_save(|s| write_vehicle_auto_center(s, mode))
+}
+
+fn write_vehicle_auto_center(s: &mut LiveStore, mode: AutoCenterMode) {
+    s.vehicle_auto_center = mode;
+    let val = mode.ini_value();
+    s.entries
+        .insert("vehicle_auto_center".to_owned(), val.to_owned());
+    s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+}
+
+/// The saved `vehicle_auto_center_delay`, seconds (1.5 by default).
+pub(crate) fn vehicle_auto_center_delay() -> f32 {
+    let _ = load_config();
+    match AUTO_CENTER_DELAY_BITS.load(Ordering::Relaxed) {
+        0 => DEFAULT_AUTO_CENTER_DELAY,
+        bits => f32::from_bits(bits),
+    }
+}
+
+pub(crate) fn set_vehicle_auto_center_delay(seconds: f32) -> Result<PathBuf, String> {
+    mutate_and_save(|s| write_vehicle_auto_center_delay(s, seconds))
+}
+
+/// `auto` with a delay of its own, kept in one write.
+pub(crate) fn set_vehicle_auto_center_after(seconds: f32) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        s.vehicle_auto_center = mode;
-        let val = mode.ini_value();
-        s.entries
-            .insert("vehicle_auto_center".to_owned(), val.to_owned());
-        s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+        write_vehicle_auto_center(s, AutoCenterMode::Auto);
+        write_vehicle_auto_center_delay(s, seconds);
     })
+}
+
+fn write_vehicle_auto_center_delay(s: &mut LiveStore, seconds: f32) {
+    let clamped = seconds.clamp(MIN_AUTO_CENTER_DELAY, MAX_AUTO_CENTER_DELAY);
+    s.auto_center_delay = clamped;
+    let val = format!("{clamped:.1}");
+    s.entries
+        .insert("vehicle_auto_center_delay".to_owned(), val.clone());
+    s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center_delay", &[], &val);
 }
 
 /// Saves whether W/S should drive the vehicle throttle and brake. The hook
@@ -1470,6 +1519,7 @@ pub(crate) struct ControlsImport {
     pub(crate) invert_y: Option<bool>,
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
+    pub(crate) vehicle_auto_center_delay: Option<f32>,
     pub(crate) keyboard_driving: Option<bool>,
     /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
     pub(crate) binds: Vec<(&'static str, String)>,
@@ -1485,6 +1535,7 @@ impl ControlsImport {
             self.invert_y.is_some(),
             self.wheel_invert.is_some(),
             self.vehicle_auto_center.is_some(),
+            self.vehicle_auto_center_delay.is_some(),
             self.keyboard_driving.is_some(),
         ]
         .into_iter()
@@ -1532,10 +1583,10 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.raw_text = upsert_ini_key(&s.raw_text, "wheel_invert", &[], val);
         }
         if let Some(mode) = c.vehicle_auto_center {
-            s.vehicle_auto_center = mode;
-            let val = mode.ini_value();
-            s.entries.insert("vehicle_auto_center".to_owned(), val.to_owned());
-            s.raw_text = upsert_ini_key(&s.raw_text, "vehicle_auto_center", &[], val);
+            write_vehicle_auto_center(s, mode);
+        }
+        if let Some(seconds) = c.vehicle_auto_center_delay {
+            write_vehicle_auto_center_delay(s, seconds);
         }
         if let Some(on) = c.keyboard_driving {
             s.keyboard_driving = on;
@@ -1851,6 +1902,7 @@ fn default_controls_ini_text(keyboard_driving: bool) -> String {
         "invert_y = 0".to_owned(),
         "wheel_invert = 0".to_owned(),
         "vehicle_auto_center = 1".to_owned(),
+        "vehicle_auto_center_delay = 1.5".to_owned(),
         format!(
             "keyboard_driving = {}",
             if keyboard_driving { "1" } else { "0" }
@@ -1872,6 +1924,7 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.invert_y = false;
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
+        s.auto_center_delay = DEFAULT_AUTO_CENTER_DELAY;
         s.enabled = controls_mode() != ControlsMode::Pad;
         apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
         s.profile = Profile::Classic;

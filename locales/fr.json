@@ -169,6 +169,8 @@
         "look.start.stream_budget.label": "Budget de streaming",
         "look.start.stretch.about": "Remplit toute la fenêtre au lieu de garder les proportions avec des bandes.",
         "look.start.stretch.label": "Étirer à la fenêtre",
+        "look.start.vehicle_auto_center_delay.about": "Avec le recentrage sur Auto : durée pendant laquelle la caméra reste où la souris l'a laissée avant de revenir.",
+        "look.start.vehicle_auto_center_delay.label": "Délai de recentrage",
         "look.start.vehicle_auto_center.about": "La caméra revient derrière le véhicule après un mouvement de souris.",
         "look.start.vehicle_auto_center.label": "Recentrer la caméra en conduisant",
         "look.start.wheel_invert.about": "La molette défile dans l’autre sens.",

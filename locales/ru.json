@@ -163,6 +163,8 @@
     "look.start.stream_budget.label": "Бюджет стриминга",
     "look.start.stretch.about": "Растягивает картинку на всё окно вместо сохранения пропорций с чёрными полосами.",
     "look.start.stretch.label": "Растянуть на окно",
+    "look.start.vehicle_auto_center_delay.about": "При центрировании «Авто»: сколько камера остаётся там, где её оставила мышь, прежде чем вернуться.",
+    "look.start.vehicle_auto_center_delay.label": "Задержка центрирования",
     "look.start.vehicle_auto_center.about": "Автоматически возвращает камеру за машину после поворота мышью.",
     "look.start.vehicle_auto_center.label": "Автоцентр камеры в авто",
     "look.start.wheel_invert.about": "Инвертирует направление прокрутки колёсика мыши.",

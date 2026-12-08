@@ -165,6 +165,8 @@
         "look.start.stream_budget.label": "Limite de streaming",
         "look.start.stretch.about": "Preenche toda a janela com a imagem em vez de manter a proporção com barras.",
         "look.start.stretch.label": "Esticar para a janela",
+        "look.start.vehicle_auto_center_delay.about": "Com a centralização em Auto: quanto tempo a câmera fica onde o mouse a deixou antes de voltar.",
+        "look.start.vehicle_auto_center_delay.label": "Atraso da centralização",
         "look.start.vehicle_auto_center.about": "A câmera volta para trás do veículo depois que o mouse a move.",
         "look.start.vehicle_auto_center.label": "Centralizar a câmera ao dirigir",
         "look.start.wheel_invert.about": "A roda rola no sentido contrário.",

@@ -169,6 +169,8 @@
         "look.start.stream_budget.label": "Streaming-Budget",
         "look.start.stretch.about": "Füllt das ganze Fenster mit dem Bild, statt das Seitenverhältnis mit Balken zu halten.",
         "look.start.stretch.label": "An Fenster strecken",
+        "look.start.vehicle_auto_center_delay.about": "Bei Zentrierung auf Auto: wie lange die Kamera dort bleibt, wo die Maus sie gelassen hat, bevor sie zurückdreht.",
+        "look.start.vehicle_auto_center_delay.label": "Verzögerung der Zentrierung",
         "look.start.vehicle_auto_center.about": "Die Kamera dreht nach Mausbewegung zurück hinter das Fahrzeug.",
         "look.start.vehicle_auto_center.label": "Kamera beim Fahren automatisch zentrieren",
         "look.start.wheel_invert.about": "Das Mausrad scrollt in die andere Richtung.",

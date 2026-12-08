@@ -44,6 +44,13 @@ pub(super) const STARTS: &[Start] = &[
         first: Some("LARP_VEHICLE_AUTO_CENTER"),
     },
     Start {
+        key: "vehicle_auto_center_delay",
+        store: Store::Controls,
+        // As `mouse::set_vehicle_auto_center_delay` writes them.
+        values: &[("1.5", "1.5 s"), ("2.0", "2 s"), ("2.5", "2.5 s"), ("3.0", "3 s"), ("4.0", "4 s"), ("5.0", "5 s")],
+        first: None,
+    },
+    Start {
         key: "sensitivity",
         store: Store::Controls,
         values: &[("1", "1"), ("0.25", "0.25"), ("0.5", "0.5"), ("0.75", "0.75"), ("1.25", "1.25"), ("1.5", "1.5"), ("2", "2"), ("3", "3")],
@@ -320,6 +327,15 @@ pub fn set_by_menu(var: &'static str) {
     SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).push(var);
 }
 
+/// The rows applied live; `None` for any other key.
+fn set_live_option(key: &str, value: &str) -> Option<Result<PathBuf, String>> {
+    use crate::modules::gameinput::mouse;
+    match key {
+        "vehicle_auto_center_delay" => value.parse().ok().map(mouse::set_vehicle_auto_center_delay),
+        _ => None,
+    }
+}
+
 /// A start option set to its value `to` and kept.
 pub(super) fn set(s: &mut State, i: usize, to: usize) {
     let o = &STARTS[i];
@@ -328,6 +344,14 @@ pub(super) fn set(s: &mut State, i: usize, to: usize) {
         // At once and not kept: the panel at the start is `perf_overlay`'s.
         larp_gpu::overlay::perf::set_size(larp_gpu::overlay::perf::Size::of(to as u32));
         println!("settings       menu: panel_shown -> {}", name(o.values[to].1));
+        return;
+    }
+    if let Some(saved) = set_live_option(o.key, value) {
+        // At once: through the live controls, which keep the file too.
+        match saved {
+            Ok(_) => println!("settings       menu: {} -> {}", o.key, name(o.values[to].1)),
+            Err(e) => println!("settings       menu: controls.ini not written ({e})"),
+        }
         return;
     }
     match o.store {

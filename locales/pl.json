@@ -165,6 +165,8 @@
         "look.start.stream_budget.label": "Budżet strumieniowania",
         "look.start.stretch.about": "Wypełnia obrazem całe okno zamiast zachowywać proporcje z czarnymi pasami.",
         "look.start.stretch.label": "Rozciągnij do okna",
+        "look.start.vehicle_auto_center_delay.about": "Przy centrowaniu na Auto: jak długo kamera zostaje tam, gdzie zostawiła ją mysz, zanim wróci.",
+        "look.start.vehicle_auto_center_delay.label": "Opóźnienie centrowania",
         "look.start.vehicle_auto_center.about": "Kamera wraca za pojazd po obróceniu jej myszą.",
         "look.start.vehicle_auto_center.label": "Automatyczne centrowanie kamery w pojeździe",
         "look.start.wheel_invert.about": "Kółko przewija w przeciwną stronę.",

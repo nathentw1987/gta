@@ -166,6 +166,8 @@
         "look.start.stream_budget.label": "Akış bütçesi",
         "look.start.stretch.about": "Oranını şeritlerle korumak yerine tüm pencereyi görüntüyle doldurur.",
         "look.start.stretch.label": "Pencereye uzat",
+        "look.start.vehicle_auto_center_delay.about": "Ortalama Otomatik iken: kamera geri dönmeden önce farenin bıraktığı yerde ne kadar kalır.",
+        "look.start.vehicle_auto_center_delay.label": "Ortalama gecikmesi",
         "look.start.vehicle_auto_center.about": "Fareyle hareket ettirildikten sonra kamera aracın arkasına döner.",
         "look.start.vehicle_auto_center.label": "Sürerken kamerayı otomatik ortala",
         "look.start.wheel_invert.about": "Tekerlek ters yönde kaydırır.",

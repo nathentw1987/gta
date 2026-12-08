@@ -107,6 +107,7 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
     out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
     out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
+    out.push(entry(CONTROLS_SECTION, "vehicle_auto_center_delay", format!("{:.1}", mouse::vehicle_auto_center_delay())));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
     // A preset profile is its name; only a custom layout lists its keys.
     if profile == Profile::Custom {
@@ -301,6 +302,10 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                 },
                 "wheel_invert" => match flag(&l.value) {
                     Some(v) => plan.controls.wheel_invert = Some(v),
+                    None => bad(&mut plan),
+                },
+                "vehicle_auto_center_delay" => match l.value.parse::<f32>().ok().filter(|v| (0.5..=10.0).contains(v)) {
+                    Some(v) => plan.controls.vehicle_auto_center_delay = Some(v),
                     None => bad(&mut plan),
                 },
                 "sensitivity" => match l.value.parse::<f32>().ok().filter(|v| (mouse::MIN_SENS..=mouse::MAX_SENS).contains(v)) {

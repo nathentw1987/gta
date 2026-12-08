@@ -105,6 +105,41 @@ const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];
 
+/// How long `auto` vehicle auto-center holds after mouse motion, seconds.
+const AUTO_CENTER_DELAYS: &[f32] = &[1.5, 2.0, 2.5, 3.0, 4.0, 5.0];
+
+/// The auto-center row's choices: off, `auto` at each of
+/// [`AUTO_CENTER_DELAYS`], on.
+fn auto_center_choice(idx: usize) -> (mouse::AutoCenterMode, Option<f32>) {
+    match idx {
+        0 => (mouse::AutoCenterMode::Off, None),
+        i => match AUTO_CENTER_DELAYS.get(i - 1) {
+            Some(&delay) => (mouse::AutoCenterMode::Auto, Some(delay)),
+            None => (mouse::AutoCenterMode::On, None),
+        },
+    }
+}
+
+fn auto_center_idx(mode: mouse::AutoCenterMode, delay: f32) -> usize {
+    match mode {
+        mouse::AutoCenterMode::Off => 0,
+        mouse::AutoCenterMode::On => AUTO_CENTER_DELAYS.len() + 1,
+        mouse::AutoCenterMode::Auto => {
+            let off = |i: &usize| (AUTO_CENTER_DELAYS[*i] - delay).abs();
+            1 + (0..AUTO_CENTER_DELAYS.len())
+                .min_by(|a, b| off(a).total_cmp(&off(b)))
+                .unwrap_or(0)
+        }
+    }
+}
+
+fn auto_center_text(mode: mouse::AutoCenterMode, delay: f32) -> String {
+    match mode {
+        mouse::AutoCenterMode::Auto => format!("auto ({delay:.1}s)"),
+        other => other.as_str().to_owned(),
+    }
+}
+
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
@@ -636,7 +671,8 @@ fn control_choice_count(row: ControlRow) -> usize {
         | ControlRow::WheelInvert
         | ControlRow::KeyboardDriving
         | ControlRow::ResetDefaults => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
+        ControlRow::Profile => 3,
+        ControlRow::VehicleAutoCenter => AUTO_CENTER_DELAYS.len() + 2,
         ControlRow::Sensitivity => SENS_STEPS.len(),
         ControlRow::Bind(_) => 0,
     }
@@ -652,11 +688,9 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
         ControlRow::InvertY => usize::from(mouse::look_invert_y()),
         ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
-        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
-            mouse::AutoCenterMode::Off => 0,
-            mouse::AutoCenterMode::Auto => 1,
-            mouse::AutoCenterMode::On => 2,
-        },
+        ControlRow::VehicleAutoCenter => {
+            auto_center_idx(mouse::vehicle_auto_center_mode(), mouse::vehicle_auto_center_delay())
+        }
         ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
         ControlRow::ResetDefaults => 0,
         ControlRow::Bind(_) => 0,
@@ -683,11 +717,10 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
             "menu.choice.on"
         })
         .to_owned(),
-        ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
-        },
+        ControlRow::VehicleAutoCenter => {
+            let (mode, delay) = auto_center_choice(idx);
+            auto_center_text(mode, delay.unwrap_or_default())
+        }
         ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
         ControlRow::ResetDefaults => match idx {
             1 => "Classic PC".to_owned(),
@@ -757,15 +790,15 @@ fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
             })
         }
         ControlRow::VehicleAutoCenter => {
-            let mode = match idx {
-                0 => mouse::AutoCenterMode::Off,
-                1 => mouse::AutoCenterMode::Auto,
-                _ => mouse::AutoCenterMode::On,
-            };
-            mouse::set_vehicle_auto_center_mode(mode).map(|p| {
+            let (mode, delay) = auto_center_choice(idx);
+            match delay {
+                Some(seconds) => mouse::set_vehicle_auto_center_after(seconds),
+                None => mouse::set_vehicle_auto_center_mode(mode),
+            }
+            .map(|p| {
                 format!(
                     "Vehicle auto-center -> {} ({})",
-                    mode.as_str(),
+                    auto_center_text(mode, delay.unwrap_or_default()),
                     p.file_name().unwrap_or_default().to_string_lossy()
                 )
             })
@@ -1064,17 +1097,13 @@ fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'
         ),
         ControlRow::VehicleAutoCenter => (
             "Vehicle auto-center",
-            match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
-            },
+            auto_center_text(mouse::vehicle_auto_center_mode(), mouse::vehicle_auto_center_delay()),
             if crate::vehicle::auto_center_hook_active() {
                 "now"
             } else {
                 "restart"
             },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            "Vehicle camera auto-center: on (stock), auto (holds that long after the mouse moves), or off. F8 cycles.",
         ),
         ControlRow::KeyboardDriving => (
             larp_core::i18n::text("controls.keyboard_driving.label"),
@@ -1392,6 +1421,21 @@ fn show_classic(s: &State) {
         columns: COLUMNS,
         rows,
     });
+}
+
+#[cfg(test)]
+mod auto_center_tests {
+    use super::*;
+
+    #[test]
+    fn each_auto_center_choice_reads_back_as_itself() {
+        for idx in 0..AUTO_CENTER_DELAYS.len() + 2 {
+            let (mode, delay) = auto_center_choice(idx);
+            assert_eq!(auto_center_idx(mode, delay.unwrap_or(1.5)), idx);
+        }
+        assert_eq!(auto_center_text(mouse::AutoCenterMode::Auto, 2.5), "auto (2.5s)");
+        assert_eq!(auto_center_text(mouse::AutoCenterMode::Off, 2.5), "off");
+    }
 }
 
 #[cfg(test)]

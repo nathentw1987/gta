@@ -166,6 +166,8 @@
         "look.start.stream_budget.label": "Streaming budget",
         "look.start.stretch.about": "Fills the whole window with the picture instead of keeping its shape with bars.",
         "look.start.stretch.label": "Stretch to the window",
+        "look.start.vehicle_auto_center_delay.about": "With auto-center on Auto: how long the camera stays where the mouse left it before turning back.",
+        "look.start.vehicle_auto_center_delay.label": "Auto-center delay",
         "look.start.vehicle_auto_center.about": "The camera turns back behind the vehicle after the mouse moves it.",
         "look.start.vehicle_auto_center.label": "Auto-center the camera when driving",
         "look.start.wheel_invert.about": "The wheel scrolls the other way.",

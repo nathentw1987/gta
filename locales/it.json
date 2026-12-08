@@ -166,6 +166,8 @@
         "look.start.stream_budget.label": "Budget di streaming",
         "look.start.stretch.about": "Riempie tutta la finestra con l'immagine invece di mantenerne le proporzioni con delle barre.",
         "look.start.stretch.label": "Adatta alla finestra",
+        "look.start.vehicle_auto_center_delay.about": "Con la ricentratura su Auto: quanto la telecamera resta dove l'ha lasciata il mouse prima di tornare.",
+        "look.start.vehicle_auto_center_delay.label": "Ritardo di ricentratura",
         "look.start.vehicle_auto_center.about": "La telecamera torna dietro al veicolo dopo che il mouse l'ha spostata.",
         "look.start.vehicle_auto_center.label": "Centra automaticamente la telecamera in guida",
         "look.start.wheel_invert.about": "La rotellina scorre nel verso opposto.",
