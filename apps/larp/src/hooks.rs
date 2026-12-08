@@ -2392,7 +2392,38 @@ pub fn settings(blake3_hex: &str, base: usize) {
             Err(e) => tracing::debug!("settings: frame_settings_mgr_update at title+{:#x} not placed: {e}; its calls are not counted", f.rva),
         }
     }
+    if larp_core::switch::on("LARP_NO_FRAME_RESTAMP") {
+        // Neither the places nor the detour: a cap changed in F10 is applied
+        // as before this hook (it may need a second change, #1355).
+        tracing::info!("settings: LARP_NO_FRAME_RESTAMP set; frames in flight keep the frame interval they began with");
+    } else {
+        larp_hle::settings::frame_interval_at(base, &m.frame_interval);
+        let f = &m.frame_interval.begin;
+        // SAFETY: as above.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, frame_begun as *const () as usize, &FRAME_BEGIN) } {
+            Ok(()) => tracing::debug!("hook: frame begin at title+{:#x} (frame interval restamped)", f.rva),
+            Err(e) => tracing::warn!(
+                "settings: frame begin at title+{:#x} not placed: {e}; a frame-rate cap changed in F10 may need a second change",
+                f.rva
+            ),
+        }
+    }
     larp_hle::settings::hooked(m, live);
+}
+
+/// The title's frame begin as it was ([`frame_begun`]).
+static FRAME_BEGIN: AtomicUsize = AtomicUsize::new(0);
+
+/// The title's frame begin, then the frame it began restamped with the
+/// frame interval as it is now (`larp_hle::settings::frame_begun`, #3556).
+/// Its arguments are passed through as they came.
+extern "system" fn frame_begun(out: usize, publish: usize, r8: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(FRAME_BEGIN.load(Ordering::Acquire)) };
+    let id = original(out, publish, r8);
+    larp_hle::settings::frame_begun(id);
+    id
 }
 
 /// Holds the title's world LOD scale at the value the layer's `lod_scale`

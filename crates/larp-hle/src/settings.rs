@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use larp_game::hooks::SettingsManager;
+use larp_game::hooks::{FrameInterval, SettingsManager};
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
 
 pub use menu::{
@@ -171,6 +171,9 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 /// Where the title keeps that scale in the image (the table's global; `0`
 /// until `apps/larp` `hooks.rs` `lod_scale` installed it).
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
+/// Where the title keeps its frame interval and the frames that carry it
+/// (the table's; unset until `apps/larp` `hooks.rs` `settings` installed it).
+static FRAME_INTERVAL: std::sync::OnceLock<IntervalPlaces> = std::sync::OnceLock::new();
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
@@ -485,6 +488,156 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod frame_interval_tests {
+    use super::{
+        BLOCK_SIZE, IntervalPlaces, SETTINGS, frame_interval_ahead, put, restamp_begun,
+        title_interval_us,
+    };
+
+    #[test]
+    fn the_interval_is_the_titles_own_for_every_cap() {
+        // As the title's apply makes it: 1000000 / cap in f32, cut.
+        assert_eq!(title_interval_us(30), 33_333);
+        assert_eq!(title_interval_us(40), 25_000);
+        assert_eq!(title_interval_us(60), 16_666);
+        // No cap and caps above 1000 are 1000 frames a second.
+        assert_eq!(title_interval_us(0), 1_000);
+        assert_eq!(title_interval_us(5_000), 1_000);
+    }
+
+    #[test]
+    fn the_global_and_the_frames_in_flight_hold_the_blocks_cap_before_the_apply() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        // A ring of 4 records of 8 u32, the interval third in each; frame 6
+        // begun (record 2), frame 5 in flight (record 1), 7 next.
+        let mut global = 33_333u32;
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [6u64, 5u64, 7u64];
+        let at = IntervalPlaces {
+            global: &raw mut global as usize,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
+        };
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`.
+        unsafe {
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 16_666);
+        assert_eq!(ring[2][2], 16_666);
+        assert_eq!(ring[1][2], 16_666);
+        // Other records and fields are left as they were.
+        assert_eq!(ring[0][2], 33_333);
+        assert_eq!(ring[3][2], 33_333);
+        assert_eq!(ring[2][1], 33_333);
+        // Frame 7 bumped the next id but has not published itself as
+        // begun (the title's begin does that last), and frame 4 is still in
+        // flight: 4 to 7 all take the new cap, records 0 to 3.
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(4);
+            (at.next_id as *mut u64).write(8);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 25_000);
+        assert!(ring.iter().all(|r| r[2] == 25_000));
+        // Never more than the ring holds: frame 1 in flight with 9 next
+        // stamps only 5 to 8 (all four records, each once).
+        // SAFETY: as above.
+        unsafe {
+            (at.ids[1] as *mut u64).write(1);
+            (at.next_id as *mut u64).write(9);
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert!(ring.iter().all(|r| r[2] == 16_666));
+        // No frames yet (all ones, next 0): only the global; the records stay.
+        // SAFETY: as above.
+        unsafe {
+            for id in at.ids {
+                (id as *mut u64).write(u64::MAX);
+            }
+            (at.next_id as *mut u64).write(0);
+            put(block, target, 30.0);
+            frame_interval_ahead(block, target, &at);
+        }
+        assert_eq!(global, 33_333);
+        assert_eq!(ring[2][2], 16_666);
+    }
+
+    /// The interleaving the apply's scan alone cannot see: the title's begin
+    /// of frame 3 reads the old global and is paused before it bumps the next
+    /// id; the apply writes the new global and scans (the next id is still 3,
+    /// so frame 3 is not among the records); the begin resumes, bumps the id
+    /// and stamps the old interval. Its detour then reads the new global and
+    /// puts the record right. Also the begin paused after the bump: the scan
+    /// stamps the record, the begin overwrites it, its detour restores it.
+    #[test]
+    fn a_begin_paused_across_the_apply_is_put_right_by_its_own_detour() {
+        let target = SETTINGS
+            .iter()
+            .find(|d| d.key == "frame_rate")
+            .unwrap()
+            .target;
+        let mut block = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+        let block = block.as_mut_ptr().cast::<u8>();
+        let mut global = 33_333u32;
+        let mut ring = [[33_333u32; 8]; 4];
+        let mut ids = [2u64, 2u64, 3u64];
+        let at = IntervalPlaces {
+            global: &raw mut global as usize,
+            ring: ring.as_mut_ptr() as usize,
+            ring_len: 4,
+            record_size: 32,
+            interval_in_record: 8,
+            ids: [&raw mut ids[0] as usize, &raw mut ids[1] as usize],
+            next_id: &raw mut ids[2] as usize,
+        };
+        let record3 = at.record_interval(3).unwrap() as *mut u32;
+        // SAFETY: a block of BLOCK_SIZE bytes, and memory laid out as `at`;
+        // the writes below are the title's begin's.
+        unsafe {
+            // Paused before the bump: the begin holds the old global.
+            let cached = (at.global as *const u32).read();
+            put(block, target, 60.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(ring[2][2], 16_666, "the scan stamps frame 2");
+            (at.next_id as *mut u64).write(4);
+            record3.write(cached);
+            assert_eq!(record3.read(), 33_333, "the begin stamped the old interval");
+            restamp_begun(&at, 3);
+            assert_eq!(record3.read(), 16_666, "its detour put it right");
+
+            // Paused after the bump (frame 4, next id 5 already): the scan
+            // stamps it, the begin overwrites it, its detour restores it.
+            let record4 = at.record_interval(4).unwrap() as *mut u32;
+            let cached = (at.global as *const u32).read();
+            (at.next_id as *mut u64).write(5);
+            put(block, target, 40.0);
+            frame_interval_ahead(block, target, &at);
+            assert_eq!(record4.read(), 25_000, "the scan stamps frame 4");
+            record4.write(cached);
+            restamp_begun(&at, 4);
+            assert_eq!(record4.read(), 25_000, "its detour put it right");
+
+            // No frame begun (all ones): nothing written.
+            restamp_begun(&at, u64::MAX);
+        }
+    }
+}
+
+#[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
 
@@ -772,6 +925,165 @@ pub fn hooked(manager: &'static SettingsManager, live: bool) {
 /// scale's hold in it) runs every frame.
 pub fn live() -> bool {
     LIVE.load(Ordering::Relaxed)
+}
+
+/// Where the title keeps its frame interval and the frames that carry it, in
+/// the image mapped at `base` (`larp_game::hooks::FrameInterval`).
+pub fn frame_interval_at(base: usize, f: &FrameInterval) {
+    let _ = FRAME_INTERVAL.set(IntervalPlaces {
+        global: base + f.global,
+        ring: base + f.ring,
+        ring_len: f.ring_len,
+        record_size: f.record_size,
+        interval_in_record: f.interval_in_record,
+        ids: [base + f.begun_id, base + f.shown_id],
+        next_id: base + f.next_id,
+    });
+}
+
+/// [`FrameInterval`]'s places as addresses in the running image.
+#[derive(Debug, Clone, Copy)]
+struct IntervalPlaces {
+    global: usize,
+    ring: usize,
+    ring_len: usize,
+    record_size: usize,
+    interval_in_record: usize,
+    ids: [usize; 2],
+    next_id: usize,
+}
+
+impl IntervalPlaces {
+    /// Where the interval stamped into frame `id`'s record is; `None` for no
+    /// frame (all ones) or an empty ring.
+    fn record_interval(&self, id: u64) -> Option<usize> {
+        if id == u64::MAX || self.ring_len == 0 {
+            return None;
+        }
+        let slot = (id % self.ring_len as u64) as usize;
+        Some(self.ring + slot * self.record_size + self.interval_in_record)
+    }
+
+    /// Stamps `want` into the record of every frame begun before `next` (the
+    /// title's next frame id) that can still be in flight: from the oldest of
+    /// the frame begun last and the frame in flight, up to `next - 1`, which
+    /// may be a frame whose begin has not published its id yet, and never
+    /// more than the ring holds. Whether every one held `want` already.
+    ///
+    /// # Safety
+    /// `self` must be the places of the running title (or of memory laid out
+    /// as them).
+    unsafe fn stamp_in_flight(&self, next: u64, want: u32) -> bool {
+        if next == 0 || next == u64::MAX {
+            return true;
+        }
+        let newest = next - 1;
+        // SAFETY: the title's frame ids (u64), by contract.
+        let oldest = self
+            .ids
+            .iter()
+            .map(|&at| unsafe { (at as *const u64).read_volatile() })
+            .filter(|&id| id <= newest)
+            .fold(newest, u64::min)
+            .max(next.saturating_sub(self.ring_len as u64));
+        let mut held = true;
+        for id in oldest..=newest {
+            let Some(p) = self.record_interval(id) else { continue };
+            let p = p as *mut u32;
+            // SAFETY: an aligned u32 in the title's ring, by contract.
+            unsafe {
+                if p.read_volatile() != want {
+                    p.write_volatile(want);
+                    held = false;
+                }
+            }
+        }
+        held
+    }
+}
+
+/// The frame interval in microseconds the title's settings apply makes of a
+/// frame-rate cap: the cap at most 1000 and 0 read as 1000, 1000000 divided
+/// by it in f32 and cut to a whole number, as its code does.
+fn title_interval_us(cap: u32) -> u32 {
+    let cap = if cap == 0 { 1000 } else { cap.min(1000) };
+    (1_000_000.0f32 / cap as f32) as u32
+}
+
+/// Before the title applies `block`: the interval made from the block's
+/// frame-rate cap put in the title's global and in the records of the frames
+/// that can be in flight. At the apply the present side asks the device once
+/// for the interval of the frame in flight, whose record was stamped with the
+/// global when it began, before the apply; so without this a cap changed
+/// while the title runs reached the device only with the next change (#3556).
+///
+/// The apply of a change made in F10 runs on another thread than the title's
+/// frame begin (+0x1df4dc0), which takes no lock: it reads the global, bumps
+/// the next frame id, stamps the record, and only then publishes the id as
+/// begun. A begin can read the old global before the write here and stamp
+/// it after any scan, so the two sides meet in a store-then-load handshake:
+/// this writes the global, fences, then reads the next id and stamps every
+/// record before it; the begin's detour ([`frame_begun`]) lets the title's
+/// begin finish, fences, then reads the global and stamps the frame it just
+/// began. With a full fence on both sides at least one of them sees the
+/// other's store: either this sees the begin's next id (and stamps its
+/// record), or the begin's detour sees the new global (and stamps it
+/// itself). The present side reads the record only after the title's apply
+/// raises its flag, which is after this returns.
+///
+/// # Safety
+/// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes, and
+/// `at` the places of the running title (or of memory laid out as them).
+unsafe fn frame_interval_ahead(block: *const u8, cap_target: Target, at: &IntervalPlaces) {
+    // SAFETY: the caller's block.
+    let Some(cap) = (unsafe { get(block, cap_target) }) else {
+        return;
+    };
+    let want = title_interval_us(cap as u32);
+    // SAFETY: the title's u32 global and next frame id (u64); the records
+    // are in the title's ring. By the caller's contract.
+    unsafe {
+        let global = at.global as *mut u32;
+        if global.read_volatile() != want {
+            global.write_volatile(want);
+        }
+        // The handshake's fence: the global's store before the next id's load.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let next = (at.next_id as *const u64).read_volatile();
+        at.stamp_in_flight(next, want);
+    }
+}
+
+/// After the title's frame begin returned `id` (all ones when it began
+/// none), on its own thread: the frame's record restamped with the global
+/// as it is now, the other half of [`frame_interval_ahead`]'s handshake. The
+/// begin read the global before it bumped the next id; if an apply wrote a
+/// new one in between, after its own scan, the record holds the old interval
+/// and is put right here. Nothing is written while they agree.
+pub fn frame_begun(id: u64) {
+    if let Some(at) = FRAME_INTERVAL.get() {
+        // SAFETY: the running title's places, set from its image.
+        unsafe { restamp_begun(at, id) };
+    }
+}
+
+/// [`frame_begun`] for the places `at`.
+///
+/// # Safety
+/// `at` must be the places of the running title (or of memory laid out as
+/// them).
+unsafe fn restamp_begun(at: &IntervalPlaces, id: u64) {
+    let Some(record) = at.record_interval(id) else { return };
+    // The handshake's fence: the begin's stores before the global's load.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: the title's u32 global and an aligned u32 in its ring.
+    unsafe {
+        let now = (at.global as *const u32).read_volatile();
+        let record = record as *mut u32;
+        if record.read_volatile() != now {
+            record.write_volatile(now);
+        }
+    }
 }
 
 /// Where the title keeps its world LOD scale, in the image
@@ -1077,6 +1389,11 @@ pub unsafe fn applying(block: *mut u8) {
                 }
             }
         }
+    }
+    let cap = s.opts.iter().find(|o| o.def.key == "frame_rate");
+    if let (Some(o), Some(at)) = (cap, FRAME_INTERVAL.get()) {
+        // SAFETY: the caller's block; the table's places in the running title.
+        unsafe { frame_interval_ahead(block, o.def.target, at) };
     }
     if first {
         println!(
