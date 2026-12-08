@@ -22,6 +22,7 @@ mod shader;
 mod subrender;
 mod translate;
 mod ziplogs;
+mod crash_report;
 
 use std::path::PathBuf;
 
@@ -182,6 +183,15 @@ enum Command {
         #[arg(long = "exe", value_name = "EXE")]
         exes: Vec<String>,
     },
+    /// Enable or disable next-launch submission of redacted crashes.log via GitHub CLI.
+    CrashReporting {
+        /// Explicitly opt in to public crash-log submission.
+        #[arg(long, conflicts_with = "disable", required_unless_present = "disable")]
+        enable: bool,
+        /// Disable automatic crash-log submission.
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -304,6 +314,15 @@ fn main() -> Result<()> {
                 nvprofile::status(&names)
             }
         }
+        Command::CrashReporting { enable, disable } => {
+            if enable {
+                crash_report::configure(true)
+            } else if disable {
+                crash_report::configure(false)
+            } else {
+                anyhow::bail!("choose --enable or --disable");
+            }
+        }
     }
 }
 
@@ -311,6 +330,16 @@ fn main() -> Result<()> {
 mod tests {
     use super::{describe_game_dir, parse_budget_mb, Cli};
     use clap::Parser;
+
+    #[test]
+    fn crash_reporting_requires_one_explicit_action() {
+        assert!(Cli::try_parse_from(["larp", "crash-reporting", "--enable"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "crash-reporting", "--disable"]).is_ok());
+        assert!(Cli::try_parse_from(["larp", "crash-reporting"]).is_err());
+        assert!(
+            Cli::try_parse_from(["larp", "crash-reporting", "--enable", "--disable"]).is_err()
+        );
+    }
 
     #[test]
     fn budget_parser_accepts_positive_values_without_shift_overflow() {
