@@ -19,6 +19,7 @@
 //! (`larp_game::settings::When::Reset`).
 
 mod folders;
+pub use folders::{remember_storage_places, StoragePlaces};
 mod extra;
 mod file;
 mod look;

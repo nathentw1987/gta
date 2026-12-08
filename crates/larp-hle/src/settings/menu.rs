@@ -374,8 +374,24 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
     s.menu.last_vks.extend_from_slice(raw_vks);
-    // The settings import's file dialog ran on a thread of its own: take its
-    // result, and give the title and the menu nothing while it is open.
+    // The Storage tab's folder dialog or the settings import's file dialog
+    // ran on a thread of its own: take its result, and give the title and
+    // the menu nothing while it is open.
+    if let Some(note) = folders::take_explorer_note() {
+        s.menu.note = Some(note);
+        if s.menu.open {
+            show(s);
+        }
+    }
+    if let Some((kind, result)) = folders::take_picked() {
+        apply_picked_folder(s, kind, result);
+        s.menu.held = held;
+        s.menu.dialog_release = Some((now, now + DIALOG_RELEASE));
+        if s.menu.open {
+            show(s);
+        }
+        return true;
+    }
     if let Some(result) = share::take_picked() {
         let note = share::finish_pick(s, result);
         s.menu.note = Some(note);
@@ -386,7 +402,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
         return true;
     }
-    if share::picking() {
+    if folders::picking() || share::picking() {
         s.menu.held = held;
         return true;
     }
@@ -984,15 +1000,22 @@ fn act_on_storage(s: &mut State, act: u32) {
             StorageRow::InUse(_) => {
                 s.menu.note = Some(match kind.in_use() {
                     None => "The folder in use is not known.".to_owned(),
-                    Some(dir) => format!("In use now: {}", dir.display()),
+                    Some(dir) => match folders::open_in_explorer(&dir) {
+                        Ok(()) => format!("Opened {} in Explorer.", dir.display()),
+                        Err(e) => e,
+                    },
                 });
             }
             _ if source == folders::Source::Env => {
                 s.menu.note = Some(fixed_note(kind));
             }
             StorageRow::Folder(_) => {
-                let file_name = s.path.file_name().unwrap_or_default().to_string_lossy();
-                s.menu.note = Some(format!("Edit {} = <folder> under [layer] in {file_name}.", kind.key()));
+                let start = wanted.or_else(|| kind.in_use());
+                s.menu.note = Some(if folders::start_picker(kind, start) {
+                    "Choose a folder in the Windows dialog (it may need the mouse).".to_owned()
+                } else {
+                    "The folder dialog could not be opened.".to_owned()
+                });
             }
             StorageRow::Reset(_) => {
                 if wanted.is_none() {
@@ -1007,6 +1030,20 @@ fn act_on_storage(s: &mut State, act: u32) {
         return;
     }
     keep_cursor_in_view(s);
+}
+
+/// What the folder dialog gave: checked by the start's own rules, then kept.
+fn apply_picked_folder(s: &mut State, kind: folders::Kind, result: Result<Option<std::path::PathBuf>, String>) {
+    s.menu.note = Some(match result {
+        Ok(None) => "Cancelled: the folder stays as it was.".to_owned(),
+        // The dialog's own failure, or the check of the folder it gave.
+        Err(e) => e,
+        // Already checked on the dialog's thread (`folders::start_picker`).
+        Ok(Some(dir)) => {
+            set_folder(s, kind, Some(&dir));
+            return;
+        }
+    });
 }
 
 /// The folder's key of the settings file set to `dir` (`None`: `default`) and
@@ -1051,6 +1088,7 @@ fn show_storage(s: &State) {
     let at = s.menu.cursor[TAB_STORAGE].min(STORAGE_ROWS.len() - 1);
     let row_now = STORAGE_ROWS[at];
     let kind_now = row_now.kind();
+    let picking = folders::picking_kind();
     let value_width = (WHEN_AT - VALUE_AT - 2) as usize;
     let mut rows = Vec::new();
     rows.push(title_row(TAB_STORAGE));
@@ -1073,14 +1111,18 @@ fn show_storage(s: &State) {
         let (label, value, tag, tag_tone) = match item {
             StorageRow::Folder(_) => (
                 kind.label().to_owned(),
-                folders::shorten(wanted_text.as_deref().unwrap_or("default"), value_width),
+                if picking == Some(kind) && selected {
+                    "[ choosing... ]".to_owned()
+                } else {
+                    folders::shorten(wanted_text.as_deref().unwrap_or("default"), value_width)
+                },
                 if fixed { larp_core::i18n::text("menu.when.env") } else { source.label() },
                 if fixed { Tone::Fixed } else { Tone::Later },
             ),
             StorageRow::InUse(_) => (
                 "  In use now".to_owned(),
                 folders::shorten(in_use.as_deref().unwrap_or("(not known)"), value_width),
-                "",
+                "Enter: Explorer",
                 Tone::Dim,
             ),
             StorageRow::Reset(_) => (
@@ -1114,12 +1156,12 @@ fn show_storage(s: &State) {
     let in_use = kind_now.in_use().map(|p| p.display().to_string());
     let about = match row_now {
         StorageRow::Folder(_) => format!(
-            "Next start: {} (from {}).",
+            "Next start: {} (from {}). Enter picks a folder in the Windows dialog.",
             wanted_text.as_deref().unwrap_or(kind_now.default_name()),
             source.label()
         ),
         StorageRow::InUse(_) => format!(
-            "This run uses {}.",
+            "This run uses {}. Enter shows it in Explorer.",
             in_use.as_deref().unwrap_or("a folder not known to the menu")
         ),
         StorageRow::Reset(_) => format!("Writes {} = default: {}.", kind_now.key(), kind_now.default_name()),
@@ -1140,6 +1182,11 @@ fn show_storage(s: &State) {
         )
     } else if source == folders::Source::Env && !matches!(row_now, StorageRow::InUse(_)) {
         (fixed_note(kind_now), Tone::Fixed)
+    } else if picking.is_some() {
+        (
+            "A Windows folder dialog is open: choose a folder there, Cancel keeps the folder.".to_owned(),
+            Tone::Later,
+        )
     } else if kind_now == folders::Kind::Saves {
         (saves_warning(old_saves.as_deref()), Tone::Later)
     } else {
@@ -1162,7 +1209,7 @@ fn show_storage(s: &State) {
     rows.push(rule());
     rows.push(row(
         Band::Plain,
-        vec![span(1, "Up/Down move  Left/Right tab  Enter reset/restart  Esc close  F10 hide", Tone::Dim)],
+        vec![span(1, "Up/Down move  Left/Right tab  Enter pick/reset/open  Esc close  F10 hide", Tone::Dim)],
     ));
     overlay::show(Panel {
         columns: COLUMNS,
@@ -1703,7 +1750,7 @@ fn show_classic(s: &State) {
 
 #[cfg(test)]
 mod storage_tests {
-    use super::{Menu, State, CONFIRM, DOWN, TAB_STORAGE, UP, act_on_storage};
+    use super::{Menu, State, CONFIRM, DOWN, TAB_STORAGE, UP, act_on_storage, apply_picked_folder, folders};
     use crate::settings::{file, layer_value_in};
 
     fn state_in(dir: &std::path::Path) -> State {
@@ -1775,6 +1822,66 @@ mod storage_tests {
         act_on_storage(&mut s, CONFIRM);
         assert!(s.menu.restart_armed);
         assert_eq!(s.menu.note.as_deref(), Some(larp_core::i18n::text("look.restart.again")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn picking_the_folder_in_use_again_after_a_reset_writes_that_folder() {
+        // The run started with `chosen` (its file line has since been reset to
+        // default): picking `chosen` again must write it, not `default`.
+        let root = scratch("repick");
+        let chosen = root.join("pipelines");
+        folders::in_use_is(chosen.clone());
+        let mut s = state_in(&root);
+        assert_eq!(layer_value_in(&s.file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        apply_picked_folder(&mut s, folders::Kind::Cache, Ok(Some(chosen.clone())));
+        let written = layer_value_in(&s.file.text(), "pipeline_cache_dir").expect("the key is in the file");
+        assert_eq!(std::path::PathBuf::from(&written), std::path::absolute(&chosen).unwrap());
+        assert_ne!(written, "default");
+        // And on disk, where the next start reads it.
+        let on_disk = std::fs::read_to_string(root.join("settings.ini")).unwrap();
+        assert_eq!(layer_value_in(&on_disk, "pipeline_cache_dir"), Some(written));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_picked_saves_folder_is_written_and_nothing_in_it_or_the_old_one_is_touched() {
+        let root = scratch("saves");
+        let old = root.join("saves");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("slot1.sav"), b"old save").unwrap();
+        let new = root.join("elsewhere").join("saves");
+        let mut s = state_in(&root);
+        let checked = folders::validate(folders::Kind::Saves, &new).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        assert!(layer_value_in(&s.file.text(), "saves_dir").is_some_and(|v| v != "default"));
+        assert_eq!(std::fs::read(old.join("slot1.sav")).unwrap(), b"old save");
+        assert_eq!(std::fs::read_dir(&new).unwrap().count(), 0, "nothing was copied");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_drive_root_picked_for_the_saves_is_refused_and_the_file_stays() {
+        let root = scratch("root");
+        let mut s = state_in(&root);
+        let before = s.file.text();
+        let checked = folders::validate(folders::Kind::Saves, std::path::Path::new(r"E:\")).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        assert_eq!(s.file.text(), before);
+        assert!(!root.join("settings.ini").exists(), "nothing was written");
+        assert!(s.menu.note.as_deref().is_some_and(|n| n.contains("drive root")), "{:?}", s.menu.note);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_path_with_a_semicolon_does_not_name_the_cache_variable_for_saves() {
+        let root = scratch("semi");
+        let mut s = state_in(&root);
+        let checked = folders::validate(folders::Kind::Saves, &root.join("a;b")).map(Some);
+        apply_picked_folder(&mut s, folders::Kind::Saves, checked);
+        let note = s.menu.note.clone().unwrap();
+        assert!(note.contains("cannot be saved") && !note.contains("LARP_PIPELINE_CACHE_DIR"), "{note}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

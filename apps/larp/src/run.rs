@@ -82,6 +82,13 @@ pub fn run(
     let wanted = |dll: &str| title_dll(&resolver.host, dll);
     let storage = cfg.data_subdir(&format!("{:08X}/storage", title.id))?;
     let saves_dir = saves_dir(&saves_plan, &storage, &pipelines, &cfg, title_dir)?;
+    larp_hle::settings::remember_storage_places(larp_hle::settings::StoragePlaces {
+        cache_root: cfg.cache_dir.clone(),
+        pipelines: pipelines.clone(),
+        storage: storage.clone(),
+        game: title_dir.to_path_buf(),
+        default_saves: storage.with_file_name("saves"),
+    });
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
