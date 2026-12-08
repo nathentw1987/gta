@@ -783,6 +783,7 @@ const OP_CLEANUP: u32 = 4;
 struct CallState {
     completing: bool,
     done: bool,
+    retiring: bool,
 }
 
 /// One call in flight, until its result is taken or it fails.
@@ -832,6 +833,17 @@ fn status(block: *mut AsyncBlock) -> HRESULT {
     words(block).0.load(Ordering::Acquire) as u32 as i32
 }
 
+/// Whether the block's system area is all zero, as in a freshly initialized
+/// `AsyncBlock`. A completed call still awaiting `XAsyncGetResult` keeps a
+/// non-zero result size in `internal[2]`.
+fn zeroed(block: *mut AsyncBlock) -> bool {
+    // SAFETY: `block` is a valid `AsyncBlock`; its system area is 4 `usize`-aligned words.
+    unsafe {
+        let internal = std::ptr::addr_of!((*block).internal).cast::<AtomicUsize>();
+        (0..4).all(|i| (*internal.add(i)).load(Ordering::Acquire) == 0)
+    }
+}
+
 pub fn XAsyncBegin(
     block: *mut AsyncBlock,
     context: *mut c_void,
@@ -852,15 +864,37 @@ pub fn XAsyncBegin(
         state: Mutex::default(),
         finished: Condvar::new(),
     });
-    {
-        let mut calls = lock(&CALLS);
-        if calls.contains_key(&(block as usize)) {
-            return E_INVALIDARG;
-        }
+    let file = |calls: &mut HashMap<usize, Arc<Call>>| {
         let (status, size) = words(block);
         status.store(E_PENDING as u32 as usize, Ordering::Release);
         size.store(0, Ordering::Release);
         calls.insert(block as usize, call.clone());
+    };
+    let left_behind = {
+        let mut calls = lock(&CALLS);
+        match calls.get(&(block as usize)) {
+            None => {
+                file(&mut calls);
+                None
+            }
+            // A completed call left behind with an unfetched result is kept
+            // reserved in `CALLS` (`retiring = true`) until `OP_CLEANUP`
+            // finishes so neither a concurrent `XAsyncBegin` nor a re-entrant
+            // `XAsyncComplete(data.block, ..)` can disturb the incoming call.
+            Some(prev) => {
+                let mut state = lock(&prev.state);
+                if !(state.done && !state.retiring && zeroed(block)) {
+                    return E_INVALIDARG;
+                }
+                state.retiring = true;
+                Some(Arc::clone(prev))
+            }
+        }
+    };
+    if let Some(prev) = left_behind {
+        prev.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
+        let mut calls = lock(&CALLS);
+        file(&mut calls);
     }
     // A failed begin fails the call, so the completion routine still runs.
     let hr = call.provider(OP_BEGIN, block, 0, std::ptr::null_mut());
@@ -884,7 +918,7 @@ pub fn XAsyncSchedule(block: *mut AsyncBlock, delay_ms: u32) -> HRESULT {
             XAsyncComplete(block, hr, 0);
         }
     }
-    if block.is_null() || call(block).is_none() {
+    if block.is_null() || call(block).is_none_or(|c| lock(&c.state).retiring) {
         return E_INVALIDARG;
     }
     // SAFETY: a block in flight is valid.
@@ -1044,6 +1078,9 @@ pub fn XAsyncGetResult(
         let Some(call) = calls.get(&(block as usize)) else {
             return E_ILLEGAL_METHOD_CALL;
         };
+        if lock(&call.state).retiring {
+            return E_ILLEGAL_METHOD_CALL;
+        }
         if call.identity != identity as usize {
             return E_INVALIDARG;
         }
@@ -2324,5 +2361,169 @@ mod tests {
             assert_eq!(hr, terminal, "round {round}: wait=true must never return E_PENDING");
         }
         XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn zeroed_block_at_left_behind_result_address_begins_new_call() {
+        extern "system" fn left_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: runtime passes valid `ProviderData` with `context` pointing to `AtomicUsize`.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncComplete(data.block, S_OK, 1),
+                OP_CLEANUP => {
+                    let cleaned = unsafe { &*data.context.cast::<AtomicUsize>() };
+                    cleaned.fetch_add(1, Ordering::SeqCst);
+                    // Re-entrant completion on the retired block during cleanup
+                    // must be a no-op and must not disturb the incoming call.
+                    XAsyncComplete(data.block, E_ABORT, 0);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+        extern "system" fn idle_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let fresh = || AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        };
+        let cleaned = AtomicUsize::new(0);
+        let cleaned_ptr = (&raw const cleaned).cast_mut().cast::<c_void>();
+        let identity = 0x1e as *const c_void;
+
+        let mut block = fresh();
+        assert_eq!(
+            XAsyncBegin(&mut block, cleaned_ptr, identity, std::ptr::null(), Some(left_provider)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut block, false), S_OK);
+        // Un-zeroed block still holding an unfetched result stays filed.
+        assert_eq!(
+            XAsyncBegin(&mut block, cleaned_ptr, identity, std::ptr::null(), Some(left_provider)),
+            E_INVALIDARG
+        );
+        assert_eq!(cleaned.load(Ordering::SeqCst), 0);
+
+        // Abandoned result + fresh zeroed block at the same address retires the
+        // old call (running OP_CLEANUP) and starts the new call cleanly.
+        block = fresh();
+        assert_eq!(finished_with(&mut block, identity, Ok(vec![9])), S_OK);
+        assert_eq!(cleaned.load(Ordering::SeqCst), 1, "left-behind call must receive OP_CLEANUP");
+        let mut out = 0u8;
+        let mut used = 0usize;
+        assert_eq!(
+            XAsyncGetResult(&mut block, identity, 1, (&raw mut out).cast(), &raw mut used),
+            S_OK
+        );
+        assert_eq!((used, out), (1, 9));
+        assert!(call(&mut block).is_none());
+
+        // An in-flight call keeps its address even if the block is zeroed.
+        let mut block = fresh();
+        assert_eq!(
+            XAsyncBegin(&mut block, std::ptr::null_mut(), identity, std::ptr::null(), Some(idle_provider)),
+            S_OK
+        );
+        block = fresh();
+        assert_eq!(
+            XAsyncBegin(&mut block, cleaned_ptr, identity, std::ptr::null(), Some(left_provider)),
+            E_INVALIDARG
+        );
+        XAsyncComplete(&mut block, E_ABORT, 0);
+        assert!(call(&mut block).is_none());
+    }
+
+    #[test]
+    fn concurrent_begin_during_retiring_cleanup_cannot_be_aborted_by_old_provider() {
+        struct RetireGate {
+            entered: Barrier,
+            resume: Barrier,
+            cleaned: AtomicUsize,
+        }
+
+        extern "system" fn gated_left_provider(op: u32, data: *const ProviderData) -> HRESULT {
+            // SAFETY: runtime passes valid `ProviderData` with `context` pointing to `RetireGate`.
+            let data = unsafe { &*data };
+            match op {
+                OP_BEGIN => XAsyncComplete(data.block, S_OK, 1),
+                OP_CLEANUP => {
+                    let gate = unsafe { &*data.context.cast::<RetireGate>() };
+                    gate.cleaned.fetch_add(1, Ordering::SeqCst);
+                    gate.entered.wait();
+                    gate.resume.wait();
+                    // Re-entrant completion after resuming must hit the retiring
+                    // old call (no-op) and never abort an incoming call.
+                    XAsyncComplete(data.block, E_ABORT, 0);
+                }
+                _ => {}
+            }
+            S_OK
+        }
+        extern "system" fn noop_provider(_op: u32, _data: *const ProviderData) -> HRESULT {
+            S_OK
+        }
+
+        let mut block = Box::new(AsyncBlock {
+            queue: std::ptr::null(),
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let gate = Arc::new(RetireGate {
+            entered: Barrier::new(2),
+            resume: Barrier::new(2),
+            cleaned: AtomicUsize::new(0),
+        });
+        let gate_ptr = Arc::as_ptr(&gate).cast_mut().cast::<c_void>();
+        let identity = 0x2e as *const c_void;
+
+        assert_eq!(
+            XAsyncBegin(&mut *block, gate_ptr, identity, std::ptr::null(), Some(gated_left_provider)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut *block, false), S_OK);
+
+        // Zero the block to reuse its address while the old call is still filed.
+        block.internal = [0; 4];
+        let block_addr = (&mut *block as *mut AsyncBlock) as usize;
+        let id_addr = identity as usize;
+
+        let t1 = std::thread::spawn(move || {
+            finished_with(block_addr as *mut AsyncBlock, id_addr as *const c_void, Ok(vec![42]))
+        });
+
+        // Wait until Thread 1 has entered `OP_CLEANUP` on the retiring old call.
+        gate.entered.wait();
+
+        // Concurrent `XAsyncBegin` on the same address during cleanup must be
+        // refused while the slot stays reserved as retiring.
+        assert_eq!(
+            XAsyncBegin(
+                block_addr as *mut AsyncBlock,
+                std::ptr::null_mut(),
+                identity,
+                std::ptr::null(),
+                Some(noop_provider),
+            ),
+            E_INVALIDARG
+        );
+
+        // Resume cleanup so its re-entrant `XAsyncComplete(data.block, E_ABORT, 0)` runs.
+        gate.resume.wait();
+        assert_eq!(t1.join().unwrap(), S_OK);
+        assert_eq!(gate.cleaned.load(Ordering::SeqCst), 1);
+
+        let mut out = 0u8;
+        let mut used = 0usize;
+        assert_eq!(
+            XAsyncGetResult(&mut *block, identity, 1, (&raw mut out).cast(), &raw mut used),
+            S_OK
+        );
+        assert_eq!((used, out), (1, 42));
+        assert!(call(&mut *block).is_none());
     }
 }
