@@ -765,6 +765,25 @@ struct LiveStore {
     keyboard_driving: bool,
     enabled: bool,
     profile: Profile,
+    window_layout: Option<KeyboardLayout>,
+}
+
+impl LiveStore {
+    fn preset_layout(&self) -> KeyboardLayout {
+        self.window_layout.unwrap_or(KeyboardLayout::Standard)
+    }
+
+    #[cfg(windows)]
+    fn set_window_layout(&mut self, layout: KeyboardLayout) -> bool {
+        let previous = self.preset_layout();
+        self.window_layout = Some(layout);
+        if layout == previous || self.profile == Profile::Custom {
+            return false;
+        }
+        apply_profile_to(&mut self.raw_text, &mut self.entries, self.profile, layout);
+        self.bindings = Arc::new(build_bindings(&self.entries));
+        true
+    }
 }
 
 /// The places a `controls.ini` is looked for, in order: `searched` (the
@@ -1135,7 +1154,8 @@ fn store() -> &'static Mutex<LiveStore> {
         {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
-        let profile = load_profile(&mut raw_text, &mut custom);
+        // The title window will supply the layout for the built-in presets.
+        let profile = load_profile(&mut raw_text, &mut custom, KeyboardLayout::Standard);
         let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
             on_off(v)
@@ -1232,6 +1252,7 @@ fn store() -> &'static Mutex<LiveStore> {
             keyboard_driving,
             enabled,
             profile,
+            window_layout: None,
         };
         sync_atomics(&live);
         Mutex::new(live)
@@ -1500,7 +1521,8 @@ impl ControlsImport {
 pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         if let Some(p) = c.profile {
-            apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+            let layout = s.preset_layout();
+            apply_profile_to(&mut s.raw_text, &mut s.entries, p, layout);
             s.profile = p;
         }
         if let Some(on) = c.enabled
@@ -1607,6 +1629,87 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyboardLayout {
+    Standard,
+    Azerty,
+}
+
+impl KeyboardLayout {
+    #[cfg(any(windows, test))]
+    fn from_movement_keys(keys: [u32; 4]) -> Self {
+        if keys == [b'Z', b'Q', b'S', b'D'].map(u32::from) {
+            Self::Azerty
+        } else {
+            Self::Standard
+        }
+    }
+
+    #[cfg(windows)]
+    fn for_window(hwnd: windows_sys::Win32::Foundation::HWND) -> Option<(Self, u32)> {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyboardLayout, MAPVK_VSC_TO_VK_EX, MapVirtualKeyExW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+        // SAFETY: these queries take handles by value. The optional process ID is unused.
+        unsafe {
+            let thread = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+            if thread == 0 {
+                return None;
+            }
+            let layout = GetKeyboardLayout(thread);
+            if layout.is_null() {
+                return None;
+            }
+            // These scan codes are the physical WASD positions.
+            let keys = [0x11, 0x1e, 0x1f, 0x20]
+                .map(|scan| MapVirtualKeyExW(scan, MAPVK_VSC_TO_VK_EX, layout));
+            Some((Self::from_movement_keys(keys), thread))
+        }
+    }
+
+    fn preset_value(self, value: &str) -> String {
+        if self == Self::Standard {
+            return value.to_owned();
+        }
+        value
+            .split(", ")
+            .map(|key| match key {
+                "W" => "Z",
+                "Z" => "W",
+                "A" => "Q",
+                "Q" => "A",
+                _ => key,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+// Modern PC normally uses the implicit defaults from build_bindings. These
+// are the only ones that need explicit overrides on AZERTY.
+const MODERN_LETTER_DEFAULTS: &[(&str, &str)] = &[
+    ("move_up", "W"),
+    ("move_left", "A"),
+    ("cover", "Q"),
+    ("aim_key", "Z"),
+];
+
+fn preset_bindings(
+    profile: Profile,
+    layout: KeyboardLayout,
+) -> impl Iterator<Item = (&'static str, String)> {
+    let source = if profile == Profile::Modern && layout == KeyboardLayout::Azerty {
+        MODERN_LETTER_DEFAULTS
+    } else {
+        profile.preset()
+    };
+    source
+        .iter()
+        .map(move |&(key, value)| (key, layout.preset_value(value)))
+}
+
 /// The Classic PC layout, mapped onto the title's Default pad scheme.
 ///
 /// `controls.ini` names follow the pad buttons (`sprint` is Xbox A, ...).
@@ -1692,11 +1795,15 @@ const PRESET_ADDITIONS: &[&str] = &[
 ];
 
 /// `entries` with every [`PRESET_ADDITIONS`] key it lacks set to `p`'s value.
-fn with_preset_additions(entries: &HashMap<String, String>, p: Profile) -> HashMap<String, String> {
+fn with_preset_additions(
+    entries: &HashMap<String, String>,
+    profile: Profile,
+    layout: KeyboardLayout,
+) -> HashMap<String, String> {
     let mut filled = entries.clone();
-    for &(k, v) in p.preset() {
-        if PRESET_ADDITIONS.contains(&k) && !filled.contains_key(k) {
-            filled.insert(k.to_owned(), v.to_owned());
+    for (key, value) in preset_bindings(profile, layout) {
+        if PRESET_ADDITIONS.contains(&key) && !filled.contains_key(key) {
+            filled.insert(key.to_owned(), value);
         }
     }
     filled
@@ -1737,19 +1844,26 @@ fn remove_ini_keys(text: &str, names: &[&str]) -> String {
     joined
 }
 
-fn preset_entries(p: Profile) -> HashMap<String, String> {
-    p.preset().iter().map(|&(k, v)| (k.to_owned(), v.to_owned())).collect()
+fn preset_entries(profile: Profile, layout: KeyboardLayout) -> HashMap<String, String> {
+    preset_bindings(profile, layout)
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect()
 }
 
-fn matches_preset(entries: &HashMap<String, String>, p: Profile) -> bool {
-    build_bindings(&preset_entries(p)) == build_bindings(&with_preset_additions(entries, p))
+fn matches_preset(
+    entries: &HashMap<String, String>,
+    profile: Profile,
+    layout: KeyboardLayout,
+) -> bool {
+    build_bindings(&preset_entries(profile, layout))
+        == build_bindings(&with_preset_additions(entries, profile, layout))
 }
 
 /// Recognize the old preset bindings so an update can add the new shortcuts.
 fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
-    let mut previous = preset_entries(Profile::Classic);
+    let mut previous = preset_entries(Profile::Classic, KeyboardLayout::Standard);
     previous.insert("right_stick_drag".into(), "MOUSE5".into());
-    let mut old_entries = with_preset_additions(entries, Profile::Classic);
+    let mut old_entries = with_preset_additions(entries, Profile::Classic, KeyboardLayout::Standard);
     if !entries.contains_key("right_stick_drag") {
         old_entries.insert("right_stick_drag".into(), "MOUSE5".into());
     }
@@ -1772,32 +1886,40 @@ fn matches_previous_classic(entries: &HashMap<String, String>) -> bool {
 /// files as they are. A file with only non-binding options uses Classic PC.
 fn infer_profile(entries: &HashMap<String, String>) -> Profile {
     let no_bindings = || !binding_key_names().iter().any(|key| entries.contains_key(*key));
-    let classic = || {
-        no_bindings()
-            || matches_preset(entries, Profile::Classic)
-            || matches_previous_classic(entries)
+    let matches = |profile| {
+        [KeyboardLayout::Standard, KeyboardLayout::Azerty]
+            .into_iter()
+            .any(|layout| matches_preset(entries, profile, layout))
     };
+    let classic = || no_bindings() || matches(Profile::Classic) || matches_previous_classic(entries);
     match entries.get("profile").and_then(|v| Profile::parse(v)) {
         Some(Profile::Classic) | None if classic() => Profile::Classic,
-        Some(Profile::Modern) | None if matches_preset(entries, Profile::Modern) => Profile::Modern,
+        Some(Profile::Modern) | None if matches(Profile::Modern) => Profile::Modern,
         _ => Profile::Custom,
     }
 }
 
-fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) -> Profile {
+fn load_profile(
+    raw_text: &mut String,
+    entries: &mut HashMap<String, String>,
+    layout: KeyboardLayout,
+) -> Profile {
     let profile = infer_profile(entries);
-    if profile == Profile::Classic {
-        if matches_preset(entries, profile) {
+    match profile {
+        Profile::Custom => {}
+        _ if !matches_preset(entries, profile, layout) => {
+            apply_profile_to(raw_text, entries, profile, layout);
+        }
+        Profile::Classic => {
             // Older Classic files may omit the puzzle and flight keys.
-            for &(key, value) in profile.preset() {
+            for (key, value) in preset_bindings(profile, layout) {
                 if PRESET_ADDITIONS.contains(&key) && !entries.contains_key(key) {
-                    entries.insert(key.to_owned(), value.to_owned());
-                    *raw_text = upsert_ini_key(raw_text, key, &[], value);
+                    *raw_text = upsert_ini_key(raw_text, key, &[], &value);
+                    entries.insert(key.to_owned(), value);
                 }
             }
-        } else {
-            apply_profile_to(raw_text, entries, profile);
         }
+        Profile::Modern => {}
     }
     profile
 }
@@ -1816,14 +1938,19 @@ fn mark_custom(s: &mut LiveStore) {
 /// Makes `p` the active profile in the file's text and entries: a preset
 /// replaces every binding (options such as sensitivity stay), Custom only
 /// names the bindings as they are.
-fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
+fn apply_profile_to(
+    raw_text: &mut String,
+    entries: &mut HashMap<String, String>,
+    p: Profile,
+    layout: KeyboardLayout,
+) {
     if p != Profile::Custom {
         let names = binding_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);
         entries.retain(|k, _| !names.contains(&k.as_str()));
-        for &(k, v) in p.preset() {
-            entries.insert(k.to_owned(), v.to_owned());
-            *raw_text = upsert_ini_key(raw_text, k, &[], v);
+        for (key, value) in preset_bindings(p, layout) {
+            *raw_text = upsert_ini_key(raw_text, key, &[], &value);
+            entries.insert(key.to_owned(), value);
         }
     }
     entries.insert("profile".to_owned(), p.as_str().to_owned());
@@ -1838,7 +1965,8 @@ pub(crate) fn profile() -> Profile {
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
-        apply_profile_to(&mut s.raw_text, &mut s.entries, p);
+        let layout = s.preset_layout();
+        apply_profile_to(&mut s.raw_text, &mut s.entries, p, layout);
         s.profile = p;
     })
 }
@@ -1873,18 +2001,38 @@ pub(crate) fn reset_defaults() -> Result<PathBuf, String> {
         s.wheel_invert = false;
         s.vehicle_auto_center = AutoCenterMode::On;
         s.enabled = controls_mode() != ControlsMode::Pad;
-        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic);
+        let layout = s.preset_layout();
+        apply_profile_to(&mut s.raw_text, &mut s.entries, Profile::Classic, layout);
         s.profile = Profile::Classic;
     })
 }
 
-/// The keys mouse & keyboard binds to each gamepad control (`controls.ini`,
-/// or the defaults), first choice first: what the key-cap prompts show
-/// (`larp_game::prompts::use_bound_keys`). The right stick's directions are
-/// the mouse and are left out, so their prompts keep the stick's picture.
-pub fn bound_keys() -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
-    let cfg = load_config();
-    bound_keys_of(&cfg)
+/// Resolves the built-in presets from the thread that owns the title's window.
+#[cfg(windows)]
+pub(crate) fn use_window_keyboard_layout(hwnd: windows_sys::Win32::Foundation::HWND) {
+    let mut store = store().lock().unwrap_or_else(|e| e.into_inner());
+    if store.window_layout.is_some() {
+        return;
+    }
+    let Some((layout, window_thread)) = KeyboardLayout::for_window(hwnd) else {
+        return;
+    };
+    if store.set_window_layout(layout) {
+        CONFIG_REV.fetch_add(1, Ordering::Release);
+    }
+    tracing::info!(?layout, window_thread, "mouse & keyboard: title window layout");
+}
+
+/// The keys mouse & keyboard binds to each gamepad control, first choice first.
+/// A built-in preset needs the title's keyboard layout before drawing key caps.
+/// The right stick uses the mouse and its prompts keep the stick's picture.
+pub fn bound_keys() -> Option<Vec<(larp_core::pad::PadControl, Vec<u8>)>> {
+    let store = store().lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(windows)]
+    if store.window_layout.is_none() && store.profile != Profile::Custom {
+        return None;
+    }
+    Some(bound_keys_of(&store.bindings))
 }
 
 fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
@@ -3535,21 +3683,21 @@ mod tests {
     fn profile_of_a_file_without_the_key_keeps_existing_files_working() {
         let mut text = "sensitivity = 2.0\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), Profile::Classic);
         assert_eq!(entries.get("sensitivity").map(String::as_str), Some("2.0"));
         assert_eq!(parse_ini_text(&text), entries);
-        assert!(matches_preset(&entries, Profile::Classic));
+        assert!(matches_preset(&entries, Profile::Classic, KeyboardLayout::Standard));
         // Bindings from before profiles: Custom, nothing is rewritten.
         assert_eq!(infer_profile(&parse_ini_text("sprint = Ctrl\n")), Profile::Custom);
         // A file that holds exactly the Classic PC layout is recognised as it.
-        assert_eq!(infer_profile(&preset_entries(Profile::Classic)), Profile::Classic);
+        assert_eq!(infer_profile(&preset_entries(Profile::Classic, KeyboardLayout::Standard)), Profile::Classic);
         let modern = parse_ini_text("profile = modern\n");
         assert_eq!(infer_profile(&modern), Profile::Modern);
     }
 
     #[test]
     fn profile_key_is_believed_only_while_bindings_match() {
-        let mut classic = preset_entries(Profile::Classic);
+        let mut classic = preset_entries(Profile::Classic, KeyboardLayout::Standard);
         classic.insert("profile".to_owned(), "classic".to_owned());
         assert_eq!(infer_profile(&classic), Profile::Classic);
         classic.insert("jump".to_owned(), "J".to_owned());
@@ -3560,7 +3708,7 @@ mod tests {
         modern.insert("sprint".to_owned(), "Ctrl".to_owned());
         assert_eq!(infer_profile(&modern), Profile::Custom);
         // Custom stays Custom even if the bindings equal a preset.
-        let mut custom = preset_entries(Profile::Classic);
+        let mut custom = preset_entries(Profile::Classic, KeyboardLayout::Standard);
         custom.insert("profile".to_owned(), "custom".to_owned());
         assert_eq!(infer_profile(&custom), Profile::Custom);
     }
@@ -3569,7 +3717,7 @@ mod tests {
     fn older_classic_files_take_the_mouse_shortcut_without_overwriting_edits() {
         for (name, jump, melee) in [("classic", "MOUSE3, B", None), ("an-older-name", "none", Some("MOUSE3, B"))] {
             let mut text = "sensitivity = 2.0\n".to_owned();
-            let mut entries = preset_entries(Profile::Classic);
+            let mut entries = preset_entries(Profile::Classic, KeyboardLayout::Standard);
             entries.insert("profile".into(), name.into());
             entries.insert("jump".into(), jump.into());
             entries.insert("cover".into(), "Q".into());
@@ -3581,7 +3729,7 @@ mod tests {
                 text = upsert_ini_key(&text, key, &[], value);
             }
             entries = parse_ini_text(&text);
-            assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+            assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), Profile::Classic);
             assert_eq!(entries.get("cover").map(String::as_str), Some("Q, MOUSE3"));
             assert_eq!(entries.get("jump").map(String::as_str), Some("B"));
             assert_eq!(entries.get("right_stick_drag").map(String::as_str), Some("R, MOUSE5"));
@@ -3591,7 +3739,7 @@ mod tests {
 
         let mut text = "profile = classic\ncover = E\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), Profile::Custom);
         assert_eq!(text, "profile = classic\ncover = E\n");
     }
 
@@ -3599,14 +3747,14 @@ mod tests {
     fn an_unknown_profile_name_on_the_classic_layout_loads_as_classic_unchanged() {
         // A file written with an older name for the Classic PC profile, layout untouched.
         let mut text = "sensitivity = 1.5\n".to_owned();
-        let mut entries = preset_entries(Profile::Classic);
+        let mut entries = preset_entries(Profile::Classic, KeyboardLayout::Standard);
         entries.insert("profile".into(), "an-older-name".into());
         for (key, value) in &entries {
             text = upsert_ini_key(&text, key, &[], value);
         }
         entries = parse_ini_text(&text);
         let before = entries.clone();
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Classic);
+        assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), Profile::Classic);
         for (key, value) in &before {
             assert_eq!(entries.get(key), Some(value), "{key} kept");
         }
@@ -3615,7 +3763,7 @@ mod tests {
         // The same name on a layout that is neither preset stays the user's own.
         let mut text = "profile = an-older-name\ncover = E\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        assert_eq!(load_profile(&mut text, &mut entries), Profile::Custom);
+        assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), Profile::Custom);
         assert_eq!(text, "profile = an-older-name\ncover = E\n");
     }
 
@@ -3623,7 +3771,7 @@ mod tests {
     fn switching_profile_replaces_bindings_and_keeps_options() {
         let mut text = "# my file\nsensitivity = 2.5\nsprint = Ctrl\nA = Shift\nlb = Q\nprofile = custom\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        apply_profile_to(&mut text, &mut entries, Profile::Classic, KeyboardLayout::Standard);
         let parsed = parse_ini_text(&text);
         assert_eq!(parsed, entries, "text and entries agree");
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.5"));
@@ -3634,7 +3782,7 @@ mod tests {
         assert!(text.contains("# my file"));
         assert_eq!(infer_profile(&parsed), Profile::Classic);
 
-        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        apply_profile_to(&mut text, &mut entries, Profile::Modern, KeyboardLayout::Standard);
         let parsed = parse_ini_text(&text);
         assert_eq!(parsed.get("profile").map(String::as_str), Some("modern"));
         assert!(!parsed.contains_key("jump") && !parsed.contains_key("horn"));
@@ -3646,7 +3794,7 @@ mod tests {
         // Custom keeps the bindings, only names them.
         let mut text = "jump = J\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        apply_profile_to(&mut text, &mut entries, Profile::Custom);
+        apply_profile_to(&mut text, &mut entries, Profile::Custom, KeyboardLayout::Standard);
         assert_eq!(parse_ini_text(&text).get("jump").map(String::as_str), Some("J"));
         assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
     }
@@ -3662,7 +3810,7 @@ mod tests {
                 }
             }
         }
-        assert_ne!(build_bindings(&preset_entries(Profile::Classic)), build_bindings(&HashMap::new()));
+        assert_ne!(build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard)), build_bindings(&HashMap::new()));
     }
 
     #[test]
@@ -3693,8 +3841,117 @@ mod tests {
     }
 
     #[test]
+    fn detects_azerty_by_the_physical_movement_keys() {
+        let detect = |keys: [u8; 4]| KeyboardLayout::from_movement_keys(keys.map(u32::from));
+        assert_eq!(detect(*b"ZQSD"), KeyboardLayout::Azerty);
+        assert_eq!(detect(*b"WASD"), KeyboardLayout::Standard);
+        assert_eq!(detect(*b"ZASD"), KeyboardLayout::Standard);
+        assert_eq!(detect([0; 4]), KeyboardLayout::Standard);
+    }
+
+    #[test]
+    fn azerty_presets_move_cover_and_aim_away_from_zqsd() {
+        for profile in [Profile::Classic, Profile::Modern] {
+            let b = build_bindings(&preset_entries(profile, KeyboardLayout::Azerty));
+            assert_eq!(b.move_up.as_slice(), b"Z");
+            assert_eq!(b.move_left.as_slice(), b"Q");
+            assert_eq!(b.move_down.as_slice(), b"S");
+            assert_eq!(b.move_right.as_slice(), b"D");
+            assert_eq!(b.left_trigger_vk, b'W');
+            assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), 0);
+            assert_eq!(eval_buttons(&b, &[ks(b'A')], 0, false, false, false), RIGHT_SHOULDER);
+
+            let standard = build_bindings(&preset_entries(profile, KeyboardLayout::Standard));
+            for vk in [0x10, 0x11, 0x20] {
+                assert_eq!(
+                    eval_buttons(&b, &[ks(vk)], 0, false, false, false),
+                    eval_buttons(&standard, &[ks(vk)], 0, false, false, false),
+                );
+            }
+        }
+
+        let classic = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Azerty));
+        assert_eq!(classic.radio_vks, vec![b'A']);
+        assert_eq!(classic.flight.yaw_left, vec![b'A', 0x67]);
+        assert_eq!(classic.flight.pitch_down, vec![b'Z', 0x68]);
+        assert_eq!(classic.flight.roll_left, vec![b'Q', 0x64]);
+    }
+
+    #[test]
+    fn saved_presets_follow_the_layout_but_custom_bindings_survive() {
+        for profile in [Profile::Classic, Profile::Modern] {
+            let mut text = "sensitivity = 2.0\n".to_owned();
+            let mut entries = parse_ini_text(&text);
+            apply_profile_to(&mut text, &mut entries, profile, KeyboardLayout::Standard);
+            assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Azerty), profile);
+            assert_eq!(entries["move_up"], "Z");
+            assert_eq!(entries["sensitivity"], "2.0");
+
+            // The persisted AZERTY preset is still recognized after another launch.
+            let mut entries = parse_ini_text(&text);
+            assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Standard), profile);
+            assert!(matches_preset(&entries, profile, KeyboardLayout::Standard));
+        }
+
+        let before = "profile = custom\nmove_up = Z\nmove_left = Q\naim_key = none\ncover = A\n";
+        let mut text = before.to_owned();
+        let mut entries = parse_ini_text(&text);
+        assert_eq!(load_profile(&mut text, &mut entries, KeyboardLayout::Azerty), Profile::Custom);
+        assert_eq!(text, before);
+        assert_eq!(entries, parse_ini_text(before));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn title_window_layout_rebuilds_presets_and_keeps_custom_bindings() {
+        for profile in [Profile::Classic, Profile::Modern, Profile::Custom] {
+            let mut raw_text = "profile = custom\nmove_up = K, UP\n".to_owned();
+            let mut entries = parse_ini_text(&raw_text);
+            if profile != Profile::Custom {
+                apply_profile_to(&mut raw_text, &mut entries, profile, KeyboardLayout::Standard);
+            }
+            assert_eq!(load_profile(&mut raw_text, &mut entries, KeyboardLayout::Standard), profile);
+            let mut store = LiveStore {
+                path: PathBuf::new(),
+                raw_text,
+                bindings: Arc::new(build_bindings(&entries)),
+                entries,
+                sens: 1.0,
+                invert_y: false,
+                wheel_invert: false,
+                vehicle_auto_center: AutoCenterMode::On,
+                keyboard_driving: true,
+                enabled: true,
+                profile,
+                window_layout: None,
+            };
+            let previous = Arc::clone(&store.bindings);
+            let updated = store.set_window_layout(KeyboardLayout::Azerty);
+            assert_eq!(store.preset_layout(), KeyboardLayout::Azerty);
+            assert_eq!(store.profile, profile);
+            if profile == Profile::Custom {
+                assert!(!updated);
+                assert!(Arc::ptr_eq(&previous, &store.bindings));
+                assert_eq!(store.raw_text, "profile = custom\nmove_up = K, UP\n");
+                assert_eq!(store.bindings.move_up, vec![b'K', 0x26]);
+            } else {
+                assert!(updated);
+                assert_eq!(previous.move_up.as_slice(), b"W");
+                assert_eq!(store.bindings.move_up.as_slice(), b"Z");
+                assert_eq!(store.bindings.left_trigger_vk, b'W');
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn invalid_window_has_no_keyboard_layout() {
+        assert_eq!(KeyboardLayout::for_window(std::ptr::null_mut()), None);
+    }
+
+    #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard));
         let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
@@ -4094,12 +4351,12 @@ mod tests {
         assert_eq!(infer_profile(&parse_ini_text("profile = modern\n")), Profile::Modern);
         let mut modern = HashMap::new();
         modern.insert("profile".to_owned(), "modern".to_owned());
-        assert_eq!(with_preset_additions(&modern, Profile::Modern), modern);
+        assert_eq!(with_preset_additions(&modern, Profile::Modern, KeyboardLayout::Standard), modern);
     }
 
     #[test]
     fn classic_preset_flies_with_upstream_console_keys_and_the_numpad() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard));
         let f = &b.flight;
         // Throttle: Num+ / Num- (LMB / RMB are the throttle triggers themselves).
         assert_eq!(f.throttle_up, vec![0x6B]);
@@ -4130,13 +4387,13 @@ mod tests {
     #[test]
     fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
         // The user's file: profile = classic with the layout as it shipped.
-        let mut old = preset_entries(Profile::Classic);
+        let mut old = preset_entries(Profile::Classic, KeyboardLayout::Standard);
         for k in PRESET_ADDITIONS {
             old.remove(*k);
         }
         old.insert("profile".to_owned(), "classic".to_owned());
         assert_eq!(infer_profile(&old), Profile::Classic);
-        let filled = with_preset_additions(&old, Profile::Classic);
+        let filled = with_preset_additions(&old, Profile::Classic, KeyboardLayout::Standard);
         assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("W, NUM8"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
         // Without the profile line, the old exact layout is Classic PC too.
@@ -4145,9 +4402,9 @@ mod tests {
         // An edited old binding is still Custom; additions are not forced on Custom.
         old.insert("jump".to_owned(), "J".to_owned());
         assert_eq!(infer_profile(&old), Profile::Custom);
-        assert!(!build_bindings(&with_preset_additions(&old, Profile::Custom)).flight.any());
+        assert!(!build_bindings(&with_preset_additions(&old, Profile::Custom, KeyboardLayout::Standard)).flight.any());
         // A flight key the user cleared is respected (not refilled): Custom.
-        let mut cleared = preset_entries(Profile::Classic);
+        let mut cleared = preset_entries(Profile::Classic, KeyboardLayout::Standard);
         cleared.insert("profile".to_owned(), "classic".to_owned());
         cleared.insert("flight_pitch_down".to_owned(), "none".to_owned());
         assert_eq!(infer_profile(&cleared), Profile::Custom);
@@ -4157,12 +4414,12 @@ mod tests {
     fn switching_to_modern_removes_flight_and_drag_keys() {
         let mut text = "sensitivity = 2.0\nflight_pitch_down = NUM8\nleft_stick_drag = MOUSE4\nprofile = classic\n".to_owned();
         let mut entries = parse_ini_text(&text);
-        apply_profile_to(&mut text, &mut entries, Profile::Modern);
+        apply_profile_to(&mut text, &mut entries, Profile::Modern, KeyboardLayout::Standard);
         let parsed = parse_ini_text(&text);
         assert!(!parsed.contains_key("flight_pitch_down"));
         assert!(!parsed.contains_key("left_stick_drag"));
         assert_eq!(parsed.get("sensitivity").map(String::as_str), Some("2.0"));
-        apply_profile_to(&mut text, &mut entries, Profile::Classic);
+        apply_profile_to(&mut text, &mut entries, Profile::Classic, KeyboardLayout::Standard);
         let parsed = parse_ini_text(&text);
         assert_eq!(parsed.get("flight_roll_right").map(String::as_str), Some("D, NUM6"));
         assert_eq!(infer_profile(&parsed), Profile::Classic);
@@ -4179,7 +4436,7 @@ mod tests {
 
     #[test]
     fn pilot_seat_keys_map_to_console_pad_flight_controls() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard));
         // Each action by its upstream key and by its numpad key: the same pad input.
         // W / Num8 nose down (stick forward), S / Num5 nose up (stick back): no throttle.
         for vk in [b'W', 0x68] {
@@ -4292,7 +4549,7 @@ mod tests {
 
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
-        let b = build_bindings(&preset_entries(Profile::Classic));
+        let b = build_bindings(&preset_entries(Profile::Classic, KeyboardLayout::Standard));
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
         assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
         use larp_core::pad::PadControl as C;

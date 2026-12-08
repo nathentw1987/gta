@@ -306,8 +306,8 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 }
 
 /// The redrawn copy of `original`, drawn once for each distinct original.
-/// `None` when it is not the icon movie or cannot be drawn; an icon movie
-/// that cannot be drawn is remembered, and not tried again.
+/// `None` when it is not the icon movie, bindings are pending, or drawing
+/// fails. Movies whose drawing fails are remembered.
 fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
@@ -354,7 +354,7 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
             }
             return Some(redrawn);
         }
-        Err(Refusal::NotIconMovie) => return None,
+        Err(Refusal::NotIconMovie | Refusal::BindingsPending) => return None,
         Err(Refusal::Unreadable) => Warning::Unreadable,
         Err(Refusal::NothingDrawn) => Warning::NothingDrawn,
     };

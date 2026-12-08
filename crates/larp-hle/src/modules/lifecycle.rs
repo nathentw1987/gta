@@ -172,7 +172,7 @@ pub extern "system" fn CreateWindowExW(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -198,7 +198,7 @@ pub extern "system" fn CreateWindowExA(
             ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
         )
     };
-    hook(hwnd);
+    hook(hwnd, parent.is_null() && style & wm::WS_CHILD == 0);
     hwnd
 }
 
@@ -241,13 +241,16 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 }
 
 /// Puts our procedure in front of the title's.
-fn hook(hwnd: HWND) {
+fn hook(hwnd: HWND, top_level: bool) {
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
     }
     if hwnd.is_null() {
         return;
+    }
+    if top_level {
+        super::gameinput::mouse::use_window_keyboard_layout(hwnd);
     }
     let ours = window_proc as *const () as isize;
     // SAFETY: a window this thread just created. The title's procedure is
@@ -337,6 +340,11 @@ extern "system" fn window_proc(
         super::theme::apply_for_setting(hwnd, lparam);
     }
     if message == wm::WM_SETFOCUS {
+        // Retry if there was no layout for the title window when it was created.
+        // SAFETY: the window procedure received `hwnd` from the system.
+        if unsafe { wm::GetAncestor(hwnd, wm::GA_ROOT) } == hwnd {
+            super::gameinput::mouse::use_window_keyboard_layout(hwnd);
+        }
         detach_ime(hwnd);
     }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
@@ -539,7 +547,7 @@ mod wndproc_tests {
         let atom = unsafe { wm::RegisterClassA(&wc) };
         assert_ne!(atom, 0, "RegisterClassA failed: {}", std::io::Error::last_os_error());
 
-        // CreateWindowExA hooks the window via `hook(hwnd)` and produces a
+        // CreateWindowExA hooks the window via `hook` and produces a
         // Win32 ANSI->Unicode call-proc handle from `GetWindowLongPtrW`.
         let hwnd = CreateWindowExA(
             0,
@@ -579,7 +587,7 @@ mod wndproc_tests {
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 1);
 
         // Hooking the same window a second time must be a no-op (no recursion).
-        hook(hwnd);
+        hook(hwnd, true);
         // SAFETY: valid HWND we own.
         assert_eq!(unsafe { wm::SendMessageW(hwnd, CUSTOM_MSG, 0, 0) }, 0x1234);
         assert_eq!(CUSTOM_COUNT.load(Ordering::SeqCst), 2);
