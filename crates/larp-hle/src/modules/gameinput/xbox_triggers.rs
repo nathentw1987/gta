@@ -107,6 +107,7 @@ impl Effects {
             }
         }
         self.effects[side] = match effect {
+            // The native encoding treats zero frequency as Off.
             Trigger::Vibration {
                 amplitude,
                 frequency,
@@ -116,6 +117,11 @@ impl Effects {
                 frequency,
                 amplitudes,
             } if frequency != 0 && amplitudes != [0; 10] => Some(effect),
+            Trigger::Feedback { position, strength } if strength != 0 => {
+                let mut strengths = [0; 10];
+                strengths[usize::from(position.min(9))..].fill(strength);
+                Some(Trigger::MultiFeedback(strengths))
+            }
             Trigger::MultiFeedback(strengths) if strengths != [0; 10] => Some(effect),
             Trigger::Weapon { strength, .. } if strength != 0 => Some(effect),
             _ => None,
@@ -172,7 +178,7 @@ impl Effects {
 
 #[cfg(test)]
 mod tests {
-    use super::super::ps5_trigger::decode;
+    use super::super::ps5_trigger::{decode, encode};
     use super::*;
 
     #[test]
@@ -200,15 +206,7 @@ mod tests {
 
         effects.capture(10, 0, Trigger::Off, false);
         assert_eq!(effects.levels([i16::MAX; 2]), [0, u16::MAX]);
-        effects.capture(
-            10,
-            1,
-            Trigger::Feedback {
-                position: 0,
-                strength: 8,
-            },
-            false,
-        );
+        effects.capture(10, 1, Trigger::Off, false);
         assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
 
         effects.capture(10, 0, vibration, false);
@@ -216,6 +214,35 @@ mod tests {
         effects.select(Some((11, 0)));
         effects.capture(10, 0, vibration, false);
         assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
+    }
+
+    #[test]
+    fn feedback_maps_from_its_start_zone_and_zero_strength_clears_one_motor() {
+        let mut effects = Effects {
+            enabled: true,
+            pad: Some((10, 0)),
+            ..Effects::default()
+        };
+        let mut values = [0; 16];
+        values[..2].copy_from_slice(&[4, 4]);
+        effects.capture(10, 0, decode(3, &values).unwrap(), false);
+        effects.capture(
+            10,
+            1,
+            Trigger::Feedback {
+                position: u8::MAX,
+                strength: u8::MAX,
+            },
+            false,
+        );
+
+        assert_eq!(effects.levels([9830, 26213]), [0; 2]);
+        assert!((1..u16::MAX / 2).contains(&effects.levels([13107, 0])[0]));
+        assert_eq!(effects.levels([16384, i16::MAX]), [u16::MAX / 2, u16::MAX]);
+
+        values[1] = 0;
+        effects.capture(10, 0, decode(3, &values).unwrap(), false);
+        assert_eq!(effects.levels([i16::MAX; 2]), [0, u16::MAX]);
     }
 
     #[test]
@@ -295,25 +322,23 @@ mod tests {
             pad: Some((10, 0)),
             ..Effects::default()
         };
-        effects.capture(
-            10,
-            0,
+        let zero_frequency = [
             Trigger::Vibration {
                 position: 0,
                 amplitude: 8,
                 frequency: 0,
             },
-            false,
-        );
-        effects.capture(
-            10,
-            1,
             Trigger::MultiVibration {
                 frequency: 0,
                 amplitudes: [8; 10],
             },
-            false,
-        );
+        ];
+        for (side, effect) in zero_frequency.into_iter().enumerate() {
+            effects.capture(10, side, Trigger::MultiFeedback([8; 10]), false);
+            assert_eq!(effects.levels([i16::MAX; 2])[side], u16::MAX);
+            assert_eq!(encode(effect), encode(Trigger::Off));
+            effects.capture(10, side, effect, false);
+        }
         assert_eq!(effects.levels([i16::MAX; 2]), [0; 2]);
     }
 }
