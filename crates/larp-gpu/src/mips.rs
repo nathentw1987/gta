@@ -541,6 +541,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
+    let _zone = larp_tracy::zone_fine!("mips: take queued operations");
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -1694,7 +1695,11 @@ impl Store {
         self.looked = Some(frame);
         let finished = crate::host::finished();
         self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
-        let Some(f) = crate::cardmem::figures() else {
+        let figures = {
+            let _zone = larp_tracy::zone_fine!("mips: check card memory budget");
+            crate::cardmem::figures()
+        };
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
@@ -1710,7 +1715,11 @@ impl Store {
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let heap_bytes = {
+            let _zone = larp_tracy::zone_fine!("mips: check texture heap usage");
+            crate::texheap::bytes()
+        };
+        let Some([heaps, taken]) = heap_bytes else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
@@ -1811,7 +1820,12 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    let wait = larp_tracy::zone_fine!("mips: acquire store for submission");
+    with_mips(|m| {
+        drop(wait);
+        let _zone = larp_tracy::zone_fine!("mips: trim retained textures for submission");
+        m.store.trim();
+    });
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
