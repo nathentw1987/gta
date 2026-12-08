@@ -285,6 +285,24 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// The residency priority the alias pool's heaps are given: none (the
+/// driver's default) unless `LARP_ALIAS_RESIDENCY_HIGH` is `1`, `on`, `true`
+/// or `yes`. High applies to a whole heap, idle pieces included, and has not
+/// been measured on a card over its budget, so it is asked for, not assumed.
+/// Set through [`crate::residency`], so `LARP_RESIDENCY_PRIORITY=0` turns
+/// it off too and a refused call is logged and counted there.
+fn residency_priority() -> Option<crate::residency::Priority> {
+    static ASKED: std::sync::LazyLock<Option<crate::residency::Priority>> =
+        std::sync::LazyLock::new(|| priority_asked(std::env::var("LARP_ALIAS_RESIDENCY_HIGH").ok().as_deref()));
+    *ASKED
+}
+
+fn priority_asked(value: Option<&str>) -> Option<crate::residency::Priority> {
+    value
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+        .then_some(crate::residency::Priority::Critical)
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -406,6 +424,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
+        if let Some(priority) = residency_priority() {
+            crate::residency::set_heap(&host.device, &heap, priority);
+        }
         held += desc.SizeInBytes;
         heaps.push(heap);
     }
@@ -487,4 +508,20 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::priority_asked;
+    use crate::residency::Priority;
+
+    #[test]
+    fn alias_pool_heaps_get_high_residency_only_when_asked() {
+        for unset in [None, Some(""), Some("0"), Some("off"), Some("high")] {
+            assert_eq!(priority_asked(unset), None, "{unset:?}");
+        }
+        for on in ["1", " 1 ", "on", "True", "yes"] {
+            assert_eq!(priority_asked(Some(on)), Some(Priority::Critical), "{on}");
+        }
+    }
 }
