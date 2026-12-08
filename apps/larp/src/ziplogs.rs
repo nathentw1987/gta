@@ -3,7 +3,7 @@
 //! text entries.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -297,14 +297,34 @@ mod profile_redaction_tests {
     }
 }
 
+/// CRC-32 (IEEE 802.3, reflected `0xEDB8_8320`) table, built at compile time:
+/// no dependency and nothing built per archive.
+const CRC32_TABLE: [u32; 256] = crc32_table();
+
+const fn crc32_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+    for &byte in data {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
@@ -342,6 +362,123 @@ fn add_text_file(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &
         let clean = redact(&decode_text(&bytes), own_profile());
         entries.push((zip_name, clean.into_bytes()));
     }
+}
+
+/// How much of a priority log (`play.log`/`crashes.log`) one archive reads.
+///
+/// Twice [`MAX_LOG_BYTES`]: the main and crash logs are the most useful part
+/// of a bug report, so they get the whole auxiliary budget twice over, while
+/// a runaway log still cannot exhaust memory. A larger file is bundled as its
+/// last `PRIORITY_MAX_BYTES` bytes (the end of a log holds the crash), with a
+/// marker line saying so.
+const PRIORITY_MAX_BYTES: u64 = 32 * 1024 * 1024;
+
+/// The line prepended to a truncated priority log, with the exact limit.
+fn truncated_marker() -> String {
+    format!(
+        "[zip-logs: truncated to the last {} MiB of this log]\n",
+        PRIORITY_MAX_BYTES / (1024 * 1024)
+    )
+}
+
+/// The encodings a log can start with, as [`read_log_tail`] must repair a
+/// tail cut out of the middle of the file for [`decode_text`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    /// The encoding a file starts with, from its first up to three bytes.
+    fn of(head: &[u8]) -> Self {
+        match head {
+            [0xFF, 0xFE, ..] => Self::Utf16Le,
+            [0xFE, 0xFF, ..] => Self::Utf16Be,
+            [0xEF, 0xBB, 0xBF, ..] => Self::Utf8Bom,
+            _ => Self::Utf8,
+        }
+    }
+
+    /// The byte order mark [`decode_text`] recognises this encoding by.
+    fn bom(self) -> &'static [u8] {
+        match self {
+            Self::Utf16Le => &[0xFF, 0xFE],
+            Self::Utf16Be => &[0xFE, 0xFF],
+            Self::Utf8Bom => &[0xEF, 0xBB, 0xBF],
+            Self::Utf8 => &[],
+        }
+    }
+
+    fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+}
+
+/// The last `max_bytes` of the log at `path` prepared for [`decode_text`],
+/// and whether it was cut: reads the whole file when it fits, otherwise
+/// seeks first. A cut UTF-16 log keeps its byte order mark, on a code-unit
+/// boundary, so its tail does not decode to NUL-interleaved text; a cut
+/// UTF-8 log starts after its first line break, dropping a partial line.
+fn read_log_tail(path: &Path, max_bytes: u64) -> io::Result<(Vec<u8>, bool)> {
+    let mut file = fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len <= max_bytes {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        return Ok((bytes, false));
+    }
+    let mut head = Vec::with_capacity(3);
+    (&mut file).take(3).read_to_end(&mut head)?;
+    let encoding = TextEncoding::of(&head);
+    let mut offset = len - max_bytes;
+    if encoding.is_utf16() {
+        // A UTF-16 code unit is two bytes: start the tail on one so the byte
+        // order mark prepended below decodes it. At most one byte is lost.
+        offset += offset % 2;
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut tail = Vec::new();
+    (&mut file).take(len - offset).read_to_end(&mut tail)?;
+    if encoding.is_utf16() {
+        let mut with_bom = encoding.bom().to_vec();
+        with_bom.extend_from_slice(&tail);
+        return Ok((with_bom, true));
+    }
+    // Drop the first, partial line. A tail that is one long line has no line
+    // after that break to keep: keep it whole rather than bundle nothing.
+    if let Some(break_at) = tail.iter().position(|&byte| byte == b'\n') {
+        if break_at + 1 < tail.len() {
+            tail.drain(..=break_at);
+        }
+    }
+    Ok((tail, true))
+}
+
+/// Adds a priority log to `entries`, decoded and redacted like any text
+/// entry but read tail-bounded ([`read_log_tail`], `max_bytes`): a truncated
+/// one is marked first. A file that cannot be read is left out. The limit is
+/// a parameter so tests can cut a small log.
+fn add_priority_log_with(
+    entries: &mut Vec<(String, Vec<u8>)>,
+    zip_name: String,
+    path: &Path,
+    max_bytes: u64,
+) {
+    if let Ok((bytes, truncated)) = read_log_tail(path, max_bytes) {
+        let mut clean = redact(&decode_text(&bytes), own_profile());
+        if truncated {
+            clean.insert_str(0, &truncated_marker());
+        }
+        entries.push((zip_name, clean.into_bytes()));
+    }
+}
+
+/// [`add_priority_log_with`] at the real priority limit.
+fn add_priority_log(entries: &mut Vec<(String, Vec<u8>)>, zip_name: String, path: &Path) {
+    add_priority_log_with(entries, zip_name, path, PRIORITY_MAX_BYTES);
 }
 
 /// Chooses a fresh archive name without replacing an earlier diagnostic bundle.
@@ -550,22 +687,89 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
-    for (dir, prefix) in [
-        (root.join("logs"), "logs"),
-        (bin_dir.join("logs"), "bin/logs"),
-    ] {
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
-                    if let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) {
-                        add_text_file(entries, format!("{prefix}/{name}"), &p);
-                    }
-                }
+/// Log files one archive keeps besides the priority logs: `play.log` and
+/// `crashes.log` are always kept, and the caps bound the file count and the
+/// source bytes of everything else.
+const MAX_LOG_FILES: usize = 32;
+const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+
+/// A log to bundle, with the mtime and size that select it.
+struct LogFile {
+    zip_name: String,
+    path: PathBuf,
+    mtime: SystemTime,
+    len: u64,
+    priority: bool,
+}
+
+impl LogFile {
+    /// The log at `path` as `zip_name`, or nothing if it cannot be read.
+    fn at(zip_name: String, path: PathBuf) -> Option<Self> {
+        let meta = fs::metadata(&path).ok()?;
+        Some(Self {
+            priority: is_priority_log_name(&zip_name),
+            zip_name,
+            path,
+            mtime: meta.modified().unwrap_or(UNIX_EPOCH),
+            len: meta.len(),
+        })
+    }
+}
+
+/// The logs a bug report needs most: the main log and the crash log.
+fn is_priority_log_name(zip_name: &str) -> bool {
+    Path::new(zip_name).file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.eq_ignore_ascii_case("play.log") || name.eq_ignore_ascii_case("crashes.log")
+    })
+}
+
+/// Every `*.log` in `logs/` and `bin/logs/`, under those names in the zip.
+fn collect_logs(root: &Path, bin_dir: &Path) -> Vec<LogFile> {
+    let mut logs = Vec::new();
+    for (dir, prefix) in [(root.join("logs"), "logs"), (bin_dir.join("logs"), "bin/logs")] {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if !path.is_file() || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("log")) {
+                continue;
             }
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            logs.extend(LogFile::at(format!("{prefix}/{name}"), path));
         }
     }
+    logs
+}
+
+/// The logs to bundle, newest first: `play.log`/`crashes.log` first and always
+/// kept (each read tail-bounded, see [`PRIORITY_MAX_BYTES`]), then the rest
+/// while the non-priority file count is under `max_files` and their source
+/// bytes are under `max_bytes`. The caps never count a priority log, so an
+/// oversized `play.log` cannot crowd out the small auxiliary logs.
+fn select_logs(mut logs: Vec<LogFile>, max_files: usize, max_bytes: u64) -> Vec<LogFile> {
+    logs.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.mtime.cmp(&a.mtime))
+            .then_with(|| a.zip_name.cmp(&b.zip_name))
+    });
+    let mut kept = Vec::new();
+    // The caps bound only the non-priority logs: their count and source
+    // bytes are tracked apart from the always-kept priority ones.
+    let mut ordinary = 0usize;
+    let mut bytes = 0u64;
+    for log in logs {
+        if log.priority {
+            kept.push(log);
+        } else if ordinary < max_files && bytes.saturating_add(log.len) <= max_bytes {
+            bytes += log.len;
+            ordinary += 1;
+            kept.push(log);
+        }
+    }
+    kept
 }
 
 pub fn run() -> Result<()> {
@@ -573,21 +777,9 @@ pub fn run() -> Result<()> {
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
-    let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
-    let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
-
-    // 2. options.ini & controls.ini
-    let options = root.join("options.ini");
-    if options.is_file() {
-        add_file("options.ini".to_owned(), &options);
-    }
-    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
-    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
-        add_file("controls.ini".to_owned(), &controls);
-    }
-
-    // 3. data\*\crashes.log & settings.ini
+    // 1. logs: logs\*.log, bin\logs\*.log, and each title's crashes.log.
+    let mut logs = collect_logs(root, bin_dir);
+    let mut data_entries = Vec::new();
     let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
     let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
     for (prefix, data_dir) in data_dirs(configured, env_set, root) {
@@ -596,16 +788,41 @@ pub fn run() -> Result<()> {
                 let sub = ent.path();
                 if sub.is_dir() {
                     let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
-                        }
+                    let crashes = sub.join("crashes.log");
+                    if crashes.is_file() {
+                        logs.extend(LogFile::at(format!("{prefix}/{title_id}/crashes.log"), crashes));
+                    }
+                    let settings = sub.join("settings.ini");
+                    if settings.is_file() {
+                        add_text_file(&mut data_entries, format!("{prefix}/{title_id}/settings.ini"), &settings);
                     }
                 }
             }
         }
     }
+
+    let mut entries = Vec::new();
+    for log in select_logs(logs, MAX_LOG_FILES, MAX_LOG_BYTES) {
+        let LogFile { zip_name, path, priority, .. } = log;
+        if priority {
+            add_priority_log(&mut entries, zip_name, &path);
+        } else {
+            add_text_file(&mut entries, zip_name, &path);
+        }
+    }
+
+    // 2. options.ini & controls.ini
+    let options = root.join("options.ini");
+    if options.is_file() {
+        add_text_file(&mut entries, "options.ini".to_owned(), &options);
+    }
+    let explicit = std::env::var("LARP_CONTROLS_INI").ok();
+    if let Some(controls) = controls_file(explicit.as_deref(), root, bin_dir, std::env::current_dir().ok().as_deref()) {
+        add_text_file(&mut entries, "controls.ini".to_owned(), &controls);
+    }
+
+    // 3. data\*\settings.ini (each title's crashes.log joined the logs above)
+    entries.extend(data_entries);
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,14 +1092,20 @@ mod encoding_tests {
             std::fs::create_dir_all(dir.join("logs")).unwrap();
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
-        let mut entries = Vec::new();
-        super::add_logs(&mut entries, &root, &bin);
+        let mut logs = super::collect_logs(&root, &bin);
+        logs.sort_by(|a, b| a.zip_name.cmp(&b.zip_name));
+        let kept = super::select_logs(logs, 32, u64::MAX);
+        let mut entries: Vec<(String, String)> = kept
+            .iter()
+            .map(|log| (log.zip_name.clone(), std::fs::read_to_string(&log.path).unwrap()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
             [
-                ("logs/play.log".into(), b"root".to_vec()),
-                ("bin/logs/play.log".into(), b"bin".to_vec()),
+                ("bin/logs/play.log".to_owned(), "bin".to_owned()),
+                ("logs/play.log".to_owned(), "root".to_owned()),
             ]
         );
     }
@@ -936,6 +1159,169 @@ mod encoding_tests {
             decode_text(b"caf\xE9 crash at +0x19f4f58"),
             "caf\u{FFFD} crash at +0x19f4f58"
         );
+    }
+}
+
+#[cfg(test)]
+mod priority_read_tests {
+    use super::{PRIORITY_MAX_BYTES, add_priority_log, add_priority_log_with, truncated_marker};
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-ziplogs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch folder");
+        dir
+    }
+
+    /// A priority log that fits is bundled whole, like any text entry: no
+    /// marker, and the profile path in it is still redacted.
+    #[test]
+    fn a_small_priority_log_is_unchanged_and_unmarked() {
+        let dir = scratch("priority-small");
+        let path = dir.join("play.log");
+        std::fs::write(
+            &path,
+            "INFO start C:\\Users\\Example Name\\Larp\\bin\\larp.exe\r\nERROR device removed\r\n",
+        )
+        .unwrap();
+        let mut entries = Vec::new();
+        add_priority_log(&mut entries, "logs/play.log".to_owned(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).unwrap();
+        assert!(!got.contains("zip-logs: truncated"), "{got}");
+        assert_eq!(
+            got,
+            "INFO start C:\\Users\\<user>\\Larp\\bin\\larp.exe\r\nERROR device removed\r\n"
+        );
+    }
+
+    /// A priority log larger than `PRIORITY_MAX_BYTES` is bundled as its last
+    /// `PRIORITY_MAX_BYTES` bytes, marked first, decoded and redacted: the
+    /// head is gone, the tail (where a crash lands) and its redaction are not.
+    #[test]
+    fn an_oversized_priority_log_is_a_marked_tail_with_redaction() {
+        const HEAD: &str = "HEAD-ONLY line that must not survive\r\n";
+        const TAIL: &str = "TAIL-CONTENT C:\\Users\\Example Name\\crash.dmp\r\n";
+        let dir = scratch("priority-tail");
+        let path = dir.join("play.log");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            file.write_all(HEAD.as_bytes()).unwrap();
+            let chunk = [b'B'; 64 * 1024];
+            let mut left = PRIORITY_MAX_BYTES - TAIL.len() as u64;
+            while left > 0 {
+                let n = left.min(chunk.len() as u64) as usize;
+                file.write_all(&chunk[..n]).unwrap();
+                left -= n as u64;
+            }
+            file.write_all(TAIL.as_bytes()).unwrap();
+        }
+        let mut entries = Vec::new();
+        add_priority_log(&mut entries, "logs/play.log".to_owned(), &path);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).unwrap();
+        assert_eq!(
+            truncated_marker(),
+            "[zip-logs: truncated to the last 32 MiB of this log]\n"
+        );
+        assert!(got.starts_with(&truncated_marker()), "{:?}", &got[..64]);
+        assert!(!got.contains("HEAD-ONLY"), "the head is not bundled");
+        assert!(got.contains("TAIL-CONTENT"), "the tail is bundled");
+        assert!(
+            got.ends_with("TAIL-CONTENT C:\\Users\\<user>\\crash.dmp\r\n"),
+            "{:?}",
+            &got[got.len() - 64..]
+        );
+    }
+
+    /// A UTF-16 LE priority log cut mid-file keeps its byte order mark and
+    /// starts on a code-unit boundary: the tail decodes to text, not NUL
+    /// between every character, so the profile path in it is still redacted.
+    #[test]
+    fn an_oversized_utf16le_tail_keeps_its_bom_and_redaction() {
+        // Odd on purpose: the tail must round up to an even file offset.
+        const LIMIT: u64 = 511;
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\r\nTAIL-CONTENT C:\\Users\\Example Name\\crash.dmp\r\n");
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let dir = scratch("priority-utf16le");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let (tail, cut) = super::read_log_tail(&path, LIMIT).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(cut);
+        assert_eq!(&tail[..2], [0xFF, 0xFE], "the byte order mark is kept");
+        assert!(
+            super::decode_text(&tail[2..]).contains('\0'),
+            "without the mark the same tail would be NUL-interleaved"
+        );
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        assert!(!got.contains("HEAD-ONLY"), "the head is not bundled");
+        assert!(got.contains("TAIL-CONTENT"), "the tail is bundled");
+        assert!(got.contains("C:\\Users\\<user>\\crash.dmp"), "{got}");
+        assert!(
+            !got[truncated_marker().len()..].contains('\0'),
+            "no NUL-interleaved UTF-16 garbage: {got}"
+        );
+    }
+
+    /// The same for a UTF-16 BE log.
+    #[test]
+    fn an_oversized_utf16be_tail_keeps_its_bom_and_redaction() {
+        const LIMIT: u64 = 512;
+        let mut text = String::from("HEAD-ONLY line that must not survive\r\n");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\r\nTAIL-CONTENT C:\\Users\\Example Name\\crash.dmp\r\n");
+        let mut bytes = vec![0xFE, 0xFF];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let dir = scratch("priority-utf16be");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &bytes).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        assert!(!got.contains("HEAD-ONLY"), "the head is not bundled");
+        assert!(got.contains("TAIL-CONTENT"), "the tail is bundled");
+        assert!(got.contains("C:\\Users\\<user>\\crash.dmp"), "{got}");
+        assert!(
+            !got[truncated_marker().len()..].contains('\0'),
+            "no NUL-interleaved UTF-16 garbage: {got}"
+        );
+    }
+
+    /// A cut UTF-8 log starts after the first line break in the tail, so the
+    /// entry does not begin with half a line.
+    #[test]
+    fn a_utf8_tail_starts_at_a_line_boundary() {
+        const LIMIT: u64 = 100;
+        let text: String = (0..100).map(|i| format!("line-{i:03}\n")).collect();
+        assert_eq!(text.len(), 900);
+        let dir = scratch("priority-utf8-lines");
+        let path = dir.join("play.log");
+        std::fs::write(&path, &text).unwrap();
+        let mut entries = Vec::new();
+        add_priority_log_with(&mut entries, "logs/play.log".to_owned(), &path, LIMIT);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(entries.len(), 1);
+        let got = String::from_utf8(entries[0].1.clone()).expect("UTF-8 in the zip");
+        assert!(got.starts_with(&truncated_marker()), "{got}");
+        let body = &got[truncated_marker().len()..];
+        // The 100-byte tail starts at byte 800, 8 bytes into line 88.
+        assert!(body.starts_with("line-089\n"), "{body:?}");
+        assert!(body.ends_with("line-099\n"), "{body:?}");
     }
 }
 
@@ -999,5 +1385,100 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+}
+
+#[cfg(test)]
+mod ziplogs_tests {
+    use super::{CRC32_TABLE, LogFile, MAX_LOG_BYTES, crc32, is_priority_log_name, select_logs};
+    use std::path::PathBuf;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    fn log(zip_name: &str, mtime_secs: u64, len: u64) -> LogFile {
+        LogFile {
+            zip_name: zip_name.to_owned(),
+            path: PathBuf::from(zip_name),
+            mtime: UNIX_EPOCH + Duration::from_secs(mtime_secs),
+            len,
+            priority: is_priority_log_name(zip_name),
+        }
+    }
+
+    fn names(kept: &[LogFile]) -> Vec<&str> {
+        kept.iter().map(|l| l.zip_name.as_str()).collect()
+    }
+
+    /// Logs are kept newest first.
+    #[test]
+    fn logs_are_selected_newest_first() {
+        let logs = vec![
+            log("logs/a.log", 10, 1),
+            log("logs/b.log", 30, 1),
+            log("logs/c.log", 20, 1),
+        ];
+        assert_eq!(names(&select_logs(logs, 10, u64::MAX)), ["logs/b.log", "logs/c.log", "logs/a.log"]);
+    }
+
+    /// play.log and crashes.log are kept before everything else and are never
+    /// dropped by the caps; the rest is dropped from the oldest when either
+    /// cap is reached.
+    #[test]
+    fn play_and_crashes_are_kept_first_and_the_caps_drop_the_oldest() {
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        let kept = select_logs(logs, 10, 130);
+        assert_eq!(names(&kept), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/old.log", 10, 60),
+            log("logs/new.log", 30, 60),
+            log("logs/mid.log", 20, 60),
+        ];
+        assert_eq!(names(&select_logs(logs, 2, u64::MAX)), ["logs/new.log", "logs/mid.log"]);
+
+        let logs = vec![
+            log("logs/other.log", 300, 100),
+            log("logs/play.log", 200, 100),
+            log("data/7952987A/crashes.log", 100, 100),
+        ];
+        let kept = select_logs(logs, 1, 50);
+        assert_eq!(names(&kept), ["logs/play.log", "data/7952987A/crashes.log"]);
+    }
+
+    /// A priority log larger than the whole byte cap is still kept (it is
+    /// read tail-bounded), and it does not consume the cap: the small
+    /// auxiliary log is selected too. Before, the oversized play.log added
+    /// its length to the cap and every auxiliary log was dropped.
+    #[test]
+    fn an_oversized_priority_log_does_not_crowd_out_auxiliary_logs() {
+        let logs = vec![
+            log("logs/play.log", 100, MAX_LOG_BYTES * 4),
+            log("logs/small.log", 50, 1024),
+        ];
+        let kept = select_logs(logs, 1, MAX_LOG_BYTES);
+        assert_eq!(names(&kept), ["logs/play.log", "logs/small.log"]);
+    }
+
+    /// The standard CRC-32 known answers, from the table and from bytes.
+    #[test]
+    fn crc32_matches_the_standard_known_answers() {
+        assert_eq!(crc32(b""), 0);
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b"hello"), 0x3610_A686);
+        assert_eq!(
+            crc32(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn the_crc_table_holds_the_standard_reflected_polynomial_entries() {
+        assert_eq!(CRC32_TABLE[0], 0);
+        assert_eq!(CRC32_TABLE[1], 0x7707_3096);
+        assert_eq!(CRC32_TABLE[2], 0xEE0E_612C);
+        assert_eq!(CRC32_TABLE[255], 0x2D02_EF8D);
     }
 }
