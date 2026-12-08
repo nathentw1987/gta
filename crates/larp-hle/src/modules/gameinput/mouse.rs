@@ -2532,13 +2532,29 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a
+    // controller never pops the OS cursor. Touching the mouse still takes
+    // over at once (raw input releases it; the next move or click drives).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
 }
 
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
     message == wm::WM_SETCURSOR && foreground && (lparam as u16) == wm::HTCLIENT as u16
+}
+
+/// Take a released capture back on `message`: the mouse moved, or — with
+/// the map closed — the pad is driving now (it closed the map, or took
+/// over after it), instead of leaving the cursor out until the mouse moves.
+#[cfg(windows)]
+fn should_retake_capture(message: u32, pad_driving: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT) || pad_driving
 }
 
 #[cfg(windows)]
@@ -2617,7 +2633,10 @@ pub fn handle_window_message(
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
         || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        // The pad closed the map (or took over after it): take the capture
+        // back on the next message instead of stranding the cursor out until
+        // the mouse moves. Mouse-only play retakes on mouse movement as before.
+        && should_retake_capture(message, !super::keyboard_driving())
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
@@ -3774,13 +3793,32 @@ mod tests {
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes the moves, the buttons (not an X
+        // button's up) and the wheel — but only physical mouse activity lets
+        // go of the capture, so a pad-opened map never pops the OS cursor.
+        // Touching the mouse still takes over at once.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        // Anything else (keys, paint, timers, focus) leaves a pad-driven map
+        // alone: no release, nothing forwarded.
+        for m in [wm::WM_KEYDOWN, wm::WM_PAINT, wm::WM_TIMER, wm::WM_SIZE, wm::WM_KILLFOCUS, wm::WM_XBUTTONUP] {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
+
+        // Taking the capture back: mouse movement retakes whatever is
+        // driving; otherwise only the pad retakes, so a pad-closed map (or
+        // menu) is not stranded with the cursor out until the mouse moves.
+        for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT] {
+            assert!(should_retake_capture(m, false), "mouse {m:#x}");
+            assert!(should_retake_capture(m, true), "mouse+pad {m:#x}");
+        }
+        for m in [wm::WM_KEYDOWN, wm::WM_PAINT, wm::WM_TIMER, wm::WM_SIZE] {
+            assert!(!should_retake_capture(m, false), "mouse idle {m:#x}");
+            assert!(should_retake_capture(m, true), "pad driving {m:#x}");
+        }
     }
 
     #[test]
