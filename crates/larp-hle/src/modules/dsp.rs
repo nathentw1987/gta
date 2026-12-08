@@ -41,13 +41,10 @@ const BLOCK_SIZE: usize = 1024;
 
 /// Whether the CPU convolution reverb is enabled. Read once so the audio
 /// command path does not query the process environment for every block.
+/// The shared switch words (`larp_core::switch`), on when unset: a value that
+/// is no switch word stays on, with the warning every switch gives.
 fn reverb_enabled_value(value: Option<&str>) -> bool {
-    !value.is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "0" | "off" | "false" | "no"
-        )
-    })
+    larp_core::switch::on_or_in("LARP_DSP_REVERB", value.map(std::ffi::OsStr::new), true)
 }
 
 fn reverb_enabled() -> bool {
@@ -329,6 +326,11 @@ mod tests {
         assert!(!reverb_enabled_value(Some("0")));
         assert!(!reverb_enabled_value(Some("off")));
         assert!(!reverb_enabled_value(Some(" false ")));
+        // The shared words: `no` and an empty value are off, as for every
+        // switch; a value that is no switch word stays on (with a warning).
+        assert!(!reverb_enabled_value(Some("NO")));
+        assert!(!reverb_enabled_value(Some("")));
+        assert!(reverb_enabled_value(Some("disabled")));
     }
 
     #[test]
