@@ -196,6 +196,21 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether mesh primitive exports strip the corner edge flags (bits 9, 19 and
+/// 29) from each 10-bit vertex index: enabled only when
+/// `LARP_MESH_EDGE_FLAGS` is `"1"`. Part of the translation, so the shader
+/// cache keys on it ([`crate::SWITCHES`]).
+pub fn mesh_edge_flags() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_mesh_edge_flags(std::env::var_os("LARP_MESH_EDGE_FLAGS").as_deref())
+    })
+}
+
+fn parse_mesh_edge_flags(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -924,8 +939,7 @@ fn widen_with(
 /// without it all ten bits are taken as the index, and a primitive with an edge flag set
 /// names a vertex past the declared count and is culled.
 fn corner_index_mask() -> u32 {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("LARP_MESH_EDGE_FLAGS").is_some_and(|v| v == "1")) {
+    if mesh_edge_flags() {
         0x1FF
     } else {
         0x3FF

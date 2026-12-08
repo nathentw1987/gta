@@ -1,18 +1,26 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
 //! cache folder, keyed by the container's content, by the translator
-//! that translated it (the BLAKE3 of its sources and settings, [`build`]),
+//! that translated it (the BLAKE3 of its sources and effective translation
+//! settings, [`build`] / [`build_digest`]),
 //! and by the rules by hash that apply to the container's program
 //! (`larp_shader::emit::rules_for`), so a changed translator never serves
 //! an old translation, one that did not change keeps its translations
-//! through a rebuild, and a rule by hash edited, added or removed translates
-//! again only the programs it applies to. Entries go through
-//! `larp-pipeline`'s content-addressed cache, which writes them
+//! through rebuilds and version-only releases, and a rule by hash edited,
+//! added or removed translates again only the programs it applies to. Entries
+//! go through `larp-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
+//!
+//! The build key excludes the crate version, canonicalizes translator
+//! switches (`larp_shader::SWITCHES`) through [`collect_extra_switches`], and
+//! omits off-by-default opt-in settings so adding a disabled switch or cutting
+//! a patch release never invalidates cached translations.
 //!
 //! The entry is our own encoding of [`HostShader`]: a field added to it
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -41,12 +49,158 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this translator: the BLAKE3 of its sources
-/// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
-/// end of the title's slots there, the clean-up passes, and every
-/// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
+const BUILD_KEY_DOMAIN: &[u8] = b"larp-shader-cache-build-v2";
+const SETTINGS_KEY_DOMAIN: &[u8] = b"larp-shader-cache-settings-v1";
+
+/// Canonical effective translation settings shared by [`build_digest`] and
+/// [`settings_digest`]: every setting that changes emitted [`HostShader`]s,
+/// without [`BuildKeyInputs::sources_digest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SettingsKeyInputs<'a> {
+    loop_limit: u32,
+    view_heap_limit: u32,
+    view_title_limit: u32,
+    host_uses_wave32: bool,
+    shader_opt: u32,
+    loop_report: bool,
+    mesh_edge_flags: bool,
+    extra_switches: &'a BTreeMap<&'a str, Vec<u8>>,
+}
+
+/// Canonical inputs to [`build_digest`]: the translator's source digest and
+/// the effective translation settings ([`SettingsKeyInputs`]) that change
+/// emitted [`HostShader`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BuildKeyInputs<'a> {
+    sources_digest: [u8; 32],
+    settings: SettingsKeyInputs<'a>,
+}
+
+fn hash_bytes(hash: &mut blake3::Hasher, bytes: &[u8]) {
+    hash.update(&(bytes.len() as u64).to_le_bytes());
+    hash.update(bytes);
+}
+
+fn hash_tagged(hash: &mut blake3::Hasher, domain: &[u8], key: &[u8], value: &[u8]) {
+    hash_bytes(hash, domain);
+    hash_bytes(hash, key);
+    hash_bytes(hash, value);
+}
+
+/// Length-prefixed BLAKE3 digest of `larp_shader::sources()` and this file
+/// (the cache entry encoding).
+fn sources_digest() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
+        hash_bytes(&mut hash, source.as_bytes());
+    }
+    *hash.finalize().as_bytes()
+}
+
+/// Canonicalizes `larp_shader::SWITCHES` from `lookup`:
+/// - `LARP_SHADER_LOOP_LIMIT`, `LARP_SHADER_OPT`, `LARP_LOOP_REPORT` and
+///   `LARP_MESH_EDGE_FLAGS` are represented by typed [`SettingsKeyInputs`]
+///   fields rather than raw strings.
+/// - Any other switch is omitted when unset (`None`), and otherwise included
+///   by name and raw bytes (including present-empty `Some("")`, since `!= "0"`
+///   switches treat an empty value as enabled).
+fn collect_extra_switches<'a>(
+    names: &[&'a str],
+    mut lookup: impl FnMut(&str) -> Option<OsString>,
+) -> BTreeMap<&'a str, Vec<u8>> {
+    let mut extra = BTreeMap::<&'a str, Vec<u8>>::new();
+    for &name in names {
+        match name {
+            "LARP_SHADER_LOOP_LIMIT"
+            | "LARP_SHADER_OPT"
+            | "LARP_LOOP_REPORT"
+            | "LARP_MESH_EDGE_FLAGS" => {}
+            _ => match lookup(name) {
+                Some(value) => {
+                    extra.insert(name, value.as_encoded_bytes().to_vec());
+                }
+                None => {
+                    extra.remove(name);
+                }
+            },
+        }
+    }
+    extra
+}
+
+fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
+    hash_bytes(hash, &settings.loop_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_heap_limit.to_le_bytes());
+    hash_bytes(hash, &settings.view_title_limit.to_le_bytes());
+    hash_bytes(hash, &[u8::from(settings.host_uses_wave32)]);
+    hash_bytes(hash, &settings.shader_opt.to_le_bytes());
+
+    if settings.loop_report {
+        hash_tagged(hash, b"opt", b"loop_report", &[1]);
+    }
+    if settings.mesh_edge_flags {
+        hash_tagged(hash, b"opt", b"mesh_edge_flags", &[1]);
+    }
+
+    for (&name, value) in settings.extra_switches {
+        hash_tagged(hash, b"switch", name.as_bytes(), value.as_slice());
+    }
+}
+
+fn settings_digest_from(settings: &SettingsKeyInputs<'_>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_bytes(&mut hash, SETTINGS_KEY_DOMAIN);
+    hash_settings(&mut hash, settings);
+    *hash.finalize().as_bytes()
+}
+
+/// Deterministic build key for [`BuildKeyInputs`], independent of the crate
+/// release version. Always-present settings use length-prefixed framing;
+/// non-default optional settings and set extra switches follow as
+/// length-prefixed `(domain, key, value)` records via [`hash_settings`].
+fn build_digest(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash_bytes(&mut hash, BUILD_KEY_DOMAIN);
+    hash_bytes(&mut hash, &inputs.sources_digest);
+    hash_settings(&mut hash, &inputs.settings);
+    *hash.finalize().as_bytes()
+}
+
+fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+    let loop_limit = larp_shader::emit::loop_limit();
+    // So are the view heap's null slot (it differs by host GPU) and the
+    // null slot that ends the title's slots there (it follows from the
+    // host's own regions, `descriptor/host.rs`): a translation cached
+    // with another clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
+    let extra_switches =
+        collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
+    let settings = SettingsKeyInputs {
+        loop_limit,
+        view_heap_limit: larp_shader::emit::view_heap_limit(),
+        view_title_limit: larp_shader::emit::view_title_limit(),
+        host_uses_wave32: larp_shader::emit::host_uses_wave32(),
+        shader_opt: larp_shader::emit::shader_opt(),
+        loop_report: larp_shader::emit::loop_report(),
+        mesh_edge_flags: larp_shader::emit::mesh_edge_flags(),
+        extra_switches: &extra_switches,
+    };
+    f(&settings)
+}
+
+/// Canonical digest of the current effective translation settings (without
+/// [`sources_digest`]), shared with [`crate::pipeline::manifest`].
+pub(crate) fn settings_digest() -> [u8; 32] {
+    with_current_settings(settings_digest_from)
+}
+
+/// What identifies this translator: [`build_digest`] over [`sources_digest`]
+/// (`larp_shader::sources` without the per-program rules by hash, which
+/// [`cached`] keys on separately, plus this file's entry encoding) and the
+/// effective translation settings (loop limit, host and title view-heap null
+/// slots, host wave32 mode, clean-up passes, loop reporting, mesh edge
+/// flags, and any set extra switch in `larp_shader::SWITCHES`), without
+/// coupling to the crate release version.
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
@@ -57,37 +211,13 @@ fn build() -> &'static [u8; 32] {
                 "LARP_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        let mut hash = blake3::Hasher::new();
-        for source in larp_shader::sources().iter().copied().chain([include_str!("shader_cache.rs")]) {
-            hash.update(&(source.len() as u64).to_le_bytes());
-            hash.update(source.as_bytes());
-        }
-        hash.update(env!("CARGO_PKG_VERSION").as_bytes());
-        hash.update(&limit.to_le_bytes());
-        // So are the view heap's null slot (it differs by host GPU) and the
-        // null slot that ends the title's slots there (it follows from the
-        // host's own regions, `descriptor/host.rs`): a translation cached
-        // with another clamp must not be served.
-        crate::descriptor::host::probe_view_limit();
-        hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-        hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-        // And whether the host runs waves of 32 (wave64 programs are made
-        // for them then): known once the host is made, as it is now.
-        hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-        // So are the switches a translation reads: without them here a
-        // run with a translator switch set is served the translations an
-        // earlier run of the same executable cached with the switch unset.
-        for name in larp_shader::SWITCHES {
-            hash.update(name.as_bytes());
-            hash.update(b"=");
-            if let Some(value) = std::env::var_os(name) {
-                hash.update(value.as_encoded_bytes());
-            }
-            hash.update(&[0]);
-        }
-        // And which clean-up passes ran over the translated code.
-        hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        *hash.finalize().as_bytes()
+        let sources_digest = sources_digest();
+        with_current_settings(|settings| {
+            build_digest(&BuildKeyInputs {
+                sources_digest,
+                settings: *settings,
+            })
+        })
     })
 }
 
@@ -419,47 +549,4 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 }
 
 #[cfg(test)]
-#[path = "../../larp-shader/tests/page_boundaries/dispatch.rs"]
-mod page_boundary;
-
-#[cfg(test)]
-#[test]
-#[ignore = "requires D3D12 with shader model 6.6"]
-fn page_boundary_shader_cache_replays_dispatch() {
-    use larp_shader::emit::{self, host::Host};
-
-    let host = Host::new().expect("D3D12 host");
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let dir = std::env::temp_dir().join(format!("larp-shader-boundary-{}-{unique}", std::process::id()));
-    let cache = Cache::open(&dir).expect("create empty shader cache");
-    let lookup = |cache: &Cache, container: &[u8], translate: fn(&[u8]) -> Result<HostShader, String>| {
-        let build = build();
-        cached(
-            cache,
-            "shader.dxil",
-            build,
-            emit::host_uses_wave32(),
-            emit::differs_by_diagnostics(container),
-            &emit::rules_for(container),
-            container,
-            translate,
-        )
-        .expect("load shader translation")
-    };
-
-    let before = counts();
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |bytes| emit::translate(bytes).map_err(|e| e.to_string()))
-    });
-    assert_eq!(counts(), (before.0, before.1 + 1), "cold dispatch must translate");
-
-    let cache = Cache::open(&dir).expect("reopen populated shader cache");
-    page_boundary::resident_boundary_load(&host, |container| {
-        lookup(&cache, container, |_| panic!("disk cache did not serve the translation"))
-    });
-    assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
-    std::fs::remove_dir_all(dir).expect("remove test shader cache");
-}
+mod tests;

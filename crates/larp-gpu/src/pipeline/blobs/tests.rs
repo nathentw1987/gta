@@ -519,3 +519,248 @@ fn in_play_splits_creations_from_their_blob_and_compiled() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     assert_eq!(in_play_counts(), (from_blob, compiled));
 }
+
+fn request_named(driver: &Driver, store: &Store, pso_name: &str, own: &[u8], warmup: bool) -> bool {
+    let (result, skipped) = unless_on_disk(warmup, || {
+        pipeline_in(
+            Some(store),
+            pso_name,
+            "graphics",
+            |cached| {
+                let mut calls = driver.0.borrow_mut();
+                match cached {
+                    Some(cached) if cached == own => calls.push(Call::Accepted(cached.to_vec())),
+                    Some(cached) => {
+                        calls.push(Call::Rejected(cached.to_vec()));
+                        return Err(E_INVALIDARG.into());
+                    }
+                    None => calls.push(Call::Compiled),
+                }
+                Ok(Arc::<[u8]>::from(own))
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    if skipped {
+        assert_eq!(result.unwrap_err().code(), E_ABORT);
+    } else {
+        assert_eq!(&*result.unwrap(), own);
+    }
+    skipped
+}
+
+fn await_persistence_of(store: &Store, pso_name: &str, blob: &[u8]) {
+    let path = path_of(store.entries.as_deref().unwrap(), pso_name);
+    let began = Instant::now();
+    while !store.pending.lock().unwrap().is_empty() {
+        assert!(
+            began.elapsed() < HANG_GUARD,
+            "the writer still had {path:?} after {HANG_GUARD:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let bytes = [header(blob).as_slice(), blob].concat();
+    assert!(
+        fs::read(&path).is_ok_and(|actual| actual == bytes),
+        "entry did not reach disk: {path:?}"
+    );
+}
+
+fn assert_valid_32_hex(blob_name: &str) {
+    assert_eq!(blob_name.len(), 32, "expected 32-hex blob name: {blob_name}");
+    assert!(
+        blob_name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "expected lowercase ASCII hex blob name: {blob_name}"
+    );
+}
+
+#[test]
+fn dxil_content_addressed_pso_blobs_survive_unchanged_retranslation() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+
+    let root = b"graphics-root-sig-v1";
+    let state = "rtv0=R8G8B8A8_UNORM;dsv=D32_FLOAT;blend=opaque";
+    let dxil_shared = b"DXBC-vs-shared-v1";
+    let dxil_ps_a = b"DXBC-ps-a-v1";
+    let dxil_ps_b_v1 = b"DXBC-ps-b-v1";
+    let dxil_ps_b_v2 = b"DXBC-ps-b-v2-targeted-fix";
+
+    let blob_pso_a = b"driver-pso-blob-A";
+    let blob_pso_b_v1 = b"driver-pso-blob-B-v1";
+    let blob_pso_b_v2 = b"driver-pso-blob-B-v2";
+
+    let name_a = name(
+        "graphics",
+        root,
+        &[dxil_shared.as_slice(), dxil_ps_a.as_slice()],
+        state,
+    );
+    let name_b_v1 = name(
+        "graphics",
+        root,
+        &[dxil_shared.as_slice(), dxil_ps_b_v1.as_slice()],
+        state,
+    );
+    let name_b_v2 = name(
+        "graphics",
+        root,
+        &[dxil_shared.as_slice(), dxil_ps_b_v2.as_slice()],
+        state,
+    );
+    for pso_name in [&name_a, &name_b_v1, &name_b_v2] {
+        assert_valid_32_hex(pso_name);
+    }
+    assert_ne!(name_a, name_b_v1);
+    assert_ne!(name_b_v2, name_b_v1);
+    assert_ne!(name_b_v2, name_a);
+
+    let first_run = disk(&scratch.0, A);
+    assert!(!request_named(&driver, &first_run, &name_a, blob_pso_a, false));
+    driver.assert_calls(&[Call::Compiled]);
+    assert!(!request_named(
+        &driver,
+        &first_run,
+        &name_b_v1,
+        blob_pso_b_v1,
+        false
+    ));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence_of(&first_run, &name_a, blob_pso_a);
+    await_persistence_of(&first_run, &name_b_v1, blob_pso_b_v1);
+    drop(first_run);
+
+    // After a targeted 1-shader translator fix that changes only `dxil_ps_b`,
+    // reopening the on-disk store keeps pipeline A warm while invalidating B.
+    let second_run = disk(&scratch.0, A);
+    assert!(
+        second_run.on_disk(&name_a),
+        "unchanged DXIL pipeline A must stay warm on disk"
+    );
+    assert!(
+        !second_run.on_disk(&name_b_v2),
+        "changed DXIL pipeline B must miss on disk"
+    );
+
+    // Pipeline A skips warmup and loads directly from its existing on-disk blob.
+    assert!(request_named(&driver, &second_run, &name_a, blob_pso_a, true));
+    driver.assert_calls(&[]);
+    assert!(!request_named(
+        &driver,
+        &second_run,
+        &name_a,
+        blob_pso_a,
+        false
+    ));
+    driver.assert_calls(&[Call::Accepted(blob_pso_a)]);
+
+    // Pipeline B misses disk, compiles afresh, and persists under its new name.
+    assert!(!request_named(
+        &driver,
+        &second_run,
+        &name_b_v2,
+        blob_pso_b_v2,
+        true
+    ));
+    driver.assert_calls(&[Call::Compiled]);
+    await_persistence_of(&second_run, &name_b_v2, blob_pso_b_v2);
+}
+
+#[test]
+fn pso_blob_name_distinguishes_kind_root_dxil_boundaries_and_state() {
+    let cases = [
+        (
+            "baseline graphics",
+            name("graphics", b"root-0", &[b"vs-code", b"ps-code"], "state-0"),
+        ),
+        (
+            "kind compute",
+            name("compute", b"root-0", &[b"vs-code", b"ps-code"], "state-0"),
+        ),
+        (
+            "kind mesh",
+            name("mesh", b"root-0", &[b"vs-code", b"ps-code"], "state-0"),
+        ),
+        (
+            "root modified",
+            name("graphics", b"root-1", &[b"vs-code", b"ps-code"], "state-0"),
+        ),
+        (
+            "root trailing nul",
+            name("graphics", b"root-0\0", &[b"vs-code", b"ps-code"], "state-0"),
+        ),
+        (
+            "stage 0 modified",
+            name("graphics", b"root-0", &[b"vs-codf", b"ps-code"], "state-0"),
+        ),
+        (
+            "stage 1 modified",
+            name("graphics", b"root-0", &[b"vs-code", b"ps-codf"], "state-0"),
+        ),
+        (
+            "stages swapped",
+            name("graphics", b"root-0", &[b"ps-code", b"vs-code"], "state-0"),
+        ),
+        (
+            "single stage",
+            name("graphics", b"root-0", &[b"vs-code"], "state-0"),
+        ),
+        (
+            "three stages",
+            name(
+                "graphics",
+                b"root-0",
+                &[b"vs-code", b"gs-code", b"ps-code"],
+                "state-0",
+            ),
+        ),
+        (
+            "stage boundary [ab, c]",
+            name("graphics", b"root-0", &[b"ab", b"c"], "state-0"),
+        ),
+        (
+            "stage boundary [a, bc]",
+            name("graphics", b"root-0", &[b"a", b"bc"], "state-0"),
+        ),
+        (
+            "stage boundary [abc]",
+            name("graphics", b"root-0", &[b"abc"], "state-0"),
+        ),
+        (
+            "stage boundary with empty middle [ab, '', c]",
+            name("graphics", b"root-0", &[b"ab", b"", b"c"], "state-0"),
+        ),
+        (
+            "root/code boundary [ab] + [c]",
+            name("graphics", b"ab", &[b"c"], "state-0"),
+        ),
+        (
+            "root/code boundary [a] + [bc]",
+            name("graphics", b"a", &[b"bc"], "state-0"),
+        ),
+        (
+            "code/state boundary [ab] + 'c'",
+            name("graphics", b"root-0", &[b"ab"], "c"),
+        ),
+        (
+            "code/state boundary [a] + 'bc'",
+            name("graphics", b"root-0", &[b"a"], "bc"),
+        ),
+        (
+            "state modified",
+            name("graphics", b"root-0", &[b"vs-code", b"ps-code"], "state-1"),
+        ),
+    ];
+
+    for (i, (label_a, name_a)) in cases.iter().enumerate() {
+        assert_valid_32_hex(name_a);
+        for (label_b, name_b) in &cases[i + 1..] {
+            assert_ne!(
+                name_a, name_b,
+                "expected distinct PSO blob names for `{label_a}` and `{label_b}`"
+            );
+        }
+    }
+}
