@@ -41,6 +41,10 @@ pub enum Target {
     Sharpening,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
+    /// RenoDX HDR tonemapper mode (`larp_gpu::renodx`): 0 off, 1 RenoDRT.
+    RenoDx,
+    RenoDxPeak,
+    RenoDxPaperWhite,
     HudPlacement,
     HudScale,
     /// The pictures frame generation makes to each of the title's frames
@@ -77,6 +81,9 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
+            Target::RenoDx => Some("off"),
+            Target::RenoDxPeak => Some("auto"),
+            Target::RenoDxPaperWhite => Some("auto"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
@@ -101,6 +108,9 @@ impl Target {
             | Target::HudPlacement
             | Target::HudScale
             | Target::Exposure
+            | Target::RenoDx
+            | Target::RenoDxPeak
+            | Target::RenoDxPaperWhite
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
@@ -399,6 +409,73 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "renodx",
+        page: Page::Picture,
+        label: "RenoDX HDR",
+        about: "RenoDRT HDR tone mapper on HDR10 displays.",
+        target: Target::RenoDx,
+        choices: &[
+            c("off", 0.0),
+            c("renodrt", 1.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "renodx_peak",
+        page: Page::Picture,
+        label: "RenoDX Peak",
+        about: "RenoDX peak display brightness in nits (auto uses display peak).",
+        target: Target::RenoDxPeak,
+        choices: &[
+            c("auto", 0.0),
+            c("400", 400.0),
+            c("420", 420.0),
+            c("450", 450.0),
+            c("500", 500.0),
+            c("550", 550.0),
+            c("600", 600.0),
+            c("650", 650.0),
+            c("700", 700.0),
+            c("750", 750.0),
+            c("800", 800.0),
+            c("900", 900.0),
+            c("1000", 1000.0),
+            c("1100", 1100.0),
+            c("1200", 1200.0),
+            c("1300", 1300.0),
+            c("1400", 1400.0),
+            c("1500", 1500.0),
+            c("1600", 1600.0),
+            c("1700", 1700.0),
+            c("1800", 1800.0),
+            c("1900", 1900.0),
+            c("2000", 2000.0),
+            c("4000", 4000.0),
+        ],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "renodx_paper_white",
+        page: Page::Picture,
+        label: "RenoDX Paper White",
+        about: "RenoDX diffuse white reference level in nits (auto uses HDR paper white).",
+        target: Target::RenoDxPaperWhite,
+        choices: &[
+            c("auto", 0.0),
+            c("100", 100.0),
+            c("150", 150.0),
+            c("203", 203.0),
+            c("250", 250.0),
+            c("300", 300.0),
+            c("400", 400.0),
+            c("500", 500.0),
+        ],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "frame_generation",

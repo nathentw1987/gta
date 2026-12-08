@@ -4258,6 +4258,13 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::renodx::is_active()
+            && let Some(role) = p.stages.first().and_then(|s| s.shader.renodx)
+            && ![x, y, z].contains(&0)
+            && self.renodx_dispatch(list, p, [x, y, z], role)
+        {
+            self.after_foreign(list);
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5094,6 +5101,120 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    fn probe_view_words(
+        &self,
+        compute: bool,
+        slot: u8,
+        table_offset_dwords: u32,
+        byte_offset: u64,
+        count: usize,
+    ) -> Vec<u32> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return Vec::new();
+        };
+        let Some(view) = crate::descriptor::view(table + u64::from(table_offset_dwords) * 4) else {
+            return Vec::new();
+        };
+        let want = (count * 4) as u64;
+        let addr = match view {
+            View::Constant(addr, size) => {
+                if byte_offset + want > u64::from(size) {
+                    return Vec::new();
+                }
+                addr
+            }
+            View::Placed(_, _, desc) => u64::from(desc[10]) | (u64::from(desc[11]) << 32),
+            _ => match crate::descriptor::host::buffer_range(&view) {
+                Some((addr, size)) if byte_offset + want <= size => addr,
+                _ => return Vec::new(),
+            },
+        };
+        let mut bytes = vec![0u8; count * 4];
+        if !crate::host::read_into((addr + byte_offset) as *const u8, &mut bytes) {
+            return Vec::new();
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    fn resolve_table_resource(
+        &self,
+        compute: bool,
+        slot: u8,
+        offset_dwords: u32,
+    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC)> {
+        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
+            return None;
+        };
+        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
+        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, ..) => r,
+            _ => return None,
+        };
+        let host_res = crate::resource::host_resource(resource as This)?;
+        // SAFETY: live D3D12 resource.
+        let desc = unsafe { host_res.GetDesc() };
+        Some((resource, host_res.clone(), desc))
+    }
+
+    fn renodx_dispatch(
+        &self,
+        list: &HostList,
+        p: &HostPipeline,
+        dispatch: [u32; 3],
+        role: crate::renodx::Role,
+    ) -> bool {
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let find_3d_uav = || {
+            self.resolve_table_resource(true, 1, 8)
+                .filter(|(_, _, d)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                .or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table)
+                        .filter_map(|u| {
+                            self.resolve_table_resource(true, u.slot, u.table_offset_dwords)
+                        })
+                        .find(|(_, _, d)| d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+                })
+        };
+        match role {
+            crate::renodx::Role::BakeAcesLut => {
+                let Some((title_res, host_res, _)) = find_3d_uav() else {
+                    return false;
+                };
+                let cbv0: Vec<f32> = self
+                    .probe_view_words(true, 1, 0, 0, 8)
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect();
+                let cbv1: Vec<f32> = self
+                    .probe_view_words(true, 1, 16, 0, 8)
+                    .into_iter()
+                    .map(f32::from_bits)
+                    .collect();
+                let s28_probe = self
+                    .probe_view_words(true, 1, 0, 0x114, 1)
+                    .first()
+                    .copied()
+                    .map(f32::from_bits);
+                let probe = crate::renodx::BakeProbe {
+                    dispatch,
+                    cbv0_floats: &cbv0,
+                    cbv1_floats: &cbv1,
+                    s28_probe,
+                };
+                crate::renodx::after_bake_lut(list, title_res as This, &host_res, &probe)
+            }
+            crate::renodx::Role::BlitHdrAces => false,
         }
     }
 
@@ -6440,20 +6561,31 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let recorded =
                 self.record_before(list, false, || format!("draw {count}x{instances} from {from} instance {first_instance}"));
-            let hud = self.hud_viewport();
-            let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
-            if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
-            if let Some(viewport) = frontend {
-                viewports(list, &[viewport]);
+            if crate::renodx::needs_lut_sync()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && p.stages
+                    .iter()
+                    .any(|s| s.shader.renodx == Some(crate::renodx::Role::BlitHdrAces))
+                && crate::renodx::sync_lut(list)
+            {
+                self.after_foreign(list);
             }
-            // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
-            if hud.is_some() { scissors(list, &self.scissors); }
-            if frontend.is_some() {
-                viewports(list, &self.viewports);
+            {
+                let hud = self.hud_viewport();
+                let frontend = hud.or_else(|| if count == 3 && instances == 1 { self.native_frontend_viewport() } else { None });
+                if let Some(viewport) = hud { self.set_hud_scissors(list, viewport); }
+                if let Some(viewport) = frontend {
+                    viewports(list, &[viewport]);
+                }
+                // SAFETY: an open list with everything set.
+                unsafe {
+                    list.list
+                        .DrawInstanced(count, instances, from, first_instance)
+                };
+                if hud.is_some() { scissors(list, &self.scissors); }
+                if frontend.is_some() {
+                    viewports(list, &self.viewports);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::after(list, recorded);

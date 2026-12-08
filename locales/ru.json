@@ -1,7 +1,12 @@
 {
   "tag": "ru",
   "name": "Русский",
-  "aliases": ["ru-RU", "ru-BY", "ru-KZ", "ru-UA"],
+  "aliases": [
+    "ru-RU",
+    "ru-BY",
+    "ru-KZ",
+    "ru-UA"
+  ],
   "messages": {
     "advisor.nv_heap_fix": "[советник] Исправьте 1 раз в PowerShell от администратора: larp.exe nv-profile --mb 2048",
     "advisor.nv_heap_warn": "[советник] Shader heap NVIDIA стоит на 512 МиБ по умолчанию (может вызвать вылет 0x887A0005 Device Lost).",
@@ -331,6 +336,12 @@
     "setting.reflection_quality.label": "Качество отражений",
     "setting.reflex.about": "Драйвер начинает тик кадра максимально поздно, снижая задержку ввода. Boost дополнительно держит максимальные частоты GPU. Только NVIDIA.",
     "setting.reflex.label": "NVIDIA Reflex",
+    "setting.renodx.about": "Тональная компрессия HDR RenoDRT на дисплеях HDR10.",
+    "setting.renodx.label": "RenoDX HDR",
+    "setting.renodx_paper_white.about": "Эталонный уровень диффузного белого RenoDX в нитах (авто использует уровень белого HDR).",
+    "setting.renodx_paper_white.label": "Белый цвет бумаги RenoDX",
+    "setting.renodx_peak.about": "Пиковая яркость дисплея для RenoDX в нитах (авто использует пик дисплея).",
+    "setting.renodx_peak.label": "Пиковая яркость RenoDX",
     "setting.resolution.about": "Выходное разрешение: размер окна, буферов вывода и рендер-таргетов (размер рендера считается от него).",
     "setting.resolution.label": "Разрешение",
     "setting.rt_directional_shadows.about": "Трассированные тени от солнца.",

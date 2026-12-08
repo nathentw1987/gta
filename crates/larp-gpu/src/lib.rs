@@ -129,6 +129,7 @@ mod tdr;
 mod texture;
 mod titleviews;
 pub mod planes;
+pub mod renodx;
 mod stall;
 pub mod streamed;
 pub mod tablefill;
