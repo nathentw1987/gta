@@ -160,6 +160,8 @@
         "look.start.panel_small_detail.label": "影格時間和 1% 低影格",
         "look.start.perf_overlay.about": "啟動時效能面板的大小。遊戲中按 F9 在小、中、大和關閉之間切換。",
         "look.start.perf_overlay.label": "啟動時的效能面板 (F9)",
+        "look.start.prompt_icons.about": "鍵盤與滑鼠提示的繪製方式：經典（系統字型的白色按鍵）或 HUD 風格。",
+        "look.start.prompt_icons.label": "按鍵提示圖示",
         "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",
         "look.start.prompts.label": "按鈕圖示",
         "look.start.sensitivity.about": "滑鼠移動時鏡頭轉動的幅度（預設 1）。",

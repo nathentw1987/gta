@@ -158,6 +158,8 @@
         "look.start.panel_small_detail.label": "Frame time and 1% low",
         "look.start.perf_overlay.about": "The size the performance panel shows at from the start. F9 goes through small, medium, large and off while playing.",
         "look.start.perf_overlay.label": "Performance panel at start (F9)",
+        "look.start.prompt_icons.about": "The pictures keyboard and mouse prompts are drawn with: Classic (a white key cap lettered in the system font) or HUD style.",
+        "look.start.prompt_icons.label": "Key prompt icons",
         "look.start.prompts.about": "Which buttons the game shows: chosen by the controller connected (auto), Xbox, PlayStation or keyboard keys.",
         "look.start.prompts.label": "Button icons",
         "look.start.sensitivity.about": "How far the camera turns for the mouse’s movement (1 is the layer’s default).",

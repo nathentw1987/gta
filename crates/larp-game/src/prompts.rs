@@ -3,12 +3,14 @@
 //!
 //! The title draws a control's prompt as an icon of one UI movie, picked by
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
-//! redraws that movie: each icon becomes the key that the keyboard's stand-in
-//! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
-//! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! redraws that movie: each icon becomes the key bound to the icon's control
+//! ([`use_bound_keys`], else the keyboard's stand-in gamepad), drawn from the
+//! icon set chosen at the start ([`use_icon_set`]) or as a white cap lettered
+//! in the host's font. [`playstation`] redraws the letters of the buttons as
+//! a PlayStation pad's symbols. [`hook`] hands the redrawn movie to the
+//! title. The movie is recognised by its structure, and nothing of it is kept
+//! here. Prompts do not follow rebinding or a device change, and the title's
+//! animated prompts keep their own pictures.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -21,11 +23,15 @@ use larp_formats::gfx::{
     self, Change, Contour, Depth, Edge, Movie, Placement, Point, ShapeBody, Sprite,
 };
 
+use icons::{Drawing, IconSet};
+
 #[cfg(windows)]
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod icons;
 mod playstation;
+mod svg;
 
 /// What the icon movie's button pictures become.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,7 +54,7 @@ impl Style {
         glyph: &dyn Fn(char) -> Option<Glyph>,
     ) -> Result<Vec<u8>, Refusal> {
         match self {
-            Self::KeyCaps => key_caps(movie, glyph),
+            Self::KeyCaps => key_caps(movie, glyph, BOUND_KEYS.get().map(Vec::as_slice), icon_set()),
             Self::PlayStation => playstation::playstation(movie, glyph),
         }
     }
@@ -166,10 +172,10 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
-/// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
+/// What a key cap lettered in the host's font shows for a virtual key;
+/// `None` for a key without one. Mouse buttons (virtual keys 1, 2, 4, 5 and
+/// 6), the modifiers and punctuation are there for the mouse and keyboard
+/// bindings ([`use_bound_keys`]); the stand-in pad binds none of them.
 fn key_label(virtual_key: u8) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
@@ -210,18 +216,135 @@ fn key_label(virtual_key: u8) -> Option<&'static str> {
         0x79 => "F10",
         0x7A => "F11",
         0x7B => "F12",
+        0xBA => ";",
+        0xBB => "=",
+        0xBC => ",",
+        0xBD => "-",
+        0xBE => ".",
+        0xBF => "/",
+        0xC0 => "`",
+        0xDB => "[",
+        0xDC => "\\",
+        0xDD => "]",
+        0xDE => "'",
         b'0'..=b'9' => {
             let at = usize::from(virtual_key - b'0');
             DIGITS.get(at..=at)?
         }
         b'A'..=b'Z' => {
-            // As the player's keyboard prints it ([`use_printed_letters`]).
-            let letter = PRINTED.get().map_or(virtual_key, |p| p[usize::from(virtual_key - b'A')]);
-            let at = usize::from(letter.wrapping_sub(b'A'));
+            let at = usize::from(printed(virtual_key).wrapping_sub(b'A'));
             LETTERS.get(at..=at)?
         }
         _ => return None,
     })
+}
+
+/// The letter key `virtual_key` as the player's keyboard prints it
+/// ([`use_printed_letters`]).
+fn printed(virtual_key: u8) -> u8 {
+    PRINTED
+        .get()
+        .and_then(|printed| printed.get(usize::from(virtual_key.wrapping_sub(b'A'))))
+        .copied()
+        .unwrap_or(virtual_key)
+}
+
+/// The icon set's file (without `.svg`) that draws `virtual_key` alone; the
+/// folder contract lists the names (`assets/prompts/README.md`).
+fn key_file(virtual_key: u8) -> Option<String> {
+    let file = match virtual_key {
+        0x01 => "mouse_left",
+        0x02 => "mouse_right",
+        0x04 => "mouse_middle",
+        0x05 => "mouse_4",
+        0x06 => "mouse_5",
+        VK_BACK => "key_backspace",
+        VK_RETURN => "key_enter",
+        VK_LEFT => "key_left",
+        VK_UP => "key_up",
+        VK_RIGHT => "key_right",
+        VK_DOWN => "key_down",
+        0xBA => "key_semicolon",
+        0xBB => "key_equal",
+        0xBC => "key_comma",
+        0xBD => "key_minus",
+        0xBE => "key_period",
+        0xBF => "key_slash",
+        0xC0 => "key_grave",
+        0xDB => "key_bracketleft",
+        0xDC => "key_backslash",
+        0xDD => "key_bracketright",
+        0xDE => "key_apostrophe",
+        // The rest are named as they are lettered: `key_a`, `key_f1`, `key_pgup`.
+        _ => return Some(format!("key_{}", key_label(virtual_key)?.to_ascii_lowercase())),
+    };
+    Some(file.to_owned())
+}
+
+/// Which way a direction control points, as an index of up, down, left
+/// and right.
+fn way(control: PadControl) -> Option<usize> {
+    use PadControl as C;
+    Some(match control {
+        C::Up | C::LeftStickUp | C::RightStickUp => 0,
+        C::Down | C::LeftStickDown | C::RightStickDown => 1,
+        C::Left | C::LeftStickLeft | C::RightStickLeft => 2,
+        C::Right | C::LeftStickRight | C::RightStickRight => 3,
+        _ => return None,
+    })
+}
+
+/// The file of an icon of several directions drawn as one picture: W, A, S
+/// and D or the arrows for all four, or a file for a pair (`combo_ad`,
+/// `combo_updown`).
+fn combo_file(controls: &[PadControl], keys: &[u8]) -> Option<String> {
+    let mut ways = [None; 4];
+    for (&control, &key) in controls.iter().zip(keys) {
+        *ways.get_mut(way(control)?)? = Some(key);
+    }
+    let letter = |virtual_key: u8| {
+        virtual_key.is_ascii_uppercase().then(|| char::from(printed(virtual_key)).to_ascii_lowercase())
+    };
+    let arrows = [VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT];
+    let file = match ways {
+        [Some(up), Some(down), Some(left), Some(right)] => {
+            if [up, down, left, right] == arrows {
+                "combo_arrows"
+            } else if [up, down, left, right].map(letter) == [Some('w'), Some('s'), Some('a'), Some('d')] {
+                "combo_wasd"
+            } else {
+                return None;
+            }
+        }
+        [Some(first), Some(second), None, None] | [None, None, Some(first), Some(second)] => {
+            match [first, second] {
+                pair if pair == [arrows[0], arrows[1]] => "combo_updown",
+                pair if pair == [arrows[2], arrows[3]] => "combo_leftright",
+                _ => return Some(format!("combo_{}{}", letter(first)?, letter(second)?)),
+            }
+        }
+        _ => return None,
+    };
+    Some(file.to_owned())
+}
+
+/// The file of the mouse moving, for the right stick's directions: the
+/// mouse turns the camera.
+fn mouse_move_file(controls: &[PadControl]) -> Option<&'static str> {
+    use PadControl as C;
+    let mut ways = [false; 4];
+    for &control in controls {
+        if !matches!(control, C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight) {
+            return None;
+        }
+        ways[way(control)?] = true;
+    }
+    match ways {
+        [true, true, true, true] => Some("mouse_move"),
+        [_, _, false, false] => Some("mouse_move_v"),
+        [false, false, _, _] => Some("mouse_move_h"),
+        _ => None,
+    }
 }
 
 /// The letter the player's keyboard prints where the US layout has each of A to Z, for
@@ -242,33 +365,77 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// keeps its gamepad picture; with an icon set, the right stick's
+/// directions without keys show the mouse moving.
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
-fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+/// The icon set the key caps are drawn from, chosen once ([`use_icon_set`]);
+/// `None` inside: classic.
+static ICON_SET: OnceLock<Option<IconSet>> = OnceLock::new();
+
+/// Chooses the icon set the key caps are drawn from: `asked` is
+/// `LARP_PROMPT_ICONS`, a set's name or `classic`; unset, empty or an
+/// unknown name (which is warned of) is classic. Returns the
+/// set's name, `None` for classic. The first call chooses; later ones
+/// return that choice.
+pub fn use_icon_set(asked: Option<&str>) -> Option<&'static str> {
+    ICON_SET
+        .get_or_init(|| icons::read_chosen(asked))
+        .as_ref()
+        .map(|set| set.name)
 }
 
-/// [`input_labels`] with the bound keys given: with them, a control shows
-/// the first of its keys that has a label; without, the stand-in pad's key.
-fn labels_for(
+#[cfg_attr(not(windows), expect(dead_code, reason = "only the Windows hook draws key caps"))]
+fn icon_set() -> Option<&'static IconSet> {
+    ICON_SET.get().and_then(Option::as_ref)
+}
+
+/// What one icon shows.
+#[derive(Debug)]
+enum Picture<'a> {
+    /// A file of the icon set.
+    Drawn(&'a Drawing),
+    /// A white cap lettered with these labels in the host's font.
+    Lettered(Vec<&'static str>),
+}
+
+/// What the icon of `controls` shows with the keys `bound` (`None`: the
+/// stand-in pad's): each control's first key that has a label, drawn from
+/// `set`'s file for that key or combination when it has one, else lettered.
+/// `None` when a control has no such key and no file stands in for it.
+fn picture<'a>(
     bound: Option<&[(PadControl, Vec<u8>)]>,
+    set: Option<&'a IconSet>,
     controls: &[PadControl],
-) -> Option<Vec<&'static str>> {
-    controls
+) -> Option<Picture<'a>> {
+    let keys: Option<Vec<u8>> = controls
         .iter()
         .map(|&control| match bound {
             Some(bound) => bound
                 .iter()
                 .filter(|(bound_to, _)| *bound_to == control)
                 .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+                .copied()
+                .find(|&key| key_label(key).is_some()),
+            None => Some(fallback_key(control)),
         })
-        .collect()
+        .collect();
+    let Some(keys) = keys else {
+        return set?.drawing(mouse_move_file(controls)?).map(Picture::Drawn);
+    };
+    let file = match keys.as_slice() {
+        [key] => key_file(*key),
+        _ => combo_file(controls, &keys),
+    };
+    if let Some(drawing) = set.zip(file).and_then(|(set, file)| set.drawing(&file)) {
+        return Some(Picture::Drawn(drawing));
+    }
+    keys.into_iter()
+        .map(key_label)
+        .collect::<Option<_>>()
+        .map(Picture::Lettered)
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -492,8 +659,9 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
     Ok(Icons { movie, icons })
 }
 
-/// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// `movie` with each known icon drawn as the key `keys` binds to its
+/// controls (`None`: the stand-in pad's), from `set`'s file for it or as a
+/// key cap labelled with `glyph`'s outlines.
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -501,16 +669,25 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 pub(crate) fn key_caps(
     movie: &[u8],
     glyph: &dyn Fn(char) -> Option<Glyph>,
+    keys: Option<&[(PadControl, Vec<u8>)]>,
+    set: Option<&IconSet>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
+    let pictures: Vec<(&[u16], Picture)> = icons
+        .iter()
+        .filter_map(|(number, shapes)| Some((shapes.as_slice(), picture(keys, set, controls(*number)?)?)))
+        .collect();
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
-    for character in icons
+    for character in pictures
         .iter()
-        .filter_map(|&(number, _)| input_labels(controls(number)?))
+        .filter_map(|(_, picture)| match picture {
+            Picture::Lettered(labels) => Some(labels),
+            Picture::Drawn(_) => None,
+        })
         .flatten()
-        .flat_map(str::chars)
+        .flat_map(|label| label.chars())
     {
         if asked.insert(character)
             && let Some(found) = glyph(character)
@@ -519,23 +696,31 @@ pub(crate) fn key_caps(
         }
     }
     let mut bodies: Vec<ShapeBody> = Vec::new();
-    for (number, shapes) in &icons {
-        // The back shape becomes the cap, the next one the label, and any
-        // further ones nothing.
-        let [back, front, rest @ ..] = shapes.as_slice() else {
+    for (shapes, picture) in &pictures {
+        // The back shape becomes the cap or the file's back, the next one
+        // the label or the file's front, and any further ones nothing.
+        let [back, front, rest @ ..] = *shapes else {
             continue;
         };
-        let Some(keys) = controls(*number).and_then(input_labels) else {
-            continue;
+        let (back, front) = match picture {
+            Picture::Drawn(drawing) => {
+                let layer = |shape, layer: &icons::Layer| gfx::shape(shape, layer.rgba, &layer.contours);
+                let (Some(back), Some(front)) = (layer(*back, &drawing.back), layer(*front, &drawing.front)) else {
+                    continue;
+                };
+                (back, front)
+            }
+            Picture::Lettered(labels) => {
+                let Some(label) = label(labels, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label)) else {
+                    continue;
+                };
+                // Fill style 0, as the title's own shapes have it: with the cap's
+                // colour as style 1, the first screen stayed black in one run.
+                (gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?, label)
+            }
         };
-        let Some(label) = label(&keys, &glyphs).and_then(|label| gfx::shape(*front, BLACK, &label))
-        else {
-            continue;
-        };
-        // Fill style 0, as the title's own shapes have it: with the cap's
-        // colour as style 1, the first screen stayed black in one run.
-        bodies.push(gfx::shape(*back, WHITE, &[cap()]).ok_or(Refusal::Unreadable)?);
-        bodies.push(label);
+        bodies.push(back);
+        bodies.push(front);
         for &shape in rest {
             bodies.push(gfx::shape(shape, BLACK, &[]).ok_or(Refusal::Unreadable)?);
         }
@@ -693,14 +878,36 @@ mod tests {
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
         place, tag,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::icons::{IconSet, TEST_SET};
+    use super::{
+        Glyph, ICONS, Picture, Refusal, controls, icon_number, key_caps, key_file, key_label,
+        label, picture as picture_of,
+    };
+
+    /// [`key_caps`] with the stand-in pad's keys and no icon set.
+    fn caps(movie: &[u8], glyph: &dyn Fn(char) -> Option<Glyph>) -> Result<Vec<u8>, Refusal> {
+        key_caps(movie, glyph, None, None)
+    }
+
+    /// The labels the icon of `controls` is lettered with, or the file it is
+    /// drawn from, when it shows anything.
+    fn shown(bound: Option<&[(PadControl, Vec<u8>)]>, set: Option<&IconSet>, controls: &[PadControl]) -> Option<String> {
+        let set_files = set.map(|set| TEST_SET.iter().filter_map(|&(file, _)| Some((set.drawing(file)?, file))).collect::<Vec<_>>());
+        Some(match picture_of(bound, set, controls)? {
+            Picture::Lettered(labels) => labels.join(" "),
+            Picture::Drawn(drawing) => {
+                let file = set_files.iter().flatten().find(|(d, _)| std::ptr::eq(*d, drawing)).map(|(_, f)| *f);
+                format!("{}.svg", file.expect("a file of the set"))
+            }
+        })
+    }
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
         use PadControl as C;
         let move_right_stick = [C::RightStickUp, C::RightStickLeft];
-        assert_eq!(input_labels(&move_right_stick), Some(vec!["I", "J"]));
-        assert_eq!(input_labels(&[C::RightStick]), Some(vec!["H"]));
+        assert_eq!(shown(None, None, &move_right_stick).as_deref(), Some("I J"));
+        assert_eq!(shown(None, None, &[C::RightStick]).as_deref(), Some("H"));
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
@@ -778,7 +985,7 @@ mod tests {
         icons.push((3, vec![1, 2]));
         let original = icon_movie(&icons);
 
-        let redrawn = key_caps(&original, &square).unwrap();
+        let redrawn = caps(&original, &square).unwrap();
 
         let bodies = shape_bodies(&redrawn);
         assert_eq!(bodies.len(), 3 * ICONS.len() + 2);
@@ -819,10 +1026,10 @@ mod tests {
         icons.push((3, vec![1, 2]));
 
         assert_eq!(
-            key_caps(&icon_movie(&icons), &square),
+            caps(&icon_movie(&icons), &square),
             Err(Refusal::NotIconMovie)
         );
-        assert_eq!(key_caps(b"GFX", &square), Err(Refusal::NotIconMovie));
+        assert_eq!(caps(b"GFX", &square), Err(Refusal::NotIconMovie));
     }
 
     #[test]
@@ -834,7 +1041,7 @@ mod tests {
             .collect();
 
         assert_eq!(
-            key_caps(&icon_movie(&icons), &square),
+            caps(&icon_movie(&icons), &square),
             Err(Refusal::NotIconMovie)
         );
     }
@@ -845,7 +1052,7 @@ mod tests {
         let button = tag(34, &[1, 0, 0, 0, 0, 0]);
         let movie = with_first_tag(&icon_movie(&known_icons()), &button);
 
-        assert_eq!(key_caps(&movie, &square), Err(Refusal::Unreadable));
+        assert_eq!(caps(&movie, &square), Err(Refusal::Unreadable));
     }
 
     #[test]
@@ -854,7 +1061,7 @@ mod tests {
         icons.retain(|&(number, _)| number != 33);
 
         assert_eq!(
-            key_caps(&icon_movie(&icons), &square),
+            caps(&icon_movie(&icons), &square),
             Err(Refusal::NotIconMovie)
         );
     }
@@ -862,7 +1069,7 @@ mod tests {
     #[test]
     fn a_movie_where_no_icon_can_be_drawn_is_left_alone() {
         assert_eq!(
-            key_caps(&icon_movie(&known_icons()), &|_| None),
+            caps(&icon_movie(&known_icons()), &|_| None),
             Err(Refusal::NothingDrawn)
         );
     }
@@ -879,7 +1086,7 @@ mod tests {
         let movie = parts.movie();
 
         let started = Instant::now();
-        let redrawn = key_caps(&movie, &square);
+        let redrawn = caps(&movie, &square);
 
         assert!(redrawn.is_ok());
         assert!(
@@ -895,7 +1102,7 @@ mod tests {
         // A sprite with no class draws icon 4's back shape too.
         parts.sprites.push((100, vec![place(1, 400)]));
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id / 100 != 4);
     }
@@ -906,7 +1113,7 @@ mod tests {
         // Icon 4's label is no shape of the movie.
         parts.shapes.retain(|&shape| shape != 401);
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id / 100 != 4);
     }
@@ -916,7 +1123,7 @@ mod tests {
         let mut parts = parts(&known_icons());
         parts.shapes.push(400);
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id / 100 != 4);
     }
@@ -926,7 +1133,7 @@ mod tests {
         let mut parts = parts(&known_icons());
         parts.sprites[0].1[2] = mask(3, 402);
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id / 100 != 4);
     }
@@ -944,7 +1151,7 @@ mod tests {
                 .collect();
         }
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         for (id, body) in shape_bodies(&redrawn) {
             match id % 100 {
@@ -961,7 +1168,7 @@ mod tests {
         // Icon 4 places its last shape in a second frame.
         parts.sprites[0].1.insert(2, tag(SHOW_FRAME, &[]));
 
-        let redrawn = key_caps(&parts.movie(), &square).unwrap();
+        let redrawn = caps(&parts.movie(), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id / 100 != 4);
     }
@@ -973,7 +1180,7 @@ mod tests {
             .sprites
             .push((100, vec![tag(PLACE_OBJECT_3, &[0, 0, 1, 0])]));
 
-        assert_eq!(key_caps(&parts.movie(), &square), Err(Refusal::Unreadable));
+        assert_eq!(caps(&parts.movie(), &square), Err(Refusal::Unreadable));
     }
 
     #[test]
@@ -981,7 +1188,7 @@ mod tests {
         let mut icons = known_icons();
         icons.push((30, vec![1, 2]));
 
-        let redrawn = key_caps(&icon_movie(&icons), &square).unwrap();
+        let redrawn = caps(&icon_movie(&icons), &square).unwrap();
 
         redrawn_only(&redrawn, |id| id >= 100);
     }
@@ -996,7 +1203,7 @@ mod tests {
             }
         };
 
-        let redrawn = key_caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
+        let redrawn = caps(&icon_movie(&known_icons()), &no_arrows).unwrap();
 
         // Icons 4 to 11 are the direction pad's, on the arrow keys.
         redrawn_only(&redrawn, |id| !(4..=11).contains(&(id / 100)));
@@ -1014,8 +1221,8 @@ mod tests {
             }
         };
 
-        let enter = key_caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
-        let backspace = key_caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
+        let enter = caps(&icon_movie(&known_icons()), &only('\u{21B5}')).unwrap();
+        let backspace = caps(&icon_movie(&known_icons()), &only('\u{232B}')).unwrap();
 
         redrawn_only(&enter, |id| id / 100 == 30);
         redrawn_only(&backspace, |id| id / 100 == 31);
@@ -1033,7 +1240,7 @@ mod tests {
             square(character)
         };
 
-        key_caps(&icon_movie(&known_icons()), &counting).unwrap();
+        caps(&icon_movie(&known_icons()), &counting).unwrap();
 
         // Arrows 4, letters 16, "Esc" and "Tab" 5 more, Enter and Backspace 2.
         assert_eq!(asked.get(), 27);
@@ -1052,20 +1259,110 @@ mod tests {
 
     #[test]
     fn bound_keys_name_each_control_by_its_first_key_with_a_label() {
-        use super::labels_for;
-        let bound = vec![
+        let bound = [
             (PadControl::A, vec![0x0E, 0x10, 0x0D]),
             (PadControl::RightTrigger, vec![0x01]),
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
+        let with_bound = |controls: &[PadControl]| shown(Some(&bound), None, controls);
+        assert_eq!(with_bound(&[PadControl::A]).as_deref(), Some("Shift"));
+        assert_eq!(with_bound(&[PadControl::RightTrigger]).as_deref(), Some("LMB"));
+        assert_eq!(with_bound(&[PadControl::X, PadControl::Y]).as_deref(), Some("Space 5"));
         // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        assert_eq!(with_bound(&[PadControl::RightStickUp]), None);
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(shown(None, None, &[PadControl::A]).as_deref(), Some("\u{21B5}"));
+    }
+
+    /// Two players' bindings: in the first Y is E; in the second Y is F,
+    /// the stick's sides A and D, and the right stick unbound (the mouse).
+    fn two_bindings() -> [Vec<(PadControl, Vec<u8>)>; 2] {
+        use PadControl as C;
+        let first = vec![
+            (C::LeftStickUp, vec![b'W']),
+            (C::LeftStickLeft, vec![b'A']),
+            (C::LeftStickDown, vec![b'S']),
+            (C::LeftStickRight, vec![b'D']),
+            (C::Y, vec![b'E']),
+            (C::RightTrigger, vec![0x01]),
+            (C::X, vec![b'F']),
+        ];
+        let second = vec![
+            (C::Y, vec![b'F', b'E']),
+            (C::LeftStickLeft, vec![b'A']),
+            (C::LeftStickRight, vec![b'D']),
+            (C::RightStickUp, vec![]),
+        ];
+        [first, second]
+    }
+
+    #[test]
+    fn bound_keys_are_drawn_from_the_set_and_the_rest_lettered() {
+        use PadControl as C;
+        let set = IconSet::read("test", TEST_SET);
+        let [first, second] = two_bindings();
+        let in_first = |controls: &[C]| shown(Some(&first), Some(&set), controls);
+        let in_second = |controls: &[C]| shown(Some(&second), Some(&set), controls);
+        // Y: E in the first, lettered (the test set has no key_e); F in the second, drawn.
+        assert_eq!(in_first(&[C::Y]).as_deref(), Some("E"));
+        assert_eq!(in_second(&[C::Y]).as_deref(), Some("key_f.svg"));
+        // Mouse buttons and W, A, S and D as their pictures.
+        assert_eq!(in_first(&[C::RightTrigger]).as_deref(), Some("mouse_left.svg"));
+        let left_stick = [C::LeftStickUp, C::LeftStickLeft, C::LeftStickDown, C::LeftStickRight];
+        assert_eq!(in_first(&left_stick).as_deref(), Some("combo_wasd.svg"));
+        // Without a file for the pair, its letters.
+        assert_eq!(in_second(&[C::LeftStickLeft, C::LeftStickRight]).as_deref(), Some("A D"));
+        // Without the set, F is lettered too.
+        assert_eq!(shown(Some(&second), None, &[C::Y]).as_deref(), Some("F"));
+    }
+
+    #[test]
+    fn files_are_named_as_the_folder_contract_says() {
+        use super::{combo_file, mouse_move_file, svg::FILE_NAMES};
+        use PadControl as C;
+        let file = |key| key_file(key).unwrap_or_default();
+        assert_eq!(file(b'Q'), "key_q");
+        assert_eq!(file(b'7'), "key_7");
+        assert_eq!(file(0x7B), "key_f12");
+        assert_eq!(file(0xA2), "key_ctrl");
+        assert_eq!(file(0x21), "key_pgup");
+        assert_eq!(file(0xDB), "key_bracketleft");
+        assert_eq!(file(0x05), "mouse_4");
+        assert_eq!(key_file(0xFF), None);
+        let pad = [C::Up, C::Down, C::Left, C::Right];
+        assert_eq!(combo_file(&pad, &[0x26, 0x28, 0x25, 0x27]).as_deref(), Some("combo_arrows"));
+        assert_eq!(combo_file(&pad, b"WSAD").as_deref(), Some("combo_wasd"));
+        assert_eq!(combo_file(&pad, b"WSAF"), None);
+        assert_eq!(combo_file(&[C::LeftStickLeft, C::LeftStickRight], b"QE").as_deref(), Some("combo_qe"));
+        assert_eq!(combo_file(&[C::Up, C::Down], &[0x26, 0x28]).as_deref(), Some("combo_updown"));
+        assert_eq!(combo_file(&[C::Left, C::Right], &[0x25, 0x27]).as_deref(), Some("combo_leftright"));
+        assert_eq!(mouse_move_file(&[C::RightStickUp, C::RightStickLeft, C::RightStickDown, C::RightStickRight]), Some("mouse_move"));
+        assert_eq!(mouse_move_file(&[C::RightStickLeft, C::RightStickRight]), Some("mouse_move_h"));
+        assert_eq!(mouse_move_file(&[C::RightStickUp]), Some("mouse_move_v"));
+        assert_eq!(mouse_move_file(&[C::LeftStickUp]), None);
+        // Every name made here is one the contract lists.
+        for name in (0..=u8::MAX).filter_map(key_file) {
+            assert!(FILE_NAMES.contains(&name.as_str()), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_drawn_icon_takes_the_files_colours_and_the_rest_keep_the_cap() {
+        let set = IconSet::read("test", TEST_SET);
+        let [_, second] = two_bindings();
+        let redrawn = key_caps(&icon_movie(&known_icons()), &square, Some(&second), Some(&set)).unwrap();
+        let bodies: HashMap<u16, &[u8]> = shape_bodies(&redrawn).into_iter().collect();
+        // Icon 33 (Y) is drawn from key_f: a white back, a black front.
+        assert_eq!(fill(bodies[&3300]), WHITE_FILL);
+        assert_eq!(fill(bodies[&3301]), BLACK_FILL);
+        assert_eq!(bodies[&3302].len(), 13, "further shapes are empty");
+        // Not the classic cap: the file's back is the whole cell.
+        let classic = caps(&icon_movie(&known_icons()), &square).unwrap();
+        let classic: HashMap<u16, Vec<u8>> = shape_bodies(&classic).into_iter().map(|(id, b)| (id, b.to_vec())).collect();
+        assert_ne!(bodies[&3300], classic[&3300].as_slice());
+        // The lettered pair A D still gets a cap.
+        assert_eq!(fill(bodies[&1900]), WHITE_FILL);
     }
 
     fn line(x: i32, y: i32) -> Edge {
