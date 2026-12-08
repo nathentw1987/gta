@@ -39,16 +39,16 @@ impl Kind {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Kind::Cache => "Shader cache folder",
-            Kind::Saves => "Save data folder",
+            Kind::Cache => larp_core::i18n::text("storage.cache.label"),
+            Kind::Saves => larp_core::i18n::text("storage.saves.label"),
         }
     }
 
     /// What the default folder is called in the menu.
     pub(super) fn default_name(self) -> &'static str {
         match self {
-            Kind::Cache => "the pipelines folder of the cache",
-            Kind::Saves => "the saves folder beside settings.ini",
+            Kind::Cache => larp_core::i18n::text("storage.cache.default_name"),
+            Kind::Saves => larp_core::i18n::text("storage.saves.default_name"),
         }
     }
 
