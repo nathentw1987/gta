@@ -76,30 +76,64 @@ unsafe impl Sync for Slot {}
 /// on the dead slot and is rejected, never on the stream that came next.
 ///
 /// The pointers are addresses only, never dereferenced through this map.
-static LIVE: LazyLock<Mutex<HashMap<usize, Slot>>> = LazyLock::new(Default::default);
+///
+/// Retention bound: every handle ever activated on a connection keeps one
+/// fixed-size `Stream` shell reserved until that connection disconnects, so the
+/// registry grows with the number of distinct stream addresses used, not with the
+/// number of live streams. The heavy contents (impulse response and FFT working
+/// set) are released on deactivation; only the shell is held.
+#[derive(Default)]
+struct Registry {
+    slots: HashMap<usize, Slot>,
+    /// Live streams per owning connection. Keeping the count here makes
+    /// activation O(1) instead of a scan of every slot ever registered.
+    active: HashMap<usize, u32>,
+}
+
+static LIVE: LazyLock<Mutex<Registry>> = LazyLock::new(Default::default);
+
+/// What became of a freshly allocated stream at registration time.
+enum Registered {
+    /// Registered as live; the address is now reserved for as long as the
+    /// connection lives.
+    Ok,
+    /// The connection is at its `max_streams` limit. The new allocation was
+    /// freed; nothing retained was touched.
+    NoSlot,
+    /// The address was already reserved by an earlier stream, which the
+    /// reservation invariant says cannot happen. The new allocation was freed;
+    /// the retained one was left alone so the connection can still free it.
+    AddressReserved,
+}
 
 /// Registers the stream at `raw` on `dsp`. Takes ownership of the allocation and
-/// keeps it, so the address stays reserved. Returns `false`, having freed the
-/// stream, when the connection has no free slot.
-fn register(dsp: &Dsp, raw: *mut Stream) -> bool {
+/// keeps it, so the address stays reserved.
+fn register(dsp: &Dsp, raw: *mut Stream) -> Registered {
     let (address, dsp_key) = (raw as usize, dsp as *const Dsp as usize);
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
     // The registry is the accounting: a stream holds a slot for as long as it is
     // live, so the limit is the number of live streams on this connection. A
-    // retired stream has given its slot back.
-    let used = live
-        .values()
-        .filter(|slot| slot.owner == dsp_key && slot.live)
-        .count() as u32;
-    if used >= dsp.max_streams {
-        drop(live);
+    // retired stream has given its slot back, and the count is kept per owner so
+    // this check does not scan the slots of every other connection.
+    if registry.active.get(&dsp_key).copied().unwrap_or(0) >= dsp.max_streams {
+        drop(registry);
         // SAFETY: the stream was just made and is registered nowhere.
         drop(unsafe { Box::from_raw(raw) });
-        return false;
+        return Registered::NoSlot;
     }
-    // A dead slot at this address means the address is still reserved by us, so
-    // this stream takes the slot over rather than being registered twice.
-    live.insert(
+    // A retained allocation keeps its address out of the allocator's reach, so a
+    // new stream can never land on an address the registry already holds. If one
+    // does, the invariant is broken: replacing the slot would lose the retained
+    // pointer and leak that allocation at disconnect. Report it instead.
+    if registry.slots.contains_key(&address) {
+        drop(registry);
+        // SAFETY: the stream was just made and is registered nowhere; the slot at
+        // this address belongs to an earlier allocation, which is not touched.
+        drop(unsafe { Box::from_raw(raw) });
+        return Registered::AddressReserved;
+    }
+    *registry.active.entry(dsp_key).or_default() += 1;
+    registry.slots.insert(
         address,
         Slot {
             owner: dsp_key,
@@ -107,32 +141,48 @@ fn register(dsp: &Dsp, raw: *mut Stream) -> bool {
             retained: raw,
         },
     );
-    true
+    Registered::Ok
 }
 
-/// Marks the stream at `raw` dead and releases what it held.
+/// Marks the stream at `raw` dead and releases what it held, returning whether
+/// this call performed the transition.
+///
+/// The live check and the `live = false` transition happen in one critical
+/// section, so two concurrent deactivations of the same stream cannot both see it
+/// live: exactly one caller gets `true` and reports success.
 ///
 /// The allocation is kept rather than freed, so the allocator can never hand this
 /// address to a later stream and a replayed pointer cannot match one.
 ///
 /// # Safety
 ///
-/// `raw` must name a stream the registry holds as live.
-fn retire(raw: *mut Stream) {
+/// `raw` must name a stream the registry holds, live or retired.
+fn retire(raw: *mut Stream) -> bool {
     let address = raw as usize;
-    let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(slot) = live.get_mut(&address) else {
-        return;
+    let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(slot) = registry.slots.get_mut(&address) else {
+        return false;
     };
+    if !slot.live {
+        // Already retired by an earlier call. The slot is not taken over and the
+        // owner's live count is not decremented a second time.
+        return false;
+    }
     slot.live = false;
+    let owner = slot.owner;
+    let retained = slot.retained;
+    if let Some(active) = registry.active.get_mut(&owner) {
+        *active -= 1;
+    }
     // Release the impulse response and FFT working set, which dominate the
     // stream's footprint; only the fixed-size shell is retained.
     //
-    // SAFETY: the slot is live and was made by `XDspActivate`; it is still
+    // SAFETY: the slot was live and was made by `XDspActivate`; it is still
     // registered, so this is the only owner.
-    if let Some(stream) = unsafe { slot.retained.as_mut() } {
+    if let Some(stream) = unsafe { retained.as_mut() } {
         stream.convolution = None;
     }
+    true
 }
 
 /// What activation describes.
@@ -215,14 +265,16 @@ pub extern "system" fn XDspDisconnect(dsp: *mut Dsp) -> HRESULT {
     // to the allocator.
     {
         let dsp_key = dsp as usize;
-        let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let owned: Vec<*mut Stream> = live
+        let mut registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let owned: Vec<*mut Stream> = registry
+            .slots
             .iter()
             .filter(|(_, slot)| slot.owner == dsp_key)
             .map(|(_, slot)| slot.retained)
             .collect();
-        live.retain(|_, slot| slot.owner != dsp_key);
-        drop(live);
+        registry.slots.retain(|_, slot| slot.owner != dsp_key);
+        registry.active.remove(&dsp_key);
+        drop(registry);
         for stream in owned {
             // SAFETY: each allocation was made by `XDspActivate` on this
             // connection and is owned by the registry, which just released it.
@@ -286,8 +338,13 @@ pub extern "system" fn XDspActivate(
     });
     let raw = Box::into_raw(new);
     // SAFETY: a connection from `XDspConnectWithMaximumStreamLimit`.
-    if !register(unsafe { &*dsp }, raw) {
-        return E_OUTOFMEMORY;
+    match register(unsafe { &*dsp }, raw) {
+        Registered::Ok => {}
+        Registered::NoSlot => return E_OUTOFMEMORY,
+        Registered::AddressReserved => {
+            tracing::error!("audio DSP stream: address already reserved");
+            return E_OUTOFMEMORY;
+        }
     }
     // SAFETY: checked non-null; the stream is live and registered above, and the
     // registry holds the allocation.
@@ -303,20 +360,17 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
         return E_INVALIDARG;
     }
     // Validate ownership before any dereference: the pointer may already have been
-    // freed by an earlier deactivation of the same stream.
-    let owned = {
-        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-        // Only a stream the registry still holds as live is ours to deactivate. A
-        // replayed pointer lands on the dead slot its address was retired under,
-        // or on nothing at all, and is rejected here rather than matched against
-        // whatever stream the allocator put at that address next.
-        matches!(live.get(&(stream as usize)), Some(slot) if slot.live)
-    };
-    if !owned {
-        return E_INVALIDARG;
+    // freed by an earlier deactivation of the same stream. `retire` performs the
+    // live check and the transition to retired in one critical section, so a
+    // concurrent second caller is rejected rather than also reporting success. A
+    // replayed pointer lands on the dead slot its address was retired under, or on
+    // nothing at all, and is rejected rather than matched against whatever stream
+    // the allocator put at that address next.
+    if retire(stream) {
+        S_OK
+    } else {
+        E_INVALIDARG
     }
-    retire(stream);
-    S_OK
 }
 
 /// Processes one block and publishes completion: mono 1024-sample convolution
@@ -643,6 +697,99 @@ mod tests {
             assert!(!seen.contains(&address), "address {address:#x} was reused");
             seen.push(address);
             assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Two concurrent deactivations of one stream must retire it exactly once:
+    /// the live check and the transition to retired are one operation, so the
+    /// loser of the race is rejected rather than also reporting success. The
+    /// barrier holds both callers until both are about to enter, so the race
+    /// window is crossed on every run.
+    #[test]
+    fn concurrent_deactivate_of_one_stream_retires_it_exactly_once() {
+        const CALLERS: usize = 2;
+        let (dsp, streams) = connect_and_activate(1);
+        let stream = streams[0];
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(CALLERS));
+        let handles: Vec<_> = (0..CALLERS)
+            .map(|_| {
+                let barrier = std::sync::Arc::clone(&barrier);
+                // The handle crosses threads as an address: `XDspDeactivate`
+                // never dereferences it, it only looks the address up.
+                let address = stream as usize;
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    XDspDeactivate(address as *mut Stream)
+                })
+            })
+            .collect();
+        let results: Vec<HRESULT> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+
+        let ok = results.iter().filter(|&&hr| hr == S_OK).count();
+        let invalid = results.iter().filter(|&&hr| hr == E_INVALIDARG).count();
+        assert_eq!(
+            (ok, invalid),
+            (1, CALLERS - 1),
+            "exactly one caller may retire the stream, got {results:?}"
+        );
+
+        // The stream is retired and its slot returned: the connection still
+        // accepts a fresh activation.
+        let fresh = activate_one(dsp);
+        assert_eq!(XDspDeactivate(fresh), S_OK);
+        assert_eq!(XDspDisconnect(dsp), S_OK);
+    }
+
+    /// Stream churn on one connection: thousands of activate/deactivate cycles
+    /// must keep the live limit exact and keep the registry at one reserved
+    /// address per distinct stream handle, with no retained growth beyond that.
+    #[test]
+    fn churn_keeps_the_active_limit_and_bounded_retention() {
+        const CYCLES: u32 = 2_000;
+        const MAX_STREAMS: u32 = 4;
+        let (dsp, streams) = connect_and_activate(MAX_STREAMS);
+        // The connection is at its limit, so churn starts from the state a busy
+        // title is in.
+        let mut status_ptr = std::ptr::null();
+        let mut stream = std::ptr::null_mut();
+        let ir = vec![0.0f32; FFT_SIZE];
+        let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), E_OUTOFMEMORY);
+        for retired in streams {
+            assert_eq!(XDspDeactivate(retired), S_OK);
+        }
+
+        for _ in 0..CYCLES {
+            assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), S_OK);
+            assert_eq!(XDspDeactivate(stream), S_OK);
+        }
+
+        // Retention is bounded by distinct addresses: every churned handle left
+        // exactly one reserved slot, and the live count is back to zero.
+        let registry = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let reserved = registry.slots.len();
+        assert_eq!(
+            registry.active.values().sum::<u32>(),
+            0,
+            "no stream may still be counted live after churn"
+        );
+        drop(registry);
+        assert_eq!(reserved as u32, CYCLES + MAX_STREAMS);
+
+        // The limit still holds after all that churn: `max_streams` concurrent
+        // streams are accepted and the next one is rejected.
+        let mut held = Vec::new();
+        for _ in 0..MAX_STREAMS {
+            let mut held_status = std::ptr::null();
+            let mut held_stream = std::ptr::null_mut();
+            assert_eq!(XDspActivate(dsp, &desc, &mut held_status, &mut held_stream), S_OK);
+            held.push(held_stream);
+        }
+        assert_eq!(XDspActivate(dsp, &desc, &mut status_ptr, &mut stream), E_OUTOFMEMORY);
+        for held_stream in held {
+            assert_eq!(XDspDeactivate(held_stream), S_OK);
         }
         assert_eq!(XDspDisconnect(dsp), S_OK);
     }
