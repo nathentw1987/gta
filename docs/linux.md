@@ -90,6 +90,23 @@ Once configured, you can start the game simply with:
 
 `linux/run.sh` automatically exposes non-standard directories (and any resolved symlink targets, such as external DLSS DLLs) to Proton's `steamrt4` container via `PRESSURE_VESSEL_FILESYSTEMS_RW`.
 
+## Tuning Switches (`linux/launch.ini`)
+
+[linux/launch.ini](../linux/launch.ini) holds the `LARP_*` tuning switches, one `key = value` line each, every one explained in a comment above it: upscaler and frame generation, texture detail, the stutter workarounds (`LARP_QUAD_VARIANT_WAIT`, `LARP_PIPELINE_WAIT_MS`, `LARP_KEEP_WORLD_LOAD`), the Proton memory workarounds, and the diagnostic switches. Every line is commented out, so an untouched file changes nothing. Delete the leading `;` from the switches you want:
+
+```ini
+; Render a quarter fewer pixels at a 4K output (2224x1248 -> 1920x1080):
+LARP_UPSCALER_SCALE = performance
+```
+
+The file is read at each launch. A copy in `~/.config/larp/launch.ini` wins over the one shipped in `linux/` and survives package updates:
+
+```bash
+cp linux/launch.ini ~/.config/larp/launch.ini
+```
+
+A `LARP_*` variable already in your environment, or set in `linux.env`, wins over both files. Only the switches named in `launch.ini` are read: a variable that names a file or folder (`LARP_SDL_PATH`, `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_DITTOSR_PATH`, `LARP_GAME_EXE`, `LARP_HOME`, `LARP_PIPELINE_CACHE_DIR`, `LARP_CONTROLS_INI`, the `LARP_LINUX_*` folders) is refused with a warning and belongs in `linux.env`, since it says what `larp` opens rather than how it behaves. `linux/run.sh --print-env` prints what a run will actually use: every switch `launch.ini` may set, with the ones nothing set marked `(unset)` so a blank value and an unset one are told apart.
+
 ---
 
 ## GPU & Driver Notes

@@ -9,6 +9,12 @@ source "$SCRIPT_DIR/common.sh"
 REPO_ROOT="$(larp_repo_root)"
 larp_load_config "$REPO_ROOT"
 
+# launch.ini holds the LARP_* tuning switches, each explained in the file. A
+# copy next to linux.env (the user's) wins over the one shipped in linux/;
+# linux.env and the environment win over both.
+larp_config_dir="$(dirname "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}")"
+larp_load_launch_ini "$larp_config_dir/launch.ini" "$SCRIPT_DIR/launch.ini"
+
 DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
@@ -31,6 +37,9 @@ Options:
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
+
+Settings: edit linux/launch.ini (or ~/.config/larp/launch.ini, which survives
+package updates) for the LARP_* switches. Every switch is explained there.
 EOF
 }
 
@@ -300,6 +309,19 @@ LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
 EOF
+  # Every switch launch.ini is allowed to set, so the diagnostic shows which
+  # ones a launch.ini or linux.env loaded and which stay the title's own
+  # defaults. An unset switch prints as `(unset)`, not as a blank value: a
+  # blank one and a switch set to the empty string would otherwise look alike.
+  # The switches printed above are not repeated here.
+  for larp_switch in "${LARP_LAUNCH_INI_KEYS[@]}"; do
+    case "$larp_switch" in
+      LARP_UPSCALER | LARP_UPSCALER_SCALE | LARP_FRAME_GENERATION | \
+        LARP_FRAME_GENERATOR | LARP_REFLEX | LARP_DISPLAY_MODE | \
+        LARP_PRELOAD_THREADS) continue ;;
+    esac
+    printf '%-28s %s\n' "$larp_switch:" "${!larp_switch-(unset)}"
+  done
   exit 0
 fi
 
