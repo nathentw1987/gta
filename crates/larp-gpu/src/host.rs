@@ -2454,6 +2454,69 @@ fn vkd3d_reports_faults() -> Option<String> {
         .then_some(config)
 }
 
+/// Why `device` was removed; `None` while it works.
+fn removal_reason(device: &ID3D12Device) -> Option<windows::core::Error> {
+    // SAFETY: a plain query; a D3D12 device is free-threaded.
+    unsafe { device.GetDeviceRemovedReason() }.err()
+}
+
+/// Ends the run if the host device is gone, as the stall watcher looks
+/// while no frame begins ([`crate::stall`]); never makes the device. A GPU
+/// reset (a TDR) while nothing of ours is in flight (the line empty, the
+/// submitting thread between submissions) is found by no submission and
+/// no landing: the title then waits on a fence that never moves, and its
+/// own 30 s watchdog ends the run with a write to address 0 and nothing
+/// said. Here the removal is said with its reason, the line's flights and
+/// the device-removed data.
+pub(crate) fn end_if_removed(stalled: std::time::Duration) {
+    let Some(host) = host_if_initialized() else { return };
+    if removal_reason(&host.device).is_none() {
+        return;
+    }
+    // The device-removed data names the commands of the lists still in
+    // the line; the line is let go before `fail`, which says its flights.
+    let data = match LINE.try_lock() {
+        Ok(line) => {
+            let flights = flights_of(&line);
+            let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+            host.removal_data(&runs)
+        }
+        Err(_) => host.removal_data(&[]),
+    };
+    fail(format_args!(
+        "host GPU device removed while no frame began for {:.1} s{data}",
+        stalled.as_secs_f64()
+    ));
+}
+
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    /// A device of its own on WARP (none shared with the run's host), so
+    /// removing it leaves every other test's device alone.
+    fn warp_device() -> ID3D12Device {
+        // SAFETY: plain creation calls; the out pointer is a local.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+            let adapter: IDXGIAdapter = factory.EnumWarpAdapter().expect("WARP adapter");
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).expect("WARP device");
+            device.expect("WARP device")
+        }
+    }
+
+    #[test]
+    fn a_removed_device_is_seen_and_a_working_one_is_not() {
+        let device = warp_device();
+        assert!(removal_reason(&device).is_none(), "a fresh device reads as removed");
+        // SAFETY: the device is this test's own; removing it is the point.
+        unsafe { device.cast::<ID3D12Device5>().expect("ID3D12Device5").RemoveDevice() };
+        let reason = removal_reason(&device).expect("a removed device reads as working");
+        assert_eq!(reason.code(), DXGI_ERROR_DEVICE_REMOVED);
+    }
+}
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
