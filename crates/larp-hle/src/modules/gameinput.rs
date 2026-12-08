@@ -32,6 +32,7 @@ mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
+mod switch;
 #[cfg(any(windows, test))]
 mod touchpad;
 
@@ -1795,6 +1796,9 @@ mod host {
                 } else {
                     super::playstation::pads_into(&mut self.ps_cache);
                 }
+                // Switch Pro-style pads follow the PlayStation ones; their
+                // ids are from [`switch::ID_BASE`], clear of theirs.
+                self.ps_cache.extend(super::switch::pads());
             }
             if CONNECTED[slot].load(Ordering::Relaxed) {
                 let mut state = XINPUT_STATE::default();
@@ -1834,6 +1838,10 @@ mod host {
         fn rumbler(&self) -> Rumbler {
             Box::new(|slot, low, high| {
                 let ps_id = PS_SLOT_IDS[slot].load(Ordering::Relaxed);
+                if ps_id >= super::switch::ID_BASE && ps_id != u64::MAX {
+                    // Switch pads have no rumble here (see `switch`).
+                    return;
+                }
                 if ps_id != u64::MAX {
                     super::playstation::rumble(ps_id, low, high);
                     return;
