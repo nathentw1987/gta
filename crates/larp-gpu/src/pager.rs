@@ -184,7 +184,15 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let budget = (process_budget.min(physical) / 3) & !0xFFFF;
+    // The setup guide recommends 1,500 MiB for 6 GiB cards. The raw one-third
+    // rule can exceed that when WDDM reports a large process budget, so keep
+    // auto mode aligned with the low-VRAM profile; smaller process budgets still win.
+    if physical <= (6 << 30) {
+        budget.min(1_500 << 20)
+    } else {
+        budget
+    }
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
@@ -1283,6 +1291,57 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn auto_stream_budget_caps_six_gib_cards_at_the_documented_1500_mib() {
+        const MIB: u64 = 1 << 20;
+        // A 6 GiB adapter with a 5,150 MiB process budget currently gets
+        // about 1,716 MiB from the one-third rule; the setup guide recommends
+        // 1,500 MiB for this card tier.
+        assert_eq!(auto_stream_budget(0, 5_150 * MIB, 6 << 30), 1_500 * MIB);
+        // A smaller process budget already produces less than the cap.
+        assert_eq!(
+            auto_stream_budget(0, 4 << 30, 6 << 30),
+            ((4 << 30) / 3) & !0xFFFF
+        );
+        // Explicit overrides remain authoritative.
+        assert_eq!(
+            auto_stream_budget(2_000 * MIB, 5_150 * MIB, 6 << 30),
+            2_000 * MIB
+        );
+    }
+
+    #[test]
+    fn auto_stream_budget_six_gib_memory_ab() {
+        const MIB: u64 = 1 << 20;
+        let cases = [
+            ("4 GiB", 3_500 * MIB, 4 << 30),
+            ("6 GiB", 5_150 * MIB, 6 << 30),
+            ("8 GiB", 7_500 * MIB, 8 << 30),
+        ];
+        for (name, process_budget, physical) in cases {
+            let before = (process_budget.min(physical) / 3) & !0xFFFF;
+            let after = auto_stream_budget(0, process_budget, physical);
+            let saved = before.saturating_sub(after);
+            let percent = if before == 0 {
+                0.0
+            } else {
+                saved as f64 * 100.0 / before as f64
+            };
+            eprintln!(
+                "{name}: {:.3} -> {:.3} MiB; cap delta {:.3} MiB ({percent:.1}%)",
+                before as f64 / MIB as f64,
+                after as f64 / MIB as f64,
+                saved as f64 / MIB as f64,
+            );
+            let expected = if physical <= (6 << 30) {
+                before.min(1_500 * MIB)
+            } else {
+                before
+            };
+            assert_eq!(after, expected);
+        }
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
