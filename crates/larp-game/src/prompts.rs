@@ -5,7 +5,9 @@
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
+//! of the buttons as a PlayStation pad's symbols. A key cap of a mouse
+//! button, the wheel or the mouse's movement shows a picture of a mouse
+//! ([`mouse`], with `LARP_PROMPT_MOUSE_ICONS=1`). [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Prompts do not follow rebinding or a device change,
 //! and the title's animated prompts keep their own pictures.
@@ -25,6 +27,7 @@ use larp_formats::gfx::{
 mod font;
 #[cfg(windows)]
 pub mod hook;
+mod mouse;
 mod playstation;
 
 /// What the icon movie's button pictures become.
@@ -166,14 +169,38 @@ pub(crate) struct Glyph {
     pub(crate) advance_ems: f64,
 }
 
+/// The label of a mouse picture ([`mouse`]): the wheel turned either way,
+/// and the mouse moved.
+const WHEEL_LABEL: &str = "\u{E107}";
+const MOVE_LABEL: &str = "\u{E108}";
+
+/// Whether the mouse's buttons, wheel and movement are drawn as pictures
+/// of a mouse ([`mouse`]) or named in text ("LMB", as before):
+/// `LARP_PROMPT_MOUSE_ICONS=1` draws them. Read once.
+pub fn mouse_icons() -> bool {
+    static MOUSE_ICONS: OnceLock<bool> = OnceLock::new();
+    *MOUSE_ICONS.get_or_init(|| larp_core::switch::on("LARP_PROMPT_MOUSE_ICONS"))
+}
+
 /// What a key cap shows for a virtual key; `None` for a key without one.
-/// Mouse buttons (virtual keys 1, 2, 4, 5 and 6) and the modifiers are there
-/// for the mouse and keyboard bindings ([`use_bound_keys`]); the stand-in
-/// pad binds none of them.
+#[cfg(test)]
 fn key_label(virtual_key: u8) -> Option<&'static str> {
+    key_label_with(virtual_key, mouse_icons())
+}
+
+/// [`key_label`], the mouse drawn as pictures when `mouse_icons`. Mouse
+/// buttons (virtual keys 1, 2, 4, 5 and 6) and the
+/// modifiers are there for the mouse and keyboard bindings
+/// ([`use_bound_keys`]); the stand-in pad binds none of them.
+fn key_label_with(virtual_key: u8, mouse_icons: bool) -> Option<&'static str> {
     const LETTERS: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     const DIGITS: &str = "0123456789";
     Some(match virtual_key {
+        0x01 if mouse_icons => "\u{E100}",
+        0x02 if mouse_icons => "\u{E101}",
+        0x04 if mouse_icons => "\u{E102}",
+        0x05 if mouse_icons => "\u{E103}",
+        0x06 if mouse_icons => "\u{E104}",
         0x01 => "LMB",
         0x02 => "RMB",
         0x04 => "MMB",
@@ -242,33 +269,59 @@ static BOUND_KEYS: OnceLock<Vec<(PadControl, Vec<u8>)>> = OnceLock::new();
 /// Has the prompts show `keys` (each control's keys, first choice first)
 /// instead of the stand-in pad's. Called before the hook is placed; `false`
 /// when keys were given already. A control that none of its keys can name
-/// (bound to the mouse wheel, or not at all: the right stick is the mouse)
-/// keeps its gamepad picture.
+/// keeps its gamepad picture, but for the right stick, which is the mouse,
+/// and the wheel's left and right ([`labels_for`]) while [`mouse_icons`].
 pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls, mouse_icons())
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows
 /// the first of its keys that has a label; without, the stand-in pad's key.
+///
+/// With the bound keys and `mouse_icons`, the mouse stands in where the
+/// bindings name no key: the right stick's directions are the mouse moved,
+/// and a prompt for the pad's left and right together, which the wheel
+/// turns (`gameinput::mouse`), is the wheel. One mouse picture is drawn
+/// once, however many controls it stands for.
 fn labels_for(
     bound: Option<&[(PadControl, Vec<u8>)]>,
     controls: &[PadControl],
+    mouse_icons: bool,
 ) -> Option<Vec<&'static str>> {
-    controls
+    use PadControl as C;
+    if bound.is_some() && mouse_icons && controls == [C::Left, C::Right] {
+        return Some(vec![WHEEL_LABEL]);
+    }
+    let label = |key: u8| key_label_with(key, mouse_icons);
+    let mut labels: Vec<&'static str> = controls
         .iter()
         .map(|&control| match bound {
-            Some(bound) => bound
-                .iter()
-                .filter(|(bound_to, _)| *bound_to == control)
-                .flat_map(|(_, keys)| keys)
-                .find_map(|&key| key_label(key)),
-            None => key_label(fallback_key(control)),
+            Some(bound) => {
+                let mut keys = bound
+                    .iter()
+                    .filter(move |(bound_to, _)| *bound_to == control)
+                    .flat_map(|(_, keys)| keys.iter().copied());
+                let moved = matches!(
+                    control,
+                    C::RightStickUp | C::RightStickDown | C::RightStickLeft | C::RightStickRight
+                );
+                keys.find_map(label)
+                    .or_else(|| (mouse_icons && moved).then_some(MOVE_LABEL))
+            }
+            None => label(fallback_key(control)),
         })
-        .collect()
+        .collect::<Option<_>>()?;
+    if labels.len() > 1
+        && labels.iter().all(|&shown| shown == labels[0])
+        && labels[0].chars().all(mouse::is_mouse)
+    {
+        labels.truncate(1);
+    }
+    Some(labels)
 }
 
 /// The key cap: a rounded square, clockwise.
@@ -303,6 +356,16 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
     } else {
         vec![keys.concat()]
     };
+    // A label of mouse pictures alone fills the room: no letter beside it
+    // to match.
+    let mouse_only = keys.iter().flat_map(|key| key.chars()).all(mouse::is_mouse);
+    label_rows(&rows, glyphs, mouse_only)
+}
+
+/// `rows` of text placed in the cell, each row centred, from `glyphs`; as
+/// large as the room allows when `mouse_only`, else no taller than
+/// [`TALLEST_ROW_TWIPS`] a row. `None` when a character has no glyph.
+fn label_rows(rows: &[String], glyphs: &HashMap<char, Glyph>, mouse_only: bool) -> Option<Vec<Contour>> {
     // Each row's contours, x from the row's start, y down from the first
     // row's baseline.
     let mut placed: Vec<Vec<Contour<EmPoint>>> = Vec::new();
@@ -346,9 +409,10 @@ fn label(keys: &[&str], glyphs: &HashMap<char, Glyph>) -> Option<Vec<Contour>> {
         return None;
     }
     let room = f64::from(CELL_TWIPS - 2 * LABEL_MARGIN_TWIPS);
+    let tallest = if mouse_only { room } else { TALLEST_ROW_TWIPS };
     let scale = (room / widest)
         .min(room / (bottom - top))
-        .min(TALLEST_ROW_TWIPS / tallest_row);
+        .min(tallest / tallest_row);
     let middle = f64::from(CELL_TWIPS) / 2.0;
     let mut contours = Vec::new();
     for (row, (low, high)) in placed.iter().zip(&widths) {
@@ -493,7 +557,7 @@ fn read_icons(movie: &[u8]) -> Result<Icons<'_>, Refusal> {
 }
 
 /// `movie` with each known icon drawn as a key cap, labelled with `glyph`'s
-/// outlines.
+/// outlines, and the mouse pictures' own ([`mouse::glyph`]).
 #[cfg_attr(
     not(any(windows, test)),
     expect(dead_code, reason = "only the Windows hook draws key caps")
@@ -503,6 +567,14 @@ pub(crate) fn key_caps(
     glyph: &dyn Fn(char) -> Option<Glyph>,
 ) -> Result<Vec<u8>, Refusal> {
     let Icons { movie, icons } = read_icons(movie)?;
+    // The mouse pictures are drawn here; no font is asked for them.
+    let glyph = |character: char| {
+        if mouse::is_mouse(character) {
+            mouse::glyph(character)
+        } else {
+            glyph(character)
+        }
+    };
     // The font is asked for each character once.
     let mut asked = HashSet::new();
     let mut glyphs: HashMap<char, Glyph> = HashMap::new();
@@ -1059,13 +1131,29 @@ mod tests {
             (PadControl::X, vec![0x20]),
             (PadControl::Y, vec![b'5']),
         ];
-        assert_eq!(labels_for(Some(&bound), &[PadControl::A]), Some(vec!["Shift"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger]), Some(vec!["LMB"]));
-        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y]), Some(vec!["Space", "5"]));
-        // Not bound (the right stick is the mouse): the gamepad picture stays.
-        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp]), None);
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], true), Some(vec!["Shift"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::A], false), Some(vec!["Shift"]));
+        // The left mouse button: its picture, or its name without pictures.
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], true), Some(vec!["\u{E100}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightTrigger], false), Some(vec!["LMB"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::X, PadControl::Y], true), Some(vec!["Space", "5"]));
+        // Not bound (the right stick is the mouse): the mouse moved, once for
+        // all four directions; without pictures the gamepad picture stays.
+        let look = [PadControl::RightStickUp, PadControl::RightStickLeft, PadControl::RightStickDown, PadControl::RightStickRight];
+        assert_eq!(labels_for(Some(&bound), &look, true), Some(vec!["\u{E108}"]));
+        assert_eq!(labels_for(Some(&bound), &[PadControl::RightStickUp], false), None);
+        // The pad's left and right together are the wheel.
+        let sides = vec![(PadControl::Left, vec![0x25]), (PadControl::Right, vec![0x27])];
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], true), Some(vec!["\u{E107}"]));
+        assert_eq!(labels_for(Some(&sides), &[PadControl::Left, PadControl::Right], false), Some(vec!["\u{2190}", "\u{2192}"]));
         // Without bindings, the stand-in pad's keys.
-        assert_eq!(labels_for(None, &[PadControl::A]), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::A], true), Some(vec!["\u{21B5}"]));
+        assert_eq!(labels_for(None, &[PadControl::RightStickUp], true), Some(vec!["I"]));
+        // Every mouse label has a picture.
+        for key in [0x01, 0x02, 0x04, 0x05, 0x06] {
+            let shown = super::key_label_with(key, true).unwrap();
+            assert!(shown.chars().all(|c| super::mouse::glyph(c).is_some()), "{key}");
+        }
     }
 
     fn line(x: i32, y: i32) -> Edge {
