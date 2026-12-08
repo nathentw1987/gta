@@ -162,11 +162,13 @@ fn await_persistence(store: &Store, blob: &[u8]) {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    let bytes = [header(blob).as_slice(), blob].concat();
-    assert!(
-        fs::read(&path).is_ok_and(|actual| actual == bytes),
-        "entry did not reach disk: {path:?}"
-    );
+    if let Some(pack) = &store.pack {
+        pack.flush_index();
+    }
+    match read(store, PSO) {
+        Found::Blob(actual) if actual.as_ref() == blob => {}
+        _ => panic!("entry did not reach disk: {path:?}"),
+    }
 }
 
 #[test]
@@ -305,13 +307,15 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     }
 
     let a = disk(&scratch.0, A);
-    let path = entry(&a);
-    let mut broken = fs::read(&path).unwrap();
-    broken[HEADER] ^= 1;
-    fs::write(&path, broken).unwrap();
+    let key = parse_name_key(PSO).unwrap();
+    let loc = *a.pack.as_ref().unwrap().state.read().unwrap().known.get(&key).unwrap();
+    let shard = shard_path(a.entries.as_deref().unwrap(), loc.shard);
+    let mut broken = fs::read(&shard).unwrap();
+    broken[loc.offset as usize] ^= 1;
+    fs::write(&shard, broken).unwrap();
     assert!(
         a.on_disk(PSO),
-        "prewarm stat still sees a file of the expected size"
+        "prewarm stat still sees an indexed pack entry"
     );
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Compiled]); // The failed checksum stopped the driver call.
@@ -323,7 +327,7 @@ fn corrupt_or_refused_blob_is_repaired_once_and_other_scope_stays_warm() {
     driver.assert_calls(&[Call::Accepted(BLOB_A)]);
 
     let incompatible = b"intact blob the test driver will reject";
-    write(a.entries.as_deref().unwrap(), PSO, incompatible, true);
+    assert!(a.pack.as_ref().unwrap().append(PSO, incompatible, true));
     driver.request(&a, BLOB_A, false);
     driver.assert_calls(&[Call::Rejected(incompatible), Call::Compiled]);
     await_persistence(&a, BLOB_A);

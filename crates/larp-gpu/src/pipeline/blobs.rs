@@ -41,10 +41,12 @@
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -93,8 +95,243 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+const PACK_SHARDS: usize = 16;
+const PACK_IDX_MAGIC: &[u8; 8] = b"LARPPK01";
+const PACK_ENTRY_BYTES: usize = 45;
+
+#[derive(Clone, Copy)]
+struct PackLoc {
+    shard: u8,
+    offset: u64,
+    len: u32,
+    hash16: [u8; 16],
+}
+
+#[derive(Default)]
+struct PackState {
+    known: HashMap<[u8; 16], PackLoc>,
+    readers: [Option<Arc<File>>; PACK_SHARDS],
+    dirty: bool,
+}
+
+struct Pack {
+    dir: PathBuf,
+    state: RwLock<PackState>,
+    write_lock: Mutex<[Option<File>; PACK_SHARDS]>,
+}
+
+fn parse_name_key(name: &str) -> Option<[u8; 16]> {
+    let bytes = name.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let hex = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (hex(bytes[i * 2])? << 4) | hex(bytes[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+fn shard_path(dir: &Path, shard: u8) -> PathBuf {
+    dir.join(format!("pack-{shard:02x}.bin"))
+}
+
+fn index_path(dir: &Path) -> PathBuf {
+    dir.join("pack.idx")
+}
+
+impl Pack {
+    fn open(dir: &Path) -> Arc<Self> {
+        let mut known = HashMap::new();
+        if let Ok(bytes) = std::fs::read(index_path(dir))
+            && bytes.len() >= PACK_IDX_MAGIC.len()
+            && &bytes[..8] == PACK_IDX_MAGIC
+        {
+            for chunk in bytes[8..].chunks_exact(PACK_ENTRY_BYTES) {
+                let key: [u8; 16] = chunk[0..16].try_into().unwrap();
+                let shard = chunk[16];
+                if (shard as usize) >= PACK_SHARDS {
+                    continue;
+                }
+                let offset = u64::from_le_bytes(chunk[17..25].try_into().unwrap());
+                let len = u32::from_le_bytes(chunk[25..29].try_into().unwrap());
+                let hash16: [u8; 16] = chunk[29..45].try_into().unwrap();
+                known.insert(key, PackLoc { shard, offset, len, hash16 });
+            }
+        }
+        Arc::new(Self {
+            dir: dir.to_path_buf(),
+            state: RwLock::new(PackState {
+                known,
+                readers: std::array::from_fn(|_| None),
+                dirty: false,
+            }),
+            write_lock: Mutex::new(std::array::from_fn(|_| None)),
+        })
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        let Some(key) = parse_name_key(name) else { return false };
+        self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key)
+    }
+
+    fn read_blob(&self, name: &str) -> Option<Found> {
+        let key = parse_name_key(name)?;
+        let (loc, reader) = {
+            let guard = self.state.read().unwrap_or_else(|e| e.into_inner());
+            let loc = *guard.known.get(&key)?;
+            let reader = guard.readers[loc.shard as usize].clone();
+            (loc, reader)
+        };
+        let file = match reader {
+            Some(f) => f,
+            None => {
+                let opened = Arc::new(File::open(shard_path(&self.dir, loc.shard)).ok()?);
+                let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+                let slot = &mut guard.readers[loc.shard as usize];
+                if let Some(existing) = slot {
+                    existing.clone()
+                } else {
+                    *slot = Some(opened.clone());
+                    opened
+                }
+            }
+        };
+        let mut buf = vec![0u8; loc.len as usize];
+        #[cfg(windows)]
+        let ok = {
+            use std::os::windows::fs::FileExt;
+            let mut done = 0usize;
+            let mut res = Ok(());
+            while done < buf.len() {
+                match file.seek_read(&mut buf[done..], loc.offset + done as u64) {
+                    Ok(0) => {
+                        res = Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+                        break;
+                    }
+                    Ok(n) => done += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        res = Err(e);
+                        break;
+                    }
+                }
+            }
+            res.is_ok()
+        };
+        #[cfg(not(windows))]
+        let ok = false;
+        if !ok {
+            return Some(Found::Damaged);
+        }
+        if loc.hash16 != blake3::hash(&buf).as_bytes()[..16] {
+            return Some(Found::Damaged);
+        }
+        Some(Found::Blob(Arc::from(buf)))
+    }
+
+    fn append(&self, name: &str, blob: &[u8], replace: bool) -> bool {
+        let Some(key) = parse_name_key(name) else { return false };
+        if !replace && self.state.read().unwrap_or_else(|e| e.into_inner()).known.contains_key(&key) {
+            return true;
+        }
+        let Ok(len_u32) = u32::try_from(blob.len()) else { return false };
+        let shard = key[0] & ((PACK_SHARDS - 1) as u8);
+        let hdr = header(blob);
+        let hash16: [u8; 16] = hdr[16..HEADER].try_into().unwrap();
+        let began = Instant::now();
+        let written = {
+            let mut writers = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = std::fs::create_dir_all(&self.dir);
+            if writers[shard as usize].is_none() {
+                writers[shard as usize] = OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .read(true)
+                    .open(shard_path(&self.dir, shard))
+                    .ok();
+            }
+            let Some(file) = writers[shard as usize].as_mut() else {
+                return false;
+            };
+            file.seek(SeekFrom::End(0)).and_then(|end| {
+                file.write_all(&hdr)?;
+                file.write_all(blob)?;
+                Ok(end + HEADER as u64)
+            })
+        };
+        COUNTS.write.add(began.elapsed());
+        match written {
+            Ok(payload_offset) => {
+                {
+                    let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+                    guard.known.insert(
+                        key,
+                        PackLoc {
+                            shard,
+                            offset: payload_offset,
+                            len: len_u32,
+                            hash16,
+                        },
+                    );
+                    guard.dirty = true;
+                }
+                COUNTS.written.fetch_add(1, Relaxed);
+                COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+                true
+            }
+            Err(e) => {
+                if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
+                    tracing::warn!(error = %e, dir = %self.dir.display(), "pipeline blobs: pack write failed");
+                }
+                false
+            }
+        }
+    }
+
+    fn flush_index(&self) {
+        let snapshot: Vec<([u8; 16], PackLoc)> = {
+            let mut guard = self.state.write().unwrap_or_else(|e| e.into_inner());
+            if !guard.dirty {
+                return;
+            }
+            guard.dirty = false;
+            guard.known.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        let _ = std::fs::create_dir_all(&self.dir);
+        let idx = index_path(&self.dir);
+        let tmp = idx.with_extension(format!("{}.tmp", std::process::id()));
+        let mut out = Vec::with_capacity(PACK_IDX_MAGIC.len() + snapshot.len() * PACK_ENTRY_BYTES);
+        out.extend_from_slice(PACK_IDX_MAGIC);
+        for (key, loc) in snapshot {
+            out.extend_from_slice(&key);
+            out.push(loc.shard);
+            out.extend_from_slice(&loc.offset.to_le_bytes());
+            out.extend_from_slice(&loc.len.to_le_bytes());
+            out.extend_from_slice(&loc.hash16);
+        }
+        if std::fs::write(&tmp, &out).is_ok() {
+            if std::fs::rename(&tmp, &idx).is_err() {
+                let _ = std::fs::remove_file(&idx);
+                let _ = std::fs::rename(&tmp, &idx);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 struct Store {
     entries: Option<PathBuf>,
+    pack: Option<Arc<Pack>>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
@@ -106,6 +343,14 @@ struct Store {
     /// for the run's store, given outright by tests so that none of them
     /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
     retained_cap: u64,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(pack) = &self.pack {
+            pack.flush_index();
+        }
+    }
 }
 
 /// The blobs retained in process with no folder for them ([`retain`]):
@@ -174,11 +419,15 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+        let pack = entries.as_deref().map(Pack::open);
+        Self { entries, pack, pending: Arc::default(), retained: Mutex::default(), retained_cap }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        if self.pack.as_ref().is_some_and(|p| p.contains(name)) {
             return true;
         }
         self.entries.as_ref().is_some_and(|dir| {
@@ -554,6 +803,12 @@ fn read(store: &Store, name: &str) -> Found {
     let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
+    if let Some(pack) = &store.pack
+        && let Some(found) = pack.read_blob(name)
+    {
+        COUNTS.read.add(began.elapsed());
+        return found;
+    }
     let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
@@ -563,7 +818,19 @@ fn read(store: &Store, name: &str) -> Found {
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
-            if whole { Found::Blob(Arc::from(&bytes[HEADER..])) } else { Found::Damaged }
+            if whole {
+                let blob: Arc<[u8]> = Arc::from(&bytes[HEADER..]);
+                if let Some(pack) = &store.pack {
+                    let _ = send(Job::PackMigrate {
+                        pack: pack.clone(),
+                        name: name.to_owned(),
+                        blob: blob.clone(),
+                    });
+                }
+                Found::Blob(blob)
+            } else {
+                Found::Damaged
+            }
         }
     };
     COUNTS.read.add(began.elapsed());
@@ -803,7 +1070,11 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { dir: PathBuf, pack: Option<Arc<Pack>>, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    /// Migrates a legacy loose blob into the indexed shard pack in the background.
+    PackMigrate { pack: Arc<Pack>, name: String, blob: Arc<[u8]> },
+    /// Flushes the pack index to disk.
+    FlushIndex(Arc<Pack>),
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -821,6 +1092,7 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
     if !send(Job::Entry {
         dir: dir.clone(),
+        pack: store.pack.clone(),
         pending: store.pending.clone(),
         name: name.to_owned(),
         blob,
@@ -865,11 +1137,28 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
+                    Job::Entry { dir, pack, pending, name, blob, replace } => {
+                        if let Some(pack) = pack {
+                            if !pack.append(&name, &blob, replace) {
+                                write(&dir, &name, &blob, replace);
+                            }
+                        } else {
+                            write(&dir, &name, &blob, replace);
+                        }
                         forget(&pending, &name, &blob);
                     }
+                    Job::PackMigrate { pack, name, blob } => {
+                        let _ = pack.append(&name, &blob, false);
+                    }
+                    Job::FlushIndex(pack) => {
+                        pack.flush_index();
+                    }
                     Job::Created => {
+                        if let Some(store) = store()
+                            && let Some(pack) = &store.pack
+                        {
+                            pack.flush_index();
+                        }
                         save_created();
                         say("a save of the list");
                     }
@@ -947,9 +1236,19 @@ pub(crate) fn save_soon() {
 /// At the end (`end_title`): waits up to 2 s for the
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
+    if let Some(store) = store()
+        && let Some(pack) = &store.pack
+    {
+        let _ = send(Job::FlushIndex(pack.clone()));
+    }
     let began = Instant::now();
     while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    if let Some(store) = store()
+        && let Some(pack) = &store.pack
+    {
+        pack.flush_index();
     }
     say("the end");
 }

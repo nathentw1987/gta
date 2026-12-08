@@ -167,6 +167,11 @@ pub(crate) extern "system" fn wait(
         let frame = FRAME.fetch_add(1, Ordering::Relaxed) + 1;
         // The title's frame as it begins one: the origin event's new token.
         larp_tracy::frame_mark_named!("title frame (origin event)");
+        static LAST_ORIGIN: Mutex<Option<Instant>> = Mutex::new(None);
+        let now = Instant::now();
+        if let Some(prev) = LAST_ORIGIN.lock().unwrap_or_else(|e| e.into_inner()).replace(now) {
+            crate::pipeline::note_frame_duration_us(now.saturating_duration_since(prev).as_micros() as u64);
+        }
         crate::host::tick();
         crate::stall::start();
         crate::reflex::submit_begin();

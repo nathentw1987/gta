@@ -279,6 +279,19 @@ fn bound_to() -> Option<usize> {
     *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
+/// On homogeneous 5..=6-core hosts (e.g. 6C/6T without SMT), reserves the
+/// highest core for OS/audio/driver/background work so title recording and
+/// frame threads do not oversubscribe all physical cores.
+fn homogeneous_reserved_mask(allowed: u64) -> Option<u64> {
+    let count = allowed.count_ones();
+    if (5..=6).contains(&count) {
+        let highest = 1u64 << (63 - allowed.leading_zeros());
+        Some(allowed & !highest)
+    } else {
+        None
+    }
+}
+
 fn chosen() -> Option<usize> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
@@ -294,6 +307,14 @@ fn chosen() -> Option<usize> {
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
     if wanted == 0 || wanted == allowed as u64 {
+        if let Some(reserved) = homogeneous_reserved_mask(allowed as u64) {
+            tracing::info!(
+                bound = listed(reserved),
+                free = listed(allowed as u64),
+                "thread placement: homogeneous 5-6 core host; reserving 1 core for audio, driver and background workers"
+            );
+            return Some(reserved as usize);
+        }
         tracing::info!(
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
@@ -646,5 +667,12 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn homogeneous_six_core_reserves_one_core() {
+        assert_eq!(super::homogeneous_reserved_mask(0b11_1111), Some(0b01_1111));
+        assert_eq!(super::homogeneous_reserved_mask(0b1111_1111), None);
+        assert_eq!(super::homogeneous_reserved_mask(0b1111), None);
     }
 }
