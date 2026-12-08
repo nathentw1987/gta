@@ -507,6 +507,54 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
+/// How the last pipeline made on a thread met its blob (diagnostics): what
+/// [`read`] found, and the time of each try. `make/waitinfo.rs` reads it for the
+/// line of a draw's wait.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tried {
+    pub(crate) found: Meeting,
+    /// [`read`]'s time: the store's lookup, file read and check; zero with
+    /// no store.
+    pub(crate) read: Duration,
+    /// The driver creating the pipeline from the blob, taken or refused; the
+    /// read is [`Tried::read`].
+    pub(crate) from_blob: Duration,
+    /// The host's create without a blob (the driver's compile); the rest of
+    /// a making (translation, root signature, the read) is not in it.
+    pub(crate) compile: Duration,
+}
+
+/// What a pipeline's blob was (diagnostics).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Meeting {
+    /// On disk, and the pipeline was created from it.
+    Loaded,
+    /// No entry: compiled, and the blob written.
+    Absent,
+    /// An entry that was short, of another tag or did not match its hash.
+    Damaged,
+    /// On disk, and the host refused it.
+    Refused,
+    /// No store (blobs off): compiled, nothing written.
+    NoStore,
+}
+
+#[cfg(feature = "diagnostics")]
+thread_local! {
+    /// The last [`Tried`] on this thread ([`take_tried`]).
+    static TRIED: std::cell::Cell<Option<Tried>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the last pipeline made on this thread met, once ([`Tried`]), set
+/// also when its compile then failed. A making does not nest on a thread:
+/// nothing the host's creation calls (`host.rs`) makes another `Pending`.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn take_tried() -> Option<Tried> {
+    TRIED.take()
+}
+
 /// Runs `f` counting the pipelines it creates as in play: made by a title
 /// thread that waited for them ([`super::make::wait_for`]).
 pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
@@ -700,7 +748,20 @@ fn pipeline_in<T>(
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
+    #[cfg(feature = "diagnostics")]
+    let refused_in = std::cell::Cell::new(None::<Duration>);
+    #[cfg(feature = "diagnostics")]
+    let damaged = std::cell::Cell::new(false);
+    #[cfg(feature = "diagnostics")]
+    let reading = Instant::now();
+    let met = store.map_or(Found::Absent, |store| read(store, name));
+    #[cfg(feature = "diagnostics")]
+    let read_in = if store.is_some() {
+        reading.elapsed()
+    } else {
+        Duration::ZERO
+    };
+    let (found, replace) = match met {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -710,6 +771,13 @@ fn pipeline_in<T>(
             match made {
                 Ok(pso) => {
                     let driver = created.elapsed();
+                    #[cfg(feature = "diagnostics")]
+                    TRIED.set(Some(Tried {
+                        found: Meeting::Loaded,
+                        read: read_in,
+                        from_blob: driver,
+                        compile: Duration::ZERO,
+                    }));
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -738,6 +806,8 @@ fn pipeline_in<T>(
                              counts line has them by code"
                         );
                     }
+                    #[cfg(feature = "diagnostics")]
+                    refused_in.set(Some(created.elapsed()));
                     (format!("its blob refused: {e}"), true)
                 }
             }
@@ -748,15 +818,31 @@ fn pipeline_in<T>(
         }
         Found::Damaged => {
             COUNTS.damaged.fetch_add(1, Relaxed);
+            #[cfg(feature = "diagnostics")]
+            damaged.set(true);
             ("its blob damaged".to_owned(), true)
         }
     };
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
     let driver = created.elapsed();
+    // Recorded before a failed compile returns: what the store met is known.
+    #[cfg(feature = "diagnostics")]
+    TRIED.set(Some(Tried {
+        found: match (refused_in.get(), damaged.get(), store.is_none()) {
+            (Some(_), _, _) => Meeting::Refused,
+            (None, true, _) => Meeting::Damaged,
+            (None, false, true) => Meeting::NoStore,
+            (None, false, false) => Meeting::Absent,
+        },
+        read: read_in,
+        from_blob: refused_in.get().unwrap_or(Duration::ZERO),
+        compile: driver,
+    }));
+    let pso = pso?;
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

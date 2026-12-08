@@ -493,6 +493,163 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some("OFF")));
 }
 
+#[cfg(feature = "diagnostics")]
+#[test]
+fn each_meeting_with_the_blob_store_is_recorded_for_the_making() {
+    let scratch = Scratch::new();
+    let driver = Driver::default();
+    take_tried();
+
+    // No entry: compiled, and no time creating from a blob.
+    let store = disk(&scratch.0, A);
+    driver.request(&store, BLOB_A, false);
+    let tried = take_tried().unwrap();
+    assert_eq!(tried.found, Meeting::Absent);
+    assert_eq!(tried.from_blob, Duration::ZERO);
+    await_persistence(&store, BLOB_A);
+    drop(store);
+
+    // The entry, taken: no compile.
+    let store = disk(&scratch.0, A);
+    driver.request(&store, BLOB_A, false);
+    let tried = take_tried().unwrap();
+    assert_eq!(tried.found, Meeting::Loaded);
+    assert_eq!(tried.compile, Duration::ZERO);
+
+    // The entry, refused by the host: compiled after it.
+    driver.request(&store, BLOB_B, false);
+    assert_eq!(take_tried().unwrap().found, Meeting::Refused);
+    await_persistence(&store, BLOB_B);
+    drop(store);
+
+    // An entry that does not match its hash.
+    let store = disk(&scratch.0, A);
+    fs::write(
+        entry(&store),
+        b"not a blob entry, and long enough to have a header....",
+    )
+    .unwrap();
+    driver.request(&store, BLOB_A, false);
+    assert_eq!(take_tried().unwrap().found, Meeting::Damaged);
+
+    // A creation passed over for its entry says nothing, and nothing is left over.
+    let store = disk(&scratch.0, A);
+    await_persistence(&store, BLOB_A);
+    drop(store);
+    let store = disk(&scratch.0, A);
+    assert!(driver.request(&store, BLOB_A, true));
+    assert_eq!(take_tried(), None);
+
+    // Blobs off.
+    pipeline_in(
+        None,
+        PSO,
+        "graphics",
+        |_| Ok(()),
+        |_| Ok(Arc::<[u8]>::from(BLOB_A)),
+    )
+    .unwrap();
+    assert_eq!(take_tried().unwrap().found, Meeting::NoStore);
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn a_failed_compile_still_records_what_the_store_met_and_the_times() {
+    let scratch = Scratch::new();
+    let slow = Duration::from_millis(3);
+    // A creation that takes `slow`, and fails for a blob given or, if `fail`, always.
+    let create = |fail: bool| {
+        move |cached: Option<&[u8]>| {
+            std::thread::sleep(slow);
+            if fail || cached.is_some() {
+                Err(windows::core::Error::from(E_INVALIDARG))
+            } else {
+                Ok(Arc::<[u8]>::from(BLOB_A))
+            }
+        }
+    };
+    let blob_of = |pso: &Arc<[u8]>| Ok(pso.clone());
+    take_tried();
+
+    // No entry, and the compile fails: Absent, with the compile's time.
+    let store = disk(&scratch.0, A);
+    let result = pipeline_in(Some(&store), PSO, "graphics", create(true), blob_of);
+    assert!(result.is_err());
+    let tried = take_tried().unwrap();
+    assert_eq!(tried.found, Meeting::Absent);
+    assert_eq!(tried.from_blob, Duration::ZERO);
+    assert!(tried.compile >= slow);
+
+    // No entry, and it compiles: the same, and the entry is written.
+    pipeline_in(Some(&store), PSO, "graphics", create(false), blob_of).unwrap();
+    let tried = take_tried().unwrap();
+    assert_eq!(
+        (tried.found, tried.from_blob),
+        (Meeting::Absent, Duration::ZERO)
+    );
+    assert!(tried.compile >= slow);
+    await_persistence(&store, BLOB_A);
+    drop(store);
+
+    // An entry the host refuses, and a compile that fails after it: Refused,
+    // with the time of the refusal and of the compile.
+    let store = disk(&scratch.0, A);
+    let result = pipeline_in(Some(&store), PSO, "graphics", create(true), blob_of);
+    assert!(result.is_err());
+    let tried = take_tried().unwrap();
+    assert_eq!(tried.found, Meeting::Refused);
+    assert!(tried.from_blob >= slow && tried.compile >= slow);
+}
+
+/// The read of an entry is [`Tried::read`]'s, and the driver's creation from
+/// it is [`Tried::from_blob`]'s: the read ends before the creation begins.
+#[cfg(feature = "diagnostics")]
+#[test]
+fn the_read_of_an_entry_is_timed_apart_from_the_creation_from_it() {
+    let scratch = Scratch::new();
+    let slow = Duration::from_millis(3);
+    let blob_of = |pso: &Arc<[u8]>| Ok(pso.clone());
+    let own = |_: Option<&[u8]>| Ok(Arc::<[u8]>::from(BLOB_A));
+    take_tried();
+
+    // The entry on disk, and the writer's queue empty.
+    let store = disk(&scratch.0, A);
+    pipeline_in(Some(&store), PSO, "graphics", own, blob_of).unwrap();
+    await_persistence(&store, BLOB_A);
+    drop(store);
+
+    let store = disk(&scratch.0, A);
+    let creating = std::cell::Cell::new(None::<Instant>);
+    let called = Instant::now();
+    pipeline_in(
+        Some(&store),
+        PSO,
+        "graphics",
+        |cached: Option<&[u8]>| {
+            creating.set(Some(Instant::now()));
+            std::thread::sleep(slow);
+            assert_eq!(cached, Some(BLOB_A));
+            Ok(Arc::<[u8]>::from(BLOB_A))
+        },
+        blob_of,
+    )
+    .unwrap();
+    let ended = Instant::now();
+    let creating = creating.get().unwrap();
+    let tried = take_tried().unwrap();
+    assert_eq!(tried.found, Meeting::Loaded);
+    // A file read: some time, all of it before the creation.
+    assert!(tried.read > Duration::ZERO);
+    assert!(tried.read <= creating - called);
+    // The creation's time, and the read not in it.
+    assert!(tried.from_blob >= slow);
+    assert!(tried.read + tried.from_blob <= ended - called);
+
+    // No store: no read.
+    pipeline_in(None, PSO, "graphics", own, blob_of).unwrap();
+    assert_eq!(take_tried().unwrap().read, Duration::ZERO);
+}
+
 /// The only user of [`in_play`] among the tests, so no other test writes
 /// these counters.
 #[test]
