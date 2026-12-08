@@ -2813,14 +2813,34 @@ struct Objects {
     fed: crate::host::FastMap<usize, Fed>,
     /// By resource: Maps not yet closed by an Unmap.
     open: crate::host::FastMap<usize, Open>,
-    /// Each video player's set at its last write-back.
-    last_set: crate::host::FastMap<usize, u32>,
+    /// Each video player's `(set, last_frame)` at its last write-back.
+    last_set: crate::host::FastMap<usize, (u32, u64)>,
     /// With diagnostics: what is known of each title texture, by resource.
     #[cfg(feature = "diagnostics")]
     seen: crate::host::FastMap<usize, Seen>,
 }
 
 static OBJECTS: Mutex<Option<Objects>> = Mutex::new(None);
+static FILLED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FILLED_MIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+static FILLED_MAX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_SET_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+const LAST_SET_IDLE_FRAMES: u64 = 1800;
+
+impl Objects {
+    fn sync_filled_bounds(&self) {
+        use std::sync::atomic::Ordering::Release;
+        FILLED_COUNT.store(self.filled.len(), Release);
+        if let (Some(&min), Some(&max)) = (self.filled.keys().next(), self.filled.keys().next_back()) {
+            FILLED_MIN.store(min, Release);
+            FILLED_MAX.store(max.saturating_add(1), Release);
+        } else {
+            FILLED_MIN.store(u64::MAX, Release);
+            FILLED_MAX.store(0, Release);
+        }
+    }
+}
 
 fn with_objects<R>(f: impl FnOnce(&mut Objects) -> R) -> R {
     let mut g = OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2903,7 +2923,9 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     if kind != crate::resource::Creation::PlacedView {
         if let Some((memory, _)) = crate::resource::texture_memory(resource) {
             with_objects(|o| {
-                o.filled.remove(&(memory as u64));
+                if o.filled.remove(&(memory as u64)).is_some() {
+                    o.sync_filled_bounds();
+                }
             });
         }
     }
@@ -2916,14 +2938,59 @@ pub(crate) fn object_created(resource: crate::object::This, kind: crate::resourc
     }
 }
 
-/// The title released texture `resource`: what was kept for it goes.
-pub(crate) fn object_released(resource: crate::object::This) {
+/// The title released texture `resource`: what was kept for it goes, and any
+/// `filled` entry at `memory` is pruned once no live texture remains there.
+pub(crate) fn object_released(resource: crate::object::This, memory: Option<u64>) {
+    let still_live = memory.is_some_and(crate::resource::has_live_texture_at);
+    object_released_with(resource, memory, still_live);
+}
+
+fn object_released_with(resource: crate::object::This, memory: Option<u64>, still_live: bool) {
     with_objects(|o| {
         let key = resource as usize;
         o.fed.remove(&key);
         o.open.remove(&key);
         #[cfg(feature = "diagnostics")]
         o.seen.remove(&key);
+        if let Some(address) = memory
+            && !still_live
+            && o.filled.remove(&address).is_some()
+        {
+            o.sync_filled_bounds();
+        }
+    });
+}
+
+/// Drops `Objects::filled` records whose start addresses lie in remapped title memory `[at, at + len)`.
+pub(crate) fn remapped(at: usize, len: usize) {
+    use std::sync::atomic::Ordering::Acquire;
+    if len == 0 || FILLED_COUNT.load(Acquire) == 0 {
+        return;
+    }
+    let start = at as u64;
+    let end = start.saturating_add(len as u64);
+    if end <= FILLED_MIN.load(Acquire) || start >= FILLED_MAX.load(Acquire) {
+        return;
+    }
+    with_objects(|o| {
+        if o.filled.range(start..end).next().is_some() {
+            o.filled.retain(|&addr, _| addr < start || addr >= end);
+            o.sync_filled_bounds();
+        }
+    });
+}
+
+/// Prunes stale `Objects::last_set` player tracking entries that have gone idle.
+pub(crate) fn prune_stale(frame: u64) {
+    if LAST_SET_COUNT.load(Relaxed) == 0 {
+        return;
+    }
+    with_objects(|o| {
+        if frame > LAST_SET_IDLE_FRAMES {
+            o.last_set
+                .retain(|_, (_, last_frame)| frame.saturating_sub(*last_frame) < LAST_SET_IDLE_FRAMES);
+        }
+        LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
     });
 }
 
@@ -3077,9 +3144,13 @@ fn lock_written(resource: crate::object::This, mode: u8, flagged: bool, wrote: b
     // Recorded before the host copy is looked for: one made from here on is
     // filled from this memory at its making (`object_made`).
     with_objects(|o| {
+        let inserted = !o.filled.contains_key(&address);
         let p = o.filled.entry(address).or_default();
         p.fill = Fill::Unmap;
         p.told = true;
+        if inserted {
+            o.sync_filled_bounds();
+        }
     });
     let host = crate::resource::host_copy_made(resource);
     if wrote {
@@ -3356,6 +3427,7 @@ fn feed_made(
     }
     let frame = crate::frame::current();
     with_objects(|o| {
+        let inserted = !o.filled.contains_key(&address);
         let p = o.filled.entry(address).or_default();
         p.fill = fill;
         p.told |= !matches!(fill, Fill::Made);
@@ -3366,6 +3438,9 @@ fn feed_made(
         p.hash = hash;
         p.frame = frame;
         p.checked = 0;
+        if inserted {
+            o.sync_filled_bounds();
+        }
     });
     uploaded
 }
@@ -3391,6 +3466,7 @@ fn stated(address: u64, fill: Fill, from: u32) {
     }
     let frame = crate::frame::current();
     with_objects(|o| {
+        let inserted = !o.filled.contains_key(&address);
         let p = o.filled.entry(address).or_default();
         p.fill = fill;
         p.told = true;
@@ -3401,6 +3477,9 @@ fn stated(address: u64, fill: Fill, from: u32) {
         p.hash = None;
         p.frame = frame;
         p.checked = 0;
+        if inserted {
+            o.sync_filled_bounds();
+        }
     });
 }
 
@@ -3418,7 +3497,8 @@ pub fn video_written(windows: crate::streamed::Windows, player: usize, set: u32,
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     add(VIDEO_WRITEBACKS, 1);
-    if with_objects(|o| o.last_set.insert(player, set)) == Some(set) {
+    let frame = crate::frame::current();
+    if record_last_set(player, set, frame) == Some(set) {
         add(VIDEO_SAME_SET, 1);
     }
     for &(plane, at) in planes {
@@ -4906,5 +4986,58 @@ pub mod mips {
                  levels; last events (+n load to n levels, -n drop, =n no change, ?n asked, @frame) {history}"
             );
         }
+    }
+}
+
+fn record_last_set(player: usize, set: u32, frame: u64) -> Option<u32> {
+    with_objects(|o| {
+        let prev = o.last_set.insert(player, (set, frame)).map(|(prev_set, _)| prev_set);
+        LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
+        prev
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filled_prunes_on_remap_and_release_when_no_live_texture_remains() {
+        let addr_a = 0x7000_1000_u64;
+        let addr_b = 0x7000_8000_u64;
+        with_objects(|o| {
+            o.filled.insert(addr_a, Filled { told: true, ..Filled::default() });
+            o.filled.insert(addr_b, Filled { told: true, ..Filled::default() });
+            o.sync_filled_bounds();
+        });
+
+        // Release when a live texture still remains at `addr_a` keeps `addr_a`.
+        object_released_with(0x1111usize as crate::object::This, Some(addr_a), true);
+        assert!(with_objects(|o| o.filled.contains_key(&addr_a)));
+
+        // Release when no live texture remains removes `addr_a`, preserves `addr_b`.
+        object_released_with(0x1111usize as crate::object::This, Some(addr_a), false);
+        assert!(with_objects(|o| !o.filled.contains_key(&addr_a) && o.filled.contains_key(&addr_b)));
+
+        // Remapping over `addr_b` removes `addr_b` and updates bounds.
+        remapped(addr_b as usize, 4096);
+        assert!(with_objects(|o| !o.filled.contains_key(&addr_b)));
+        assert_eq!(FILLED_COUNT.load(std::sync::atomic::Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn last_set_prunes_stale_players_and_keeps_active_ones() {
+        let old_player = 0xDEAD_0001;
+        let active_player = 0xBEEF_0002;
+        assert_eq!(record_last_set(old_player, 1, 100), None);
+        assert_eq!(record_last_set(active_player, 2, 2000), None);
+
+        prune_stale(100 + LAST_SET_IDLE_FRAMES);
+        with_objects(|o| {
+            assert!(!o.last_set.contains_key(&old_player));
+            assert_eq!(o.last_set.get(&active_player), Some(&(2, 2000)));
+            o.last_set.remove(&active_player);
+            LAST_SET_COUNT.store(o.last_set.len(), Relaxed);
+        });
     }
 }

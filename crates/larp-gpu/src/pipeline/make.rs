@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::Shader;
+use super::{PipelineKey, Shader};
 use super::host::{GraphicsState, HostPipeline};
 
 /// What a host pipeline is made from, and the host pipeline once made.
@@ -49,7 +49,7 @@ pub(crate) struct Pending {
     maker: AtomicU32,
     made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
-    key: String,
+    key: PipelineKey,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
     asked: AtomicU64,
     /// It was made with nothing asking for it and released
@@ -119,7 +119,7 @@ impl Pending {
             queue_state: AtomicU8::new(NOT_QUEUED),
             maker: AtomicU32::new(0),
             made: OnceLock::new(),
-            key: quad_key(&base.key),
+            key: base.key.quad_key(),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
             world: AtomicBool::new(false),
@@ -131,8 +131,8 @@ impl Pending {
     }
 
     /// What identifies it across runs ([`key_of`]).
-    pub(crate) fn key(&self) -> &str {
-        &self.key
+    pub(crate) fn key(&self) -> PipelineKey {
+        self.key
     }
 
     /// Makes the host pipeline, and keeps it if it is a compute pipeline,
@@ -178,7 +178,7 @@ impl Pending {
         // pipelines that draws asked for in earlier runs (`drawn-pipelines.txt`)
         // are also kept resident unless opted out or Windows commit headroom is low.
         let compute = self.computes();
-        let keep_drawn = !compute && keep_drawn_pipeline(&self.key);
+        let keep_drawn = !compute && keep_drawn_pipeline(self.key);
         // A quad mask variant is kept once made, under the same commit
         // guard as the drawn ones: the runs list a few hundred
         // (`super::created::note_quad`) and make them while the title is
@@ -196,7 +196,7 @@ impl Pending {
         // A pipeline made only for its blob, whose blob the warm manifest
         // names and is on disk, is passed over without being described
         // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        let expected = if warming { super::manifest::expected(self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -212,14 +212,14 @@ impl Pending {
                 let name = super::blobs::take_last_name();
                 let checked = match (decision, expected.as_deref()) {
                     (super::manifest::Warm::Verify, Some(expected)) => {
-                        super::manifest::verified(&self.key, expected, name.as_deref())
+                        super::manifest::verified(self.key, expected, name.as_deref())
                     }
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key, name, super::samplers::take_run_own());
                 } else if !checked {
-                    super::manifest::forget(&self.key);
+                    super::manifest::forget(self.key);
                 }
                 (made, passed)
             },
@@ -229,7 +229,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(self.key, name, super::samplers::take_run_own());
                 }
                 made
             },
@@ -320,7 +320,7 @@ impl Pending {
         let named: Vec<String> = self
             .shaders
             .iter()
-            .map(|s| format!("{} {} {}", s.stage, s.hash, entry_name(&s.container).unwrap_or("?")))
+            .map(|s| format!("{} {} {}", s.stage, s.hash, s.entry_name().unwrap_or("?")))
             .collect();
         named.join(", ")
     }
@@ -331,35 +331,27 @@ impl Pending {
 pub(crate) fn key_of_described<'a>(
     shaders: impl Iterator<Item = (&'a str, &'a str)>,
     described: &str,
-) -> String {
+) -> PipelineKey {
     let mut key = blake3::Hasher::new();
     for (stage, hash) in shaders {
         key.update(stage.as_bytes());
         key.update(hash.as_bytes());
     }
     key.update(described.as_bytes());
-    key.finalize().to_hex()[..32].to_owned()
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&key.finalize().as_bytes()[..16]);
+    PipelineKey(out)
 }
 
 /// What identifies a title pipeline across runs: its shaders, by stage and
 /// container hash, and all its graphics state holds.
 #[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn key_of<'a>(shaders: impl Iterator<Item = (&'a str, &'a str)>, graphics: Option<&GraphicsState>) -> String {
+pub(crate) fn key_of<'a>(
+    shaders: impl Iterator<Item = (&'a str, &'a str)>,
+    graphics: Option<&GraphicsState>,
+) -> PipelineKey {
     let described = graphics.map(GraphicsState::describe);
     key_of_described(shaders, described.as_deref().unwrap_or(""))
-}
-
-/// The title's name of a shader (`PS_<name>_<hash>_Wrapped`), as its
-/// container holds it (diagnostics).
-#[cfg(feature = "diagnostics")]
-fn entry_name(container: &[u8]) -> Option<&str> {
-    const END: &[u8] = b"_Wrapped";
-    let end = container.windows(END.len()).position(|w| w == END)? + END.len();
-    let start = container[..end]
-        .iter()
-        .rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
-        .map_or(0, |i| i + 1);
-    std::str::from_utf8(&container[start..end]).ok()
 }
 
 /// A draw or dispatch with `p` was dropped while it was being made
@@ -463,8 +455,8 @@ fn refresh_drawn_commit_guard() {
     }
 }
 
-fn drawn_before(key: &str) -> bool {
-    static DRAWN: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+fn drawn_before(key: PipelineKey) -> bool {
+    static DRAWN: OnceLock<std::collections::HashSet<PipelineKey>> = OnceLock::new();
     DRAWN
         .get_or_init(|| {
             refresh_drawn_commit_guard();
@@ -475,7 +467,7 @@ fn drawn_before(key: &str) -> bool {
             );
             drawn
         })
-        .contains(key)
+        .contains(&key)
 }
 
 /// The host pipeline [`Pending::make`] ends with for a pipeline, or `None`
@@ -538,7 +530,7 @@ fn kept_under_commit_guard(wanted: bool, commit_low: bool) -> bool {
     wanted && !commit_low
 }
 
-fn keep_drawn_pipeline(key: &str) -> bool {
+fn keep_drawn_pipeline(key: PipelineKey) -> bool {
     keep_drawn_pipelines_enabled() && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed) && drawn_before(key)
 }
 
@@ -633,11 +625,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     {
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
-            super::created::note_quad(&base.key);
+            super::created::note_quad(base.key);
         }
         if !p.computes() {
             // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
+            super::created::note_drawn(p.key);
         }
     }
     if p.made.get().is_none() {
@@ -921,7 +913,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
                 frame,
                 pso = %p.key(),
                 quad = p.base.is_some(),
-                base_pso = p.base.as_ref().map(|base| base.key()),
+                base_pso = ?p.base.as_ref().map(|base| base.key()),
                 created_in_play = from_blob.n + compiled.n,
                 created_in_play_from_blob = from_blob.n,
                 from_blob_driver_ms = format_args!("{:.1}", from_blob.total_ms),
@@ -1270,20 +1262,15 @@ fn until_made(p: &Pending, left: Duration) {
     }
 }
 
-/// The key of the quad mask variant of the pipeline with `key`.
-fn quad_key(key: &str) -> String {
-    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
-}
-
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<PipelineKey, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
+    shared.get_or_insert_with(HashMap::new).entry(p.key).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1477,7 +1464,7 @@ fn listed() {
             // starts. `takes_quad_mask` keeps the guess to pipelines that can
             // take the mask at all.
             if let Some(g) = p.graphics.as_deref()
-                && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
+                && (with_variant.contains(&p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
@@ -2664,13 +2651,7 @@ mod tests {
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
-        let shader = Arc::new(Shader {
-            stage,
-            hash: name.to_owned(),
-            container: Default::default(),
-            translated: OnceLock::new(),
-            quad: OnceLock::new(),
-        });
+        let shader = Arc::new(Shader::for_test(stage, name));
         Arc::new(Pending::new(vec![shader], None))
     }
 
