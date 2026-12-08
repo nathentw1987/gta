@@ -196,7 +196,7 @@ pub fn run(
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {
         let series_s = matches!(console, Console::SeriesS);
-        if matches!(res, (3440, 1440) | (5120, 1440)) {
+        if uses_native_ultrawide(res) {
             let legacy = if larp_hle::modules::d3d12x::virtual_hud() {
                 anyhow::ensure!(!series_s, "experimental virtual HUD requires Series X");
                 let size = larp_hle::modules::d3d12x::selected_virtual_size(res)
@@ -296,6 +296,31 @@ pub fn run(
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
+}
+
+fn uses_native_ultrawide(size: (u32, u32)) -> bool {
+    matches!(size, (3440, 1440) | (3840, 1200) | (5120, 1440))
+}
+
+#[cfg(test)]
+#[test]
+fn native_ultrawide_modes_are_explicit_startup_choices() {
+    use larp_game::settings::{SETTINGS, When, size_of};
+
+    let setting = SETTINGS.iter().find(|s| s.env == Some("LARP_RESOLUTION")).unwrap();
+    assert!(matches!(setting.when, When::Start(_)));
+    for (label, size) in [
+        ("3840x1200", (3840, 1200)),
+        ("3440x1440", (3440, 1440)),
+        ("5120x1440", (5120, 1440)),
+    ] {
+        let choice = setting.choices.iter().find(|c| c.text == label);
+        assert_eq!(choice.map(|c| size_of(c.value)), Some(size), "{label}");
+        assert!(uses_native_ultrawide(size), "{label}");
+    }
+    assert!(!uses_native_ultrawide((3840, 2160)));
+    assert!(!uses_native_ultrawide((2560, 800)));
+    assert!(setting.choices.iter().all(|c| c.text != "2560x800"));
 }
 
 /// The folder compiled pipelines are kept in: `LARP_PIPELINE_CACHE_DIR`,
