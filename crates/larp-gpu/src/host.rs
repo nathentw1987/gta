@@ -14743,7 +14743,7 @@ impl Meter {
             };
             tracing::info!(
                 "times between presents over {} frames: shortest {:.1} ms, median {:.1}, 95th percentile {:.1}, 99th \
-                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}",
+                 {:.1}, longest {:.1}; change from one to the next: median {:.1} ms, 95th percentile {:.1}, largest {:.1}; total interval {} us",
                 times.len(),
                 at(&times, 0.0),
                 at(&times, 0.5),
@@ -14753,6 +14753,7 @@ impl Meter {
                 at(&steps, 0.5),
                 at(&steps, 0.95),
                 at(&steps, 1.0),
+                times.iter().map(|&us| u64::from(us)).sum::<u64>(),
             );
         }
         times.clear();

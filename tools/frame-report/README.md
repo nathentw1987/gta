@@ -13,8 +13,12 @@ tool compares instants in UTC and writes UTC timestamps ending in `Z`.
 It rejects missing offsets, invalid timestamps and empty or reversed intervals.
 
 The CSV keeps individual reports, selected by the timestamp of the presentation
-summary. The JSON gives FPS from frame-weighted milliseconds, the median of
-window P95 values and the largest reported interval. A full-run P95 cannot be
+summary. The JSON's `present_fps` divides the number of measured intervals by their
+combined duration across reports. `present_frames` gives its coverage. Older
+logs omit the interval total and contribute no intervals to this metric.
+The existing `fps` uses the host's latest one-second sample in each report,
+weighted by the report's frame count. It can differ from the full-window rate.
+The JSON also gives the median of window P95 values and the largest reported interval. A full-run P95 cannot be
 reconstructed from window percentiles. Boundaries select whole reports.
 
 Optional GPU columns need `LARP_CARD_TIMES=1` and a matching frame count.

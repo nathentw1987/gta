@@ -84,6 +84,9 @@ def windows(lines, start=None, end=None):
                 p95=number(line, r"95th percentile ([\d.]+)"),
                 worst=number(line, r"longest ([\d.]+)"),
             )
+            total = re.search(r"\btotal interval (\d+) us\b", line)
+            if total:
+                row["present_us"] = int(total[1])
         elif row and "dropped per frame:" in line and "ms" not in row:
             row.update({k: number(line, p) for k, p in HOST.items()})
         elif row and "card's time by what ran" in line:
@@ -120,6 +123,9 @@ def summarize(rows):
         return round(max(ratios), 2) if ratios else None
 
     metrics = {k: average(k) for k in (*HOST, *CARD)}
+    measured = [r for r in rows if r.get("present_us") is not None]
+    present_us = sum(r["present_us"] for r in measured)
+    present_frames = sum(r["frames"] for r in measured)
     memory = dict(
         peak_vram_used_mb=peak("vram_used_mb"),
         peak_vram_budget_percent=peak_percent("vram_used_mb", "vram_budget_mb"),
@@ -132,6 +138,8 @@ def summarize(rows):
         windows=len(rows),
         frames=sum(r["frames"] for r in rows),
         fps=round(1000 / metrics["ms"], 2),
+        present_fps=round(1_000_000 * present_frames / present_us, 2) if present_us else None,
+        present_frames=present_frames,
         median_window_p95=statistics.median(r["p95"] for r in rows),
         worst=max(r["worst"] for r in rows),
         **metrics,
