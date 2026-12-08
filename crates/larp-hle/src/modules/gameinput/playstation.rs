@@ -1088,6 +1088,70 @@ pub(super) fn mode() -> Mode {
     *MODE
 }
 
+/// Whether PlayStation pads are read beside the pads XInput lists. XInput
+/// does not say which HID device a pad is, so in `Auto` a pad a remapper
+/// (DS4Windows, Steam Input) also shows through XInput would be read twice:
+/// there they are read only while XInput lists none.
+#[cfg(any(windows, test))]
+pub(super) fn reads_hid(mode: Mode, xinput_lists_a_pad: bool) -> bool {
+    match mode {
+        Mode::Off => false,
+        Mode::Auto => !xinput_lists_a_pad,
+        Mode::Both => true,
+    }
+}
+
+/// One poll's choice, slot by slot, between XInput's pads and PlayStation
+/// HID pads. It decides from which slots XInput listed at the poll's start
+/// (slot 0): an XInput pad that appears mid-poll waits for the next poll
+/// instead of showing up beside its own HID pad, which `Auto` has read
+/// already because XInput listed none.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub(super) struct Poll {
+    xinput: [bool; super::PADS],
+    hid: Vec<(u64, PadState)>,
+}
+
+#[cfg(any(windows, test))]
+impl Poll {
+    /// Starts a poll whose XInput slots are `xinput`. `hid` replaces the
+    /// buffer's contents with the HID pads (as `pads_into` does), and is only
+    /// called when `mode` reads them beside those slots; the buffer is kept
+    /// from poll to poll.
+    pub(super) fn start(
+        &mut self,
+        mode: Mode,
+        xinput: [bool; super::PADS],
+        hid: impl FnOnce(&mut Vec<(u64, PadState)>),
+    ) {
+        self.xinput = xinput;
+        if reads_hid(mode, xinput.contains(&true)) {
+            hid(&mut self.hid);
+        } else {
+            self.hid.clear();
+        }
+    }
+
+    /// Whether `slot` is asked of XInput first.
+    pub(super) fn asks_xinput(&self, slot: usize) -> bool {
+        self.xinput[slot]
+    }
+
+    /// XInput has no pad in `slot` after all: it is empty for the rest of
+    /// the poll, so a HID pad can take it.
+    pub(super) fn xinput_gone(&mut self, slot: usize) {
+        self.xinput[slot] = false;
+    }
+
+    /// The HID pad for `slot` when XInput did not answer it: the HID pads
+    /// fill the empty slots in order.
+    pub(super) fn hid_pad(&self, slot: usize) -> Option<(u64, PadState)> {
+        let empty_before = self.xinput[..slot].iter().filter(|listed| !**listed).count();
+        self.hid.get(empty_before).copied()
+    }
+}
+
 /// Whether PlayStation capacitive touchpad world-map navigation should keep
 /// the `mapmouse` map camera hooks installed even under `LARP_CONTROLS=pad`.
 pub(crate) fn touchpad_map_enabled() -> bool {
@@ -1122,43 +1186,6 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
     let vendor = hex("vid_").or_else(|| hex("vid&0002"))?;
     let product = hex("pid_").or_else(|| hex("pid&"))?;
     Sony::of(vendor, product)
-}
-
-/// XInput does not identify the corresponding physical HID device. Prefer
-/// it in automatic mode. If both sources are requested, retain the slot of
-/// every connected HID pad unless that slot has been claimed by XInput.
-#[cfg(test)]
-pub(super) fn slots(
-    mode: Mode,
-    mut xinput: [Option<PadState>; super::PADS],
-    assigned: &mut [Option<u64>; super::PADS],
-    hid: impl FnOnce() -> Vec<(u64, PadState)>,
-) -> [Option<PadState>; super::PADS] {
-    if mode == Mode::Off || mode == Mode::Auto && xinput.iter().any(Option::is_some) {
-        assigned.fill(None);
-        return xinput;
-    }
-    let pads = hid();
-    for (slot, owner) in xinput.iter_mut().zip(assigned.iter_mut()) {
-        if slot.is_none()
-            && let Some((_, state)) = pads.iter().find(|(id, _)| Some(*id) == *owner)
-        {
-            *slot = Some(*state);
-        } else {
-            *owner = None;
-        }
-    }
-    for (id, state) in pads {
-        if assigned.contains(&Some(id)) {
-            continue;
-        }
-        let Some(slot) = xinput.iter().position(Option::is_none) else {
-            break;
-        };
-        xinput[slot] = Some(state);
-        assigned[slot] = Some(id);
-    }
-    xinput
 }
 
 #[cfg(windows)]
@@ -1446,7 +1473,7 @@ mod host {
         fn for_device(handle: HANDLE) -> Option<Self> {
             let mut data = 0;
             // SAFETY: the device is open and the output is writable.
-            if !unsafe { HidD_GetPreparsedData(handle, &mut data) } {
+            if unsafe { HidD_GetPreparsedData(handle, &mut data) } == 0 {
                 return None;
             }
             let mut caps = HIDP_CAPS::default();
@@ -1474,7 +1501,7 @@ mod host {
         buffer.fill(0);
         buffer[0] = id;
         // SAFETY: the buffer is as long as we say.
-        unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), buffer.len() as u32) }
+        (unsafe { HidD_GetFeature(handle, buffer.as_mut_ptr().cast(), buffer.len() as u32) } != 0)
     }
 
     /// Asks for the calibration report: it switches a pad on Bluetooth to
@@ -1500,7 +1527,7 @@ mod host {
                 )
             };
             let end = serial.iter().position(|&c| c == 0).unwrap_or(serial.len());
-            return ok
+            return (ok != 0)
                 .then(|| serial_mac(&String::from_utf16_lossy(&serial[..end])))
                 .flatten();
         }
@@ -1959,7 +1986,7 @@ mod host {
             ..Default::default()
         };
         // SAFETY: an open device and room for its attributes.
-        let ours = unsafe { HidD_GetAttributes(handle, &mut attributes) }
+        let ours = (unsafe { HidD_GetAttributes(handle, &mut attributes) } != 0)
             .then(|| Sony::of(attributes.VendorID, attributes.ProductID))
             .flatten();
         if let Some(pad) = ours
@@ -2087,67 +2114,56 @@ mod tests {
     use super::*;
 
     #[test]
-    fn automatic_input_prefers_the_remapper_in_any_slot_and_falls_back_to_hid() {
-        let physical = PadState {
-            buttons: A,
-            ..PadState::default()
-        };
-        let remapped = PadState {
-            buttons: Y,
-            ..PadState::default()
-        };
-        let mut assigned = [None; super::super::PADS];
-        let none = [None; super::super::PADS];
-        let xinput = [None, None, Some(remapped), None];
+    fn automatic_mode_reads_hid_pads_only_while_xinput_lists_none() {
+        assert!(reads_hid(Mode::Auto, false));
+        assert!(!reads_hid(Mode::Auto, true));
+        assert!(reads_hid(Mode::Both, true));
+        assert!(reads_hid(Mode::Both, false));
+        assert!(!reads_hid(Mode::Off, false));
+        assert!(!reads_hid(Mode::Off, true));
+    }
 
-        assert_eq!(
-            slots(Mode::Auto, none, &mut assigned, || vec![(1, physical)])[0],
-            Some(physical)
-        );
-        assert_eq!(
-            slots(Mode::Auto, xinput, &mut assigned, || panic!(
-                "HID not needed"
-            )),
-            xinput
-        );
-        assert_eq!(
-            slots(Mode::Off, none, &mut assigned, || panic!("HID disabled")),
-            none
-        );
-        assert_eq!(
-            slots(Mode::Auto, none, &mut assigned, || vec![(2, physical)])[0],
-            Some(physical)
-        );
+    fn pad(buttons: u32) -> PadState {
+        PadState {
+            buttons,
+            ..PadState::default()
+        }
     }
 
     #[test]
-    fn a_surviving_hid_pad_keeps_its_slot_through_disconnect_and_reconnect() {
-        let a = PadState {
-            buttons: A,
-            ..PadState::default()
-        };
-        let b = PadState {
-            buttons: B,
-            ..PadState::default()
-        };
-        let x = PadState {
-            buttons: X,
-            ..PadState::default()
-        };
-        let xinput = [None, Some(x), None, None];
-        let mut assigned = [None; super::super::PADS];
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(7, a), (8, b)]),
-            [Some(a), Some(x), Some(b), None]
-        );
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(8, b)]),
-            [None, Some(x), Some(b), None]
-        );
-        assert_eq!(
-            slots(Mode::Both, xinput, &mut assigned, || vec![(8, b), (9, a)]),
-            [Some(a), Some(x), Some(b), None]
-        );
+    fn an_xinput_pad_that_appears_mid_poll_waits_for_the_next_poll() {
+        // Auto, and XInput listed no pad at slot 0: the HID pad is read.
+        let mut poll = Poll::default();
+        poll.start(Mode::Auto, [false; super::super::PADS], |out| *out = vec![(7, pad(A))]);
+        assert_eq!(poll.hid_pad(0), Some((7, pad(A))));
+        // A remapper's XInput pad for that same DualSense turns up in slot 2
+        // during the poll: the poll still sees slot 2 as empty, and the one
+        // HID pad is already in slot 0, so it does not show up twice.
+        assert!(!poll.asks_xinput(2));
+        assert_eq!(poll.hid_pad(2), None);
+        // The next poll starts with slot 2 listed: no HID pad at all, not
+        // even the one the last poll read.
+        poll.start(Mode::Auto, [false, false, true, false], |_| panic!("HID not read beside XInput in Auto"));
+        assert!(poll.asks_xinput(2));
+        assert!((0..super::super::PADS).all(|slot| poll.hid_pad(slot).is_none()));
+    }
+
+    #[test]
+    fn a_slot_xinput_loses_mid_poll_is_free_for_hid_pads() {
+        let mut poll = Poll::default();
+        poll.start(Mode::Both, [false, true, false, false], |out| *out = vec![(7, pad(A)), (8, pad(B))]);
+        assert_eq!(poll.hid_pad(0), Some((7, pad(A))));
+        assert!(poll.asks_xinput(1));
+        poll.xinput_gone(1);
+        assert_eq!(poll.hid_pad(1), Some((8, pad(B))));
+        assert_eq!(poll.hid_pad(2), None);
+    }
+
+    #[test]
+    fn off_reads_no_hid_pad() {
+        let mut poll = Poll::default();
+        poll.start(Mode::Off, [false; super::super::PADS], |_| panic!("HID disabled"));
+        assert!((0..super::super::PADS).all(|slot| poll.hid_pad(slot).is_none()));
     }
 
     #[test]

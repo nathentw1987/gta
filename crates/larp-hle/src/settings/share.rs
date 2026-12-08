@@ -654,9 +654,9 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
         FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog, IShellItem,
         SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
     };
-    use windows::core::{HRESULT, PCWSTR, w};
+    use windows::core::{PCWSTR, WIN32_ERROR, w};
 
-    const ERROR_CANCELLED: u32 = 1223;
+    const ERROR_CANCELLED: WIN32_ERROR = WIN32_ERROR(1223);
     // SAFETY: COM on a thread of its own, initialised and uninitialised here;
     // every interface is released before `CoUninitialize`.
     unsafe {
@@ -682,7 +682,7 @@ fn pick_file(owner: isize, start: Option<&Path>) -> Result<Option<PathBuf>, Stri
             }
             let parent = (owner != 0).then(|| HWND(owner as *mut core::ffi::c_void));
             if let Err(e) = dialog.Show(parent) {
-                if e.code() == HRESULT::from_win32(ERROR_CANCELLED) {
+                if e.code() == ERROR_CANCELLED.to_hresult() {
                     return Ok(None);
                 }
                 return Err(e);
