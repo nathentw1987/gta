@@ -197,8 +197,19 @@ static REFUSED: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static MAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 static UNMAPS: [AtomicU64; CLASSES] = [const { AtomicU64::new(0) }; CLASSES];
 
+/// Returns whether reserved/tiled buffers must fall back to whole buffers
+/// under Wine (NVIDIA's Linux driver crashes in GPU VA mapping under vkd3d
+/// sparse binding; AMD/RADV supports sparse tiled buffers on Wine cleanly
+/// unless `LARP_WINE_NO_SPARSE` explicitly forces whole buffers).
+fn wine_no_sparse(env: Option<&str>, on_wine: bool, is_amd: bool) -> bool {
+    match env.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "0" | "off" | "false"),
+        None => on_wine && !is_amd,
+    }
+}
+
 /// The device's tiled resources tier (0 where it is not known).
-fn tier(device: &ID3D12Device) -> i32 {
+fn tier(device: &ID3D12Device, is_amd: bool) -> i32 {
     let known = TIER.load(Ordering::Relaxed);
     if known >= 0 {
         return known;
@@ -213,16 +224,14 @@ fn tier(device: &ID3D12Device) -> i32 {
     // capture: a replay builds the structures again in buffers it maps itself, and one of a
     // capture with reserved buffers stopped the card in a structure build (NVIDIA Nsight
     // Graphics 2026.4 under Proton; whether the mappings are why is not shown).
-    // `LARP_WINE_NO_SPARSE` (on by default under Wine; `=0` turns it off): no reserved
-    // buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d) ended with the
-    // whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
+    // `LARP_WINE_NO_SPARSE` (on by default on non-AMD GPUs under Wine; `=0` turns it off):
+    // no reserved buffers. A session on an RTX 5070 Ti (driver 620.73, Proton + vkd3d)
+    // ended with the whole PC down, the kernel saying `intermapRegisterDmaMapping: Failed to insert new
     // mapping node` and `gpu_vaspace.c:1846/4155` asserts: the GPU virtual address space
     // map/unmap paths that vkd3d's sparse binding (UpdateTileMappings -> vkQueueBindSparse)
-    // drives at every chunk map/unmap. Whole buffers take no such path.
-    let no_sparse = match std::env::var("LARP_WINE_NO_SPARSE") {
-        Ok(v) => v != "0",
-        Err(_) => crate::host::on_wine(),
-    };
+    // drives at every chunk map/unmap. Whole buffers take no such path; AMD RADV keeps sparse enabled.
+    let env_no_sparse = std::env::var("LARP_WINE_NO_SPARSE").ok();
+    let no_sparse = wine_no_sparse(env_no_sparse.as_deref(), crate::host::on_wine(), is_amd);
     if tier >= D3D12_TILED_RESOURCES_TIER_1.0 && no_sparse {
         tracing::warn!(
             tier,
@@ -298,7 +307,7 @@ impl Sparse {
     /// whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        if tier(&host.device, host.is_amd()) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
             return None;
         }
         let width = round_up_to_chunk(size, chunk)?;
@@ -651,5 +660,28 @@ mod span_tests {
     fn overflowing_span_end_saturates_at_buffer_end() {
         assert_eq!(span_chunks(16, 4, 15, u64::MAX), Some((3, 3)));
         assert_eq!(span_chunks(16, 4, 8, u64::MAX), Some((2, 3)));
+    }
+
+    #[test]
+    fn wine_no_sparse_enables_amd_under_wine_and_respects_overrides() {
+        use super::wine_no_sparse;
+
+        // Defaults when env var is unset or blank: only non-AMD on Wine falls back to whole buffers.
+        assert!(!wine_no_sparse(None, false, false));
+        assert!(!wine_no_sparse(None, false, true));
+        assert!(wine_no_sparse(None, true, false));
+        assert!(!wine_no_sparse(None, true, true));
+        assert!(!wine_no_sparse(Some("   "), true, true));
+        assert!(wine_no_sparse(Some(""), true, false));
+
+        // Explicit disables undo fallback on Wine NVIDIA.
+        assert!(!wine_no_sparse(Some("0"), true, false));
+        assert!(!wine_no_sparse(Some(" 0 "), true, false));
+        assert!(!wine_no_sparse(Some("OFF"), true, false));
+        assert!(!wine_no_sparse(Some("false"), true, false));
+
+        // Explicit enables force whole buffers even on Wine AMD or Windows.
+        assert!(wine_no_sparse(Some("1"), true, true));
+        assert!(wine_no_sparse(Some("on"), false, true));
     }
 }
