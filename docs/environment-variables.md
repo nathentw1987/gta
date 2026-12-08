@@ -13,6 +13,9 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
+| `larp.exe saves locate [--json]` | Lists candidate save roots (`LARP_DATA_DIR`, `<Larp root>\data\7952987A`, `%LOCALAPPDATA%\darner|victory|foxhound\data\7952987A`) with `saves`/`storage`, slot/file counts, size and last-modified. No game needed. |
+| `larp.exe saves verify <path> [--json]` | Checks a save root (or its `data` parent) for a missing `storage\`, nested `7952987A`, another port's `settings.ini`/`temp\`, duplicate/empty slots and unreadable files. Prints `PASS`/`WARN`/`FAIL` with fixes; exits `1` on `FAIL`. |
+| `larp.exe saves backup [--root <path>] [--out <zip>] [--json]` | Archives `saves\` + `storage\` and a BLAKE3/size/CRC `manifest.txt` into `%LOCALAPPDATA%\larp\backups\saves-<timestamp>.zip` (Store zip). Streams each file once, refuses to overwrite, refuses an output inside a `.larp-root` tree, and never starts the game. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
 `larp.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
