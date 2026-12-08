@@ -846,6 +846,12 @@ extern "system" fn close_container(_: This, container: *mut Container) {
     take(container);
 }
 
+/// The size `enumerate_blobs` may report: the API's field is a `u32`, so a
+/// larger blob has no honest size and is left out rather than wrapped.
+fn reportable_size(size: u64) -> Option<u32> {
+    u32::try_from(size).ok()
+}
+
 extern "system" fn enumerate_blobs(
     _: This,
     container: *const Container,
@@ -863,10 +869,19 @@ extern "system" fn enumerate_blobs(
         version.map(|v| v.sizes()).unwrap_or_default()
     };
     for (name, size) in blobs.into_iter().filter(|(n, _)| n.starts_with(&prefix)) {
+        let Some(size) = reportable_size(size) else {
+            tracing::warn!(
+                container = &c.name,
+                blob = &name,
+                size,
+                "game save: blob too large to report, skipped"
+            );
+            continue;
+        };
         let name = cstring(&name);
         let info = BlobInfo {
             name: name.as_ptr(),
-            size: size as u32,
+            size,
         };
         if !callback(&info, context) {
             break;
@@ -1054,3 +1069,16 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+/// A blob past `u32::MAX` has no honest size for the API's `u32` field:
+/// it must be refused, not reported as a wrapped value. Before the fix the
+/// inline `size as u32` reported 1 for 4 GiB plus 1 byte.
+#[cfg(test)]
+#[test]
+fn oversized_blob_is_refused_not_wrapped() {
+    assert_eq!(reportable_size(4_294_967_297), None);
+    // The pre-fix `size as u32` reported this wrapped value.
+    assert_eq!(4_294_967_297_u64 as u32, 1);
+    assert_eq!(reportable_size(u32::MAX as u64), Some(u32::MAX));
+    assert_eq!(reportable_size(16 * 1024 * 1024), Some(16 * 1024 * 1024));
+}
