@@ -68,10 +68,11 @@ Classic PC uses **Mouse4** for left-stick puzzles. Both drag bindings are editab
 2. Edit any key or sensitivity value and restart the game.
 
 ### Showing PC Key-Cap Button Prompts In-Game
-With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
+With `LARP_PROMPTS=auto` (the default) key caps showing your keyboard bindings are chosen at start unless a PlayStation pad is connected or `LARP_CONTROLS=pad` is set. A connected Xbox/XInput pad (including Steam Input or remapper virtual pads) no longer switches the prompts to Xbox icons. To force key caps even with a PlayStation pad plugged in, set in `Larp\bin\launch.ps1`:
 ```powershell
 $env:LARP_PROMPTS = 'keys'
 ```
+To keep the stock Xbox icons when playing on an Xbox pad, set `$env:LARP_PROMPTS = 'xbox'` or `$env:LARP_CONTROLS = 'pad'`.
 
 ---
 

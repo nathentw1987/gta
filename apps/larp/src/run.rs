@@ -143,8 +143,12 @@ pub fn run(
     //   LARP_PROMPTS=auto (default), chosen once at start:
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //     LARP_CONTROLS=pad                      -> stock Xbox prompts
+    //     otherwise                              -> keyboard key caps
+    //   A connected XInput pad alone no longer picks Xbox prompts: virtual
+    //   pads (Steam Input, remappers, wireless dongles) report one even when
+    //   the player is on the keyboard, which showed Xbox letters such as `X`
+    //   that the keyboard's `X` key does not press.
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
@@ -726,17 +730,15 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
 }
 
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`), PlayStation symbols
+/// for a DualSense/DS4, the stock Xbox prompts (`None`) for
+/// `LARP_CONTROLS=pad`, else key caps. A connected XInput pad alone does not
+/// pick Xbox prompts: Steam Input, remappers and wireless dongles show one
+/// while the player is on the keyboard (`LARP_PROMPTS=xbox` keeps them).
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
+    let style = pick_prompt_style(mode, gameinput::playstation_pad_present);
     tracing::info!(
         controls = match mode {
             ControlsMode::Mnk => "mnk",
@@ -753,12 +755,10 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     style
 }
 
-/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
-/// (an empty XInput slot is slow to answer).
+/// [`auto_prompt_style`]'s choice; the pad check is asked only when needed.
 fn pick_prompt_style(
     mode: larp_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
 ) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
@@ -766,7 +766,7 @@ fn pick_prompt_style(
         Some(Style::KeyCaps)
     } else if playstation_pad() {
         Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
+    } else if mode == ControlsMode::Pad {
         None
     } else {
         Some(Style::KeyCaps)
@@ -804,33 +804,42 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Mnk, || true),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || true),
+            Some(Style::PlayStation)
+        );
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Pad, || true),
+            Some(Style::PlayStation)
+        );
     }
 
     #[test]
-    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+    fn pad_mode_keeps_xbox_prompts() {
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false), None);
     }
 
     #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    fn auto_without_playstation_pad_shows_key_caps() {
+        // Also with an XInput pad connected: a virtual one (Steam Input,
+        // remappers) does not mean the player is on a gamepad.
+        assert_eq!(
+            pick_prompt_style(ControlsMode::Auto, || false),
+            Some(Style::KeyCaps)
+        );
     }
 
     #[test]
     fn mnk_never_asks_about_pads() {
-        let style = pick_prompt_style(
-            ControlsMode::Mnk,
-            || panic!("PlayStation check asked"),
-            || panic!("XInput check asked"),
-        );
+        let style = pick_prompt_style(ControlsMode::Mnk, || panic!("PlayStation check asked"));
         assert_eq!(style, Some(Style::KeyCaps));
     }
 }

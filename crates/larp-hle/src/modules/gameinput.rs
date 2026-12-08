@@ -60,8 +60,8 @@ pub fn stop_playstation_rumble() -> bool {
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
-/// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer.
+/// any of the four slots right now. An empty slot can take up to ~67 ms to
+/// answer.
 #[cfg(windows)]
 pub fn xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
