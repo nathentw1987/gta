@@ -4,14 +4,20 @@
 
 ## 1. CLI Subcommands (`larp.exe`)
 
-Use the global `--lang <TAG>` option to choose the display language for a command, for example `larp.exe --lang fr config`. An explicit tag takes precedence over `LARP_LANGUAGE`. Use `auto` for the system language.
+`larp.exe --help` lists the subcommands, `larp.exe <command> --help` the options of one. Use the global `--lang <TAG>` option to choose the display language for a command (`en`, `de`, `fr`, `es`, `it`, `pl`, `pt-BR`, `ru`, `tr`, `zh-CN`, `zh-TW`, `auto`), for example `larp.exe --lang fr config`. An explicit tag takes precedence over `LARP_LANGUAGE`. Use `auto` for the system language.
 
 | Command | Description |
 |---|---|
-| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. |
-| `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). |
+| `larp.exe run "<game_exe>" --execute [--console series-x\|series-s] [--stream-budget <MB>] [--card-budget <MB>] [--unimplemented trap\|zero] [--strict] [-- <title args>]` | Runs the title (normally invoked via `series-s.cmd` / `series-x.cmd`). Without `--execute` it stops after binding. `--stream-budget` caps memory for streamed textures and geometry. `--card-budget` caps the GPU memory budget used by the layer at the lower of the requested and system budgets. Each accepts 1 to 1,048,576 MiB and overrides its saved setting. `--unimplemented` says what an unimplemented import does when called (`trap`, the default, or `zero`); `--strict` disables host pass-through. |
+| `larp.exe inspect "<file.exe>" [--imports] [--exports]` | Summarises one PE image: headers, sections, imports, export count, TLS, build id; `--imports` lists imported symbols and `--exports` lists exported symbols. |
+| `larp.exe census [<paths>...] [--strict] [--missing]` | Aggregates the imports of every PE image under the given paths and shows which ones the runtime covers. With no path, the game directory (`LARP_GAME_DIR`); without that, the command fails. `--strict` does not count host pass-through as covered; `--missing` lists every missing `dll!function`, most used first. |
+| `larp.exe lib-exports "<lib.lib>" [--list]` | Shows per-DLL export counts for an import library, or lists each DLL's exports with `--list`. |
+| `larp.exe shader-info [<paths>...] [--verbose] [--disasm]` | Finds shader containers in files or directories (also inside engine archives, if uncompressed) and reports their layout. With no path, the game directory (`LARP_GAME_DIR`); without that, the command fails. `--disasm` implies `--verbose` and also lists the decoded native instructions. |
+| `larp.exe translate [<paths>...] [--validate] [--pipelines] [--list] [--jobs <n>]` | Runs every shader found (containers, SGD5 files) through the translator and reports what it cannot handle yet. With no path, the game directory (`LARP_GAME_DIR`); without that, the command fails. `--validate` checks the emitted DXIL with `dxil.dll`'s validator; `--pipelines` also creates a host D3D12 pipeline for each emitted shader; `--jobs <n>` sets the worker threads (default: every logical core). |
+| `larp.exe nv-profile` | Shows the current NVIDIA driver shader heap (`0x001ABC0F`) setting for `larp.exe` (no Admin needed). Windows only. |
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
-| `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
+| `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). It cannot be combined with `--mb` or `--exe`. |
+| `larp.exe nv-profile --exe <name>` | With `--mb`, adds another executable name to the `"Larp (shader heap)"` profile alongside `larp.exe`; alone, shows that executable's current setting. |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
 
