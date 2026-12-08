@@ -569,19 +569,20 @@ pub(crate) mod fixtures {
         bytes
     }
 
-    /// A placement of `shape` at `depth`, with a matrix.
+    /// A placement of `shape` at `depth`, with a matrix. The spec's record
+    /// order: flags, then the character, then the depth.
     pub(crate) fn place(depth: u16, shape: u16) -> Vec<u8> {
         let mut body = vec![0b110];
-        body.extend(depth.to_le_bytes());
         body.extend(shape.to_le_bytes());
+        body.extend(depth.to_le_bytes());
         tag(PLACE_OBJECT_2, &body)
     }
 
     /// A placement of `shape` at `depth` as a mask over deeper ones.
     pub(crate) fn mask(depth: u16, shape: u16) -> Vec<u8> {
         let mut body = vec![0x46];
-        body.extend(depth.to_le_bytes());
         body.extend(shape.to_le_bytes());
+        body.extend(depth.to_le_bytes());
         tag(PLACE_OBJECT_2, &body)
     }
 

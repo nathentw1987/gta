@@ -220,17 +220,22 @@ fn placements(bytes: &[u8], tags: &[Tag]) -> Option<Vec<Placement>> {
             }
             // A character, then a depth.
             PLACE_OBJECT => (u16_at(body, 2)?, Change::Place(u16_at(body, 0)?)),
-            // Flags, a depth, then the character when the flags name one.
+            // Flags, then the character when the flags name one, then the
+            // depth when the placement moves contents.
             PLACE_OBJECT_2 => {
                 let flags = *body.first()?;
                 let moves = flags & PLACE_MOVES != 0;
-                let change = match (moves, flags & PLACE_NAMES_CHARACTER != 0) {
-                    (false, true) if flags & PLACE_CLIPS != 0 => Change::Mask(u16_at(body, 3)?),
-                    (false, true) => Change::Place(u16_at(body, 3)?),
-                    (true, true) => Change::Replace(u16_at(body, 3)?),
+                let names = flags & PLACE_NAMES_CHARACTER != 0;
+                let change = match (moves, names) {
+                    (false, true) if flags & PLACE_CLIPS != 0 => Change::Mask(u16_at(body, 1)?),
+                    (false, true) => Change::Place(u16_at(body, 1)?),
+                    (true, true) => Change::Replace(u16_at(body, 1)?),
                     (_, false) => Change::Modify,
                 };
-                (u16_at(body, 1)?, change)
+                // The depth follows the character when one is named.
+                let depth_at = if names { 3 } else { 1 };
+                let depth = u16_at(body, depth_at)?;
+                (depth, change)
             }
             // Two bytes of flags, then a depth.
             PLACE_OBJECT_3 => (u16_at(body, 2)?, Change::Unread),
@@ -832,14 +837,14 @@ mod tests {
     fn a_sprite_lists_what_each_placement_does_frame_by_frame() {
         let own = [
             // Places character 0x0102 at depth 1, with a matrix.
-            tag(PLACE_OBJECT_2, &[0b110, 1, 0, 2, 1, 0]),
+            tag(PLACE_OBJECT_2, &[0b110, 2, 1, 1, 0]),
             // Replaces the character at depth 1 with 0x0003.
-            tag(PLACE_OBJECT_2, &[0b011, 1, 0, 3, 0]),
+            tag(PLACE_OBJECT_2, &[0b011, 3, 0, 1, 0]),
             // Places character 9 at depth 2 as a mask.
-            tag(PLACE_OBJECT_2, &[0x46, 2, 0, 9, 0]),
+            tag(PLACE_OBJECT_2, &[0x46, 9, 0, 2, 0]),
             tag(SHOW_FRAME, &[]),
             // Moves the character at depth 1.
-            tag(PLACE_OBJECT_2, &[0b101, 1, 0, 0]),
+            tag(PLACE_OBJECT_2, &[0b101, 1, 0]),
             tag(REMOVE_OBJECT_2, &[1, 0]),
             tag(PLACE_OBJECT_3, &[0, 0, 4, 0]),
             tag(END, &[]),
@@ -868,6 +873,31 @@ mod tests {
                     at(1, 4, Change::Unread),
                 ],
             }])
+        );
+    }
+
+    #[test]
+    fn a_place_object_2_names_its_character_before_its_depth() {
+        // The spec's record order: flags, then the character when the flags
+        // name one, then the depth when the placement moves contents.
+        let own = [
+            // Places character 0x0102 at depth 1.
+            tag(PLACE_OBJECT_2, &[0b10, 0x02, 0x01, 0x01, 0x00]),
+            tag(END, &[]),
+        ]
+        .concat();
+        let sprite = [&[5, 0, 2, 0][..], &own].concat();
+        let movie = movie(&[tag(DEFINE_SPRITE, &sprite), tag(END, &[])]);
+
+        let placements = Movie::parse(&movie).unwrap().sprites().unwrap();
+
+        assert_eq!(
+            placements[0].placements,
+            [Placement {
+                frame: 0,
+                depth: Depth(1),
+                change: Change::Place(0x0102),
+            }]
         );
     }
 
