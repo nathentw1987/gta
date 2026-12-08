@@ -27,9 +27,9 @@ The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cm
 
 ## Updating without recompiling shaders
 
-Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
+Extract a new FULL zip to a *new* folder, then copy `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. On Windows, when the packaged launcher leaves `LARP_CACHE_DIR` unset, the default shader/pipeline cache is stored beside the configured game folder in `<game-dir-name>.larp-cache`, not inside the Larp package. The old package-local `cache\` folder is left untouched and is not migrated automatically; use `larp.exe config` to see the active cache path. To reuse an older cache, either keep setting `LARP_CACHE_DIR` to its existing location or copy its contents into the resolved cache directory. Otherwise the first launch after updating to the release that brings this default starts from an empty cache and recompiles every shader and pipeline once, as a **FULL** cache update does, so that release's cache label should say FULL with this reason.
 
-Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate `cache\pipelines` to another drive with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
+Since **v1.1.7 (PR #376)**, native Windows pipeline blobs are stored per adapter, driver version, and PIX mode (`<cache-dir>\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`), so driver updates automatically start a clean cache folder without colliding with older driver blobs. You can also relocate the pipeline cache with `LARP_PIPELINE_CACHE_DIR` or `pipeline_cache_dir` in `settings.ini` (**#512**).
 
 **Release policy:** Patch releases (`v1.1.x`) stay **Cache: NONE** whenever possible; shader-translator upgrades are batched together into major milestones (such as `v1.2.0`) so users only recompile once.
 

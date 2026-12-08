@@ -13,7 +13,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe nv-profile --mb 2048` *(or `1024`)* | Creates/updates the `"Larp (shader heap)"` NVIDIA driver profile (run from **Administrator** PowerShell/CMD). |
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
-| `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. `larp.exe config --get cache_dir` (or `data_dir`) prints only that resolved path, for scripts. |
 
 `larp.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
 
@@ -22,6 +22,13 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 ## 2. Environment Variables (`LARP_*`)
 
 The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables in `Larp\bin\launch.ps1`. To override a variable through those launchers, add it **after the cleanup block** in that script. When invoking `larp.exe run` directly, shell variables are inherited.
+
+### Paths & Storage
+| Variable | Values | Default | Description |
+|---|---|---|---|
+| `LARP_GAME_DIR` | `<folder>` | unset | Folder containing `game_scarlett_master.exe`; used by commands that default to the game directory. |
+| `LARP_CACHE_DIR` | `<folder>` | Windows: sibling `<game-dir-name>.larp-cache` when writable; otherwise `%LOCALAPPDATA%\larp\cache`. Other platforms: XDG/home cache. | Root for derived shader and pipeline caches. An explicit value always wins. Launchers should leave this unset by default rather than pinning it beside the runtime. On Windows, the default is beside the configured game folder on the same volume; if it cannot be created, Larp logs a warning and falls back to the per-user cache. Existing cache files are not moved automatically. |
+| `LARP_DATA_DIR` | `<folder>` | `%LOCALAPPDATA%\larp\data` (or XDG/home data) | Persistent title data and saves, kept separate from the disposable shader/pipeline cache. |
 
 ### Input, Mouse & DualSense
 | Variable | Values | Default | Description |

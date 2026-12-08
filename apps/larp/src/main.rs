@@ -165,7 +165,11 @@ enum Command {
     },
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
-    Config,
+    Config {
+        /// Print only this resolved path, alone on one line, for scripts.
+        #[arg(long, value_enum, value_name = "KEY")]
+        get: Option<ConfigKey>,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -291,7 +295,7 @@ fn main() -> Result<()> {
                 &title_args,
             )
         }
-        Command::Config => show_config(),
+        Command::Config { get } => show_config(get),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -309,7 +313,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{describe_game_dir, parse_budget_mb, Cli};
+    use super::{config_value, describe_game_dir, parse_budget_mb, Cli, Command, ConfigKey};
     use clap::Parser;
 
     #[test]
@@ -359,6 +363,20 @@ mod tests {
     }
 
     #[test]
+    fn config_get_prints_the_bare_path() {
+        let parsed = Cli::try_parse_from(["larp", "config", "--get", "cache_dir"]).unwrap();
+        assert!(matches!(parsed.command, Command::Config { get: Some(ConfigKey::CacheDir) }));
+        assert!(Cli::try_parse_from(["larp", "config", "--get", "cache"]).is_err());
+        let cfg = larp_core::Config {
+            cache_dir: "/games/Game.larp-cache".into(),
+            data_dir: "/data".into(),
+            ..Default::default()
+        };
+        assert_eq!(config_value(&cfg, ConfigKey::CacheDir), cfg.cache_dir.as_path());
+        assert_eq!(config_value(&cfg, ConfigKey::DataDir), cfg.data_dir.as_path());
+    }
+
+    #[test]
     fn config_distinguishes_a_game_file_from_its_directory() {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
@@ -375,8 +393,28 @@ fn describe_game_dir(path: Option<&std::path::Path>) -> String {
     }
 }
 
-fn show_config() -> Result<()> {
+/// A path `larp config --get` prints on its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
+enum ConfigKey {
+    #[value(name = "cache_dir")]
+    CacheDir,
+    #[value(name = "data_dir")]
+    DataDir,
+}
+
+fn config_value(cfg: &larp_core::Config, key: ConfigKey) -> &std::path::Path {
+    match key {
+        ConfigKey::CacheDir => &cfg.cache_dir,
+        ConfigKey::DataDir => &cfg.data_dir,
+    }
+}
+
+fn show_config(get: Option<ConfigKey>) -> Result<()> {
     let cfg = larp_core::Config::load()?;
+    if let Some(key) = get {
+        println!("{}", config_value(&cfg, key).display());
+        return Ok(());
+    }
     let game = describe_game_dir(cfg.game_dir.as_deref());
     let tag = larp_core::i18n::language();
     let lang_name = larp_core::i18n::language_name(tag).unwrap_or(tag);
