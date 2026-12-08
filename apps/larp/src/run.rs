@@ -43,6 +43,7 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    larp_hle::loudness_eq::configure(&settings);
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?, pipelines_dir(&cfg, &settings)?);
     // Our replacement shaders, before the title starts.
