@@ -354,6 +354,7 @@ fn opposite(p: u8) -> u8 {
 /// (direct-indexed by instruction ID: `0 = unknown, 1 = false, 2 = true`), and
 /// comparisons (by their operands) with a known outcome, backed by flat undo
 /// stacks to avoid per-block heap allocations during the dominator-tree walk.
+#[derive(Default)]
 struct Facts {
     bits: Vec<u8>,
     bits_undo: Vec<u32>,
@@ -362,14 +363,31 @@ struct Facts {
 }
 
 impl Facts {
-    fn new(num_insts: usize) -> Self {
-        Self {
-            bits: vec![0; num_insts],
-            bits_undo: Vec::new(),
-            compares: FxHashMap::default(),
-            compares_undo: Vec::new(),
+    fn prepare(&mut self, num_insts: usize) {
+        debug_assert!(
+            self.bits_undo.is_empty() && self.compares.is_empty() && self.compares_undo.is_empty()
+        );
+        if self.bits.len() < num_insts {
+            self.bits.resize(num_insts, 0);
         }
     }
+}
+
+enum Step {
+    Enter(usize),
+    Leave(usize, usize, usize),
+}
+
+#[derive(Default)]
+struct MergeScratch {
+    repl: Vec<Option<V>>,
+    known: InstSet,
+    known_undo: Vec<(u64, u32)>,
+    read: InstSet,
+    facts: Facts,
+    joins: FxHashMap<Vec<(usize, V)>, V>,
+    phi_key: Vec<(usize, V)>,
+    steps: Vec<Step>,
 }
 
 fn mask(bits: u32) -> u64 {
@@ -457,14 +475,24 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
+        let mut effects: Option<Vec<Effect>> = None;
         if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+            let eff = effects.insert(self.effects());
+            let fixed =
+                (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
+            let mut tree: Option<Tree> = None;
+            let mut scratch = MergeScratch::default();
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
-                let mut changed = self.merge(passes);
+                let mut changed = self.merge(passes, eff, fixed.as_ref(), &mut tree, &mut scratch);
                 if passes & FOLD != 0 {
-                    changed |= self.prune();
+                    let pruned = self.prune();
+                    if pruned {
+                        tree = None;
+                    }
+                    changed |= pruned;
                 }
                 if !changed {
                     break;
@@ -472,7 +500,10 @@ impl Module {
             }
         }
         if passes & DEAD != 0 {
-            self.drop_dead();
+            match effects {
+                Some(effects) => self.drop_dead_with(&effects),
+                None => self.drop_dead(),
+            }
         }
     }
 
@@ -957,14 +988,34 @@ impl Module {
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
     /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32) -> bool {
+    fn merge(
+        &mut self,
+        passes: u32,
+        effects: &[Effect],
+        fixed: Option<&(bool, FixedFuncs)>,
+        tree: &mut Option<Tree>,
+        scratch: &mut MergeScratch,
+    ) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
-        let effects = self.effects();
-        let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
-        let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
+        let tree = tree.get_or_insert_with(|| self.dominator_tree());
+        scratch.repl.clear();
+        scratch.repl.resize(self.insts.len(), None);
+        scratch.known.clear();
+        scratch.known_undo.clear();
+        scratch.read.clear();
+        scratch.facts.prepare(self.insts.len());
+        let MergeScratch {
+            repl,
+            known,
+            known_undo,
+            read,
+            facts,
+            joins,
+            phi_key,
+            steps,
+        } = scratch;
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
         // another with one value).
@@ -983,7 +1034,7 @@ impl Module {
                         let mut one = None;
                         let mut same = true;
                         for &(v, _) in incoming {
-                            let v = resolve(&repl, v);
+                            let v = resolve(repl, v);
                             if v == V::Inst(p) {
                                 continue;
                             }
@@ -1004,18 +1055,10 @@ impl Module {
         }
         // The values every path to the block being walked has computed
         // (those of the blocks above it in the tree, and its own so far).
-        let mut known = InstSet::default();
-        let mut known_undo: Vec<(u64, u32)> = Vec::new();
-        // The reads of the block being walked since its last store.
-        let mut read = InstSet::default();
-        let mut facts = Facts::new(self.insts.len());
-        let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        // The reads of the block being walked since its last store (`read`).
         let (yes, no) = (self.bool(true), self.bool(false));
-        enum Step {
-            Enter(usize),
-            Leave(usize, usize, usize),
-        }
-        let mut steps = vec![Step::Enter(0)];
+        steps.clear();
+        steps.push(Step::Enter(0));
         while let Some(step) = steps.pop() {
             let b = match step {
                 Step::Enter(b) => b,
@@ -1042,7 +1085,7 @@ impl Module {
                 && let Some(Term::CondBr(c, t, f)) = self.blocks[p].term
                 && t != f
             {
-                self.learn(resolve(&repl, c), b == t, &mut facts, 8);
+                self.learn(resolve(repl, c), b == t, facts, 8);
             }
             let has_bits = !facts.bits_undo.is_empty();
             let known_bit = |facts_bits: &[u8], v: V| match v {
@@ -1065,30 +1108,30 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    phi_key.clear();
                     for &(v, from) in incoming {
-                        key.push((from, resolve(&repl, v)));
+                        phi_key.push((from, resolve(repl, v)));
                     }
-                    key.sort_unstable();
+                    phi_key.sort_unstable();
                     // The type too: an undefined value of one type is not
                     // that of another.
-                    key.push((ty.0 as usize, V::Global(u32::MAX)));
-                    match joins.get(&key) {
+                    phi_key.push((ty.0 as usize, V::Global(u32::MAX)));
+                    match joins.get(phi_key.as_slice()) {
                         Some(&first) => {
                             repl[p as usize] = Some(first);
                             changed = true;
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            joins.insert(phi_key.clone(), V::Inst(p));
                         }
                     }
                 }
             }
-            let body = std::mem::take(&mut self.blocks[b].body);
-            let mut kept = Vec::with_capacity(body.len());
-            for i in body {
+            let mut write = 0;
+            for read_idx in 0..self.blocks[b].body.len() {
+                let i = self.blocks[b].body[read_idx];
                 map_operands(&mut self.insts[i as usize].op, |v| {
-                    let v = resolve(&repl, v);
+                    let v = resolve(repl, v);
                     if !has_bits {
                         return v;
                     }
@@ -1111,12 +1154,11 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(effects, i);
                 let unchanging = match class {
                     Effect::Pure => passes & REUSE != 0,
                     Effect::Reads => fixed
-                        .as_ref()
-                        .is_some_and(|(every, ff)| self.fixed_read(i, *every, ff)),
+                        .is_some_and(|&(every, ref ff)| self.fixed_read(i, every, ff)),
                     _ => false,
                 };
                 if unchanging {
@@ -1143,11 +1185,12 @@ impl Module {
                 if class == Effect::Writes {
                     read.clear();
                 }
-                kept.push(i);
+                self.blocks[b].body[write] = i;
+                write += 1;
             }
-            self.blocks[b].body = kept;
+            self.blocks[b].body.truncate(write);
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
-                let c = resolve(&repl, c);
+                let c = resolve(repl, c);
                 let c = if has_bits { known_bit(&facts.bits, c) } else { c };
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
@@ -1164,13 +1207,13 @@ impl Module {
         for blk in &mut self.blocks {
             blk.phis.retain(|&p| repl[p as usize].is_none());
             if let Some(Term::CondBr(c, t, f)) = blk.term {
-                blk.term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                blk.term = Some(Term::CondBr(resolve(repl, c), t, f));
             }
         }
         let (blocks, insts) = (&self.blocks, &mut self.insts);
         for blk in blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
-                map_operands(&mut insts[i as usize].op, |v| resolve(&repl, v));
+                map_operands(&mut insts[i as usize].op, |v| resolve(repl, v));
             }
         }
         true
@@ -1232,6 +1275,10 @@ impl Module {
     /// blocks. Blocks no branch reaches are emptied (they are not written).
     fn drop_dead(&mut self) {
         let effects = self.effects();
+        self.drop_dead_with(&effects);
+    }
+
+    fn drop_dead_with(&mut self, effects: &[Effect]) {
         let reached = self.reached();
         let mut live = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
@@ -1248,7 +1295,7 @@ impl Module {
                 continue;
             }
             for &i in &blk.body {
-                if self.has_effect(&effects, i) {
+                if self.has_effect(effects, i) {
                     mark(&mut live, &mut work, V::Inst(i));
                 }
             }

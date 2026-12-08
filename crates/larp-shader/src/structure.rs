@@ -232,6 +232,7 @@ impl Bools {
     }
 
     /// A table with the nodes and variables of `self`, without its memo of results.
+    #[cfg(any(test, debug_assertions))]
     fn same_nodes(&self) -> Self {
         Bools {
             nodes: self.nodes.clone(),
@@ -636,8 +637,9 @@ pub(crate) struct Reordered {
     b: Bools,
     /// The nodes of the structurisation's table imported so far, and theirs here.
     from: Map<Bool, Bool>,
-    /// Diagnostics builds: a table with the structurisation's nodes, and the nodes of
+    /// Diagnostics / tests: a table with the structurisation's nodes, and the nodes of
     /// this one imported back into it.
+    #[cfg(any(test, debug_assertions))]
     back: Option<(Bools, Map<Bool, Bool>)>,
 }
 
@@ -647,6 +649,7 @@ impl Reordered {
         Reordered {
             b: of.reversed(),
             from: Map::default(),
+            #[cfg(any(test, debug_assertions))]
             back: None,
         }
     }
@@ -658,6 +661,7 @@ impl Reordered {
         if self.b.overflowed() {
             return None;
         }
+        #[cfg(any(test, debug_assertions))]
         if cfg!(feature = "diagnostics") {
             let (back, memo) = self.back.get_or_insert_with(|| (of.same_nodes(), Map::default()));
             let again = back.import(&self.b, r, memo);

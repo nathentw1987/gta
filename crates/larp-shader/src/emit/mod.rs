@@ -579,7 +579,7 @@ fn emit_forms(
         // A program named in [`by_hash`]: as the console runs it, two console lanes to a
         // host thread ([`lane_pairs`]).
         if by_hash::rule(c) == Some(by_hash::Rule::LanePairs) {
-            let paired = lane_pairs(c, native, p);
+            let paired = lane_pairs(c, native, p, st, io);
             if done(&paired) {
                 return paired.map(|(shader, _)| shader);
             }
@@ -609,7 +609,7 @@ fn emit_forms(
         // around its cross-lane code are the whole wave's ([`widen`]), and the two host
         // waves exchange there.
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWide) {
-            let again = widen(c, native, p, false, Some((st, io, res)));
+            let again = widen(c, native, p, false, (st, io, res));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -620,18 +620,23 @@ fn emit_forms(
         // exchange there, and first-lane reads of values made of scalars need no exchange
         // ([`lower::with_made`]).
         if by_hash::rule(c) == Some(by_hash::Rule::WaveWideMade) {
-            let again = lower::with_made(|| widen(c, native, p, false, Some((st, io, res))));
+            let again = lower::with_made(|| widen(c, native, p, false, (st, io, res)));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
         }
-        let forms = [form(ir::without_early_outs(p)), form(ir::without_skips(p, false))];
-        for f in &forms {
-            if let Some((p, st, io, res)) = f {
-                let again = emit_program(c, native, p, st, io, res);
-                if done(&again) {
-                    return again.map(|(shader, _)| shader);
-                }
+        let mut forms = [form(ir::without_early_outs(p)), None];
+        if let Some((p, st, io, res)) = &forms[0] {
+            let again = emit_program(c, native, p, st, io, res);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
+            }
+        }
+        forms[1] = form(ir::without_skips(p, false));
+        if let Some((p, st, io, res)) = &forms[1] {
+            let again = emit_program(c, native, p, st, io, res);
+            if done(&again) {
+                return again.map(|(shader, _)| shader);
             }
         }
         // The form with every skip left out that the code after it cannot see
@@ -658,7 +663,7 @@ fn emit_forms(
                 // region stays out of it as on the console), and the two host waves exchange
                 // those values there.
                 if by_hash::rule(c) == Some(by_hash::Rule::ConsoleBranches) {
-                    let again = lower::with_console_branches(|| widen(c, native, p, true, None));
+                    let again = lower::with_console_branches(|| widen(c, native, p, true, (st, io, res)));
                     if done(&again) {
                         return again.map(|(shader, _)| shader);
                     }
@@ -718,14 +723,13 @@ fn emit_forms(
         // 32 lanes.
         let deep = deep.get_or_insert_with(|| form(ir::without_skips(p, true)));
         let bases = [
-            deep.as_ref().map(|f| &f.0),
-            forms[1].as_ref().map(|f| &f.0),
-            forms[0].as_ref().map(|f| &f.0),
-            Some(p),
+            deep.as_ref().map(|f| (&f.0, &f.1, &f.2, &f.3)),
+            forms[1].as_ref().map(|f| (&f.0, &f.1, &f.2, &f.3)),
+            forms[0].as_ref().map(|f| (&f.0, &f.1, &f.2, &f.3)),
+            Some((p, st, io, res)),
         ];
-        if let Some(base) = bases.into_iter().flatten().next() {
-            let first = std::ptr::eq(base, p).then_some((st, io, res));
-            let again = widen(c, native, base, false, first);
+        if let Some((base, base_st, base_io, base_res)) = bases.into_iter().flatten().next() {
+            let again = widen(c, native, base, false, (base_st, base_io, base_res));
             if done(&again) {
                 return again.map(|(shader, _)| shader);
             }
@@ -764,7 +768,7 @@ fn emit_forms(
             } else {
                 lower::branches_around_of(p, st, res, &initial_needs).unwrap_or_default()
             };
-            let again = widen_with(c, native, p, false, initial_wide, Some((st, io, res)));
+            let again = widen_with(c, native, p, false, initial_wide, (st, io, res));
             match again {
                 Ok(_) => again,
                 // (a descriptor joined after a per-lane skip: each lane's own, non-uniform,
@@ -826,21 +830,21 @@ fn widen(
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
-    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
+    base: (&structure::Structured, &io::Io, &resource::Resources),
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    widen_with(c, native, p, per_lane_resources, Vec::new(), first)
+    widen_with(c, native, p, per_lane_resources, Vec::new(), base)
 }
 
-/// [`widen`], with the branches of `initial_wide` wide from the first round on. `first`: the
+/// [`widen`], with the branches of `initial_wide` wide from the first round on. `base`: the
 /// caller's structure, IO and resources of `p` (`structure(p)`, no branch wide), taken for the
-/// first round when it has none wide rather than made again.
+/// first round when none are wide (and IO/per-lane resources on later rounds) rather than made again.
 fn widen_with(
     c: &Container,
     native: &NativeProgram,
     p: &ir::Program,
     per_lane_resources: bool,
     initial_wide: Vec<usize>,
-    first: Option<(&structure::Structured, &io::Io, &resource::Resources)>,
+    base: (&structure::Structured, &io::Io, &resource::Resources),
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
     const NOT: ShaderError = ShaderError::Unsupported {
         offset: 0,
@@ -852,30 +856,25 @@ fn widen_with(
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
         _ => return Err(NOT),
     }
+    let (_, base_io, base_res) = base;
     let mut wide: std::collections::HashSet<usize> = initial_wide.into_iter().collect();
-    let per_lane = if per_lane_resources {
-        let st = structure::structure(p)?;
-        Some(resource::track(p, &native.layout, native.stage, Some(&st))?)
-    } else {
-        None
-    };
-    // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
-    let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    let per_lane = per_lane_resources.then_some(base_res);
+    // (a first round with no branch wide is `structure(p)`: the caller's, when none are wide)
+    let mut first = wide.is_empty().then_some(base);
     loop {
-        let (made_st, made_io, tracked);
+        let (made_st, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
                 made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
-                let res = match &per_lane {
+                let res = match per_lane {
                     Some(res) => res,
                     None => {
                         tracked = resource::track(p, &native.layout, native.stage, Some(&made_st))?;
                         &tracked
                     }
                 };
-                (&made_st, &made_io, res)
+                (&made_st, base_io, res)
             }
         };
         lower::take_needs();
@@ -947,15 +946,19 @@ fn corner_index_mask() -> u32 {
 /// For a thread group of whole console waves that uses no group memory (the console waves of
 /// a group then share nothing; each is a host wave of the group's `threads / 2` host
 /// threads).
-fn lane_pairs(c: &Container, native: &NativeProgram, p: &ir::Program) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let per_lane = structure::structure(p)?;
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    per_lane: &structure::Structured,
+    io: &io::Io,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let wide: std::collections::HashSet<usize> =
         (0..p.blocks.len()).filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some()).collect();
     let st = structure::structure_wide(p, &wide)?;
-    let io = io::raise(p, native)?;
     let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
     lower::take_needs();
-    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, io, &res));
     lower::take_needs();
     r
 }

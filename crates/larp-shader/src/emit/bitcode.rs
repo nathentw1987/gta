@@ -5,7 +5,7 @@
 //! it is written: functions, then constants (all at module level), then the
 //! instructions of `main` in block order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 pub mod opt;
@@ -76,12 +76,17 @@ impl Hasher for FxHasher {
         self.add(i as u64);
     }
     #[inline]
+    fn write_i32(&mut self, i: i32) {
+        self.add(i as u64);
+    }
+    #[inline]
     fn write_i64(&mut self, i: i64) {
         self.add(i as u64);
     }
 }
 
 pub(super) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(super) type FxHashSet<K> = HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);

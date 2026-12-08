@@ -13,24 +13,28 @@
 //! loaded from is named for the host ([`super::super::HostShader::half_views`]),
 //! which shows a 16-bit float or signed view there as its unsigned twin.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::collections::HashSet;
 
+use super::super::bitcode::FxHashSet;
 use super::{Fields, Inst, Lower, Operand, Readers, Reg, Role, RootType, Source};
 use crate::ir::{Program, Value};
 
 pub(super) fn read_only_as_halves_with(p: &Program, readers: &Readers, value: Value) -> bool {
     let mut used = false;
-    let mut seen = HashSet::from([value]);
+    let mut seen = FxHashSet::default();
+    seen.insert(value);
     let mut todo = vec![value];
     while let Some(value) = todo.pop() {
-        if let Some(phis) = readers.phis.get(&value) {
+        if let Some(phis) = readers.phis.get(value.0 as usize) {
             for &phi_val in phis {
                 if seen.insert(phi_val) {
                     todo.push(phi_val);
                 }
             }
         }
-        if let Some(sites) = readers.insts.get(&value) {
+        if let Some(sites) = readers.insts.get(value.0 as usize) {
             let mut prev = None;
             for &(b, idx) in sites {
                 if prev == Some((b, idx)) {
@@ -137,7 +141,7 @@ impl<'a> Lower<'a> {
     pub(super) fn places_read_as_halves(&self) -> BTreeSet<(u8, u32)> {
         let mut halves = BTreeSet::new();
         let mut other = BTreeSet::new();
-        let mut picked = HashSet::new();
+        let mut picked = FxHashSet::default();
         for d in &self.x.res.descriptors {
             if d.role == Role::Sampler {
                 continue;
