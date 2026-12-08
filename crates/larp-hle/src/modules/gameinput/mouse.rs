@@ -183,14 +183,14 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "move_up",
         aliases: &["moveup"],
         label: "Move forward / Gas",
-        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise LMB.",
+        about: "Move forward on foot. Gas in a vehicle only with Keyboard driving on (Vehicle section); otherwise LMB.",
         default_text: "W",
     },
     ControlMeta {
         key: "move_down",
         aliases: &["movedown"],
         label: "Move backward / Brake",
-        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section; applies after a restart); otherwise RMB.",
+        about: "Move backward on foot. Brake/reverse in a vehicle only with Keyboard driving on (Vehicle section); otherwise RMB.",
         default_text: "S",
     },
     ControlMeta {
@@ -1042,6 +1042,7 @@ fn sync_atomics(s: &LiveStore) {
     VEHICLE_AUTO_CENTER_MODE.store(s.vehicle_auto_center as u8, Ordering::Relaxed);
     crate::vehicle::set_auto_center_mode(s.vehicle_auto_center);
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
+    crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
@@ -1359,8 +1360,7 @@ pub(crate) fn set_vehicle_auto_center_mode(mode: AutoCenterMode) -> Result<PathB
     })
 }
 
-/// Saves whether W/S should drive the vehicle throttle and brake. The hook
-/// reads this preference at title startup, so the setting takes effect after a restart.
+/// Saves whether W/S should drive the vehicle throttle and brake. It takes effect at once.
 pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
         s.keyboard_driving = on;
@@ -3688,7 +3688,7 @@ mod tests {
         for key in ["move_up", "move_down"] {
             let m = CONTROLS.iter().find(|m| m.key == key).expect("a row");
             assert!(m.about.contains("Keyboard driving"), "{key}: {}", m.about);
-            assert!(m.about.contains("restart"), "{key}: {}", m.about);
+            assert!(!m.about.contains("restart"), "{key}: {}", m.about);
         }
     }
 
