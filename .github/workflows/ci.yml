@@ -40,9 +40,6 @@ jobs:
             echo "All linux/ scripts passed LF and bash -n checks."
           fi
 
-      - name: Test PR guardrail cache classification
-        run: node --test .github/tests/pr-guardrails-cache.test.cjs
-
       - name: Validate locales JSON files
         run: |
           if [ -d locales ]; then
@@ -111,6 +108,9 @@ jobs:
               sys.exit(1)
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
+
+      - name: Test PR guardrail cache classification
+        run: node --test .github/tests/pr-guardrails-cache.test.cjs
 
   windows-build-test:
     name: Windows Build & Tests
