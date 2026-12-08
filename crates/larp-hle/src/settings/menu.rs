@@ -155,6 +155,10 @@ pub(super) struct Menu {
     edit: Option<usize>,
     /// While waiting for the user to press a key to rebind.
     rebind: Option<Rebind>,
+    /// The controls asked for after this one, in order.
+    pub(super) rebind_next: Vec<usize>,
+    /// The keys pressed so far, bound together after the last one.
+    rebind_got: Vec<(usize, u8)>,
     /// Ignore navigation keys until the bound key is released after a rebind finishes.
     rebind_swallow: Option<Swallow>,
     /// After the import's file dialog closed: `(started, until)` — the menu and
@@ -423,43 +427,19 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
+                s.menu.rebind_got.clear();
+                s.menu.rebind_next.clear();
                 s.menu.note = Some("Rebind cancelled.".to_owned());
-            } else if vk == 0x2E {
-                match mouse::clear_control(meta.key) {
-                    Ok(path) => {
-                        s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
-                    }
-                    Err(e) => {
-                        s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
-                    }
-                }
             } else {
-                match mouse::rebind_control(meta.key, vk) {
-                    Ok((name, path)) => {
-                        println!(
-                            "controls       rebound {} -> {} (written to {})",
-                            meta.key,
-                            name,
-                            path.display()
-                        );
-                        s.menu.note = Some(format!(
-                            "Bound {} -> {name} (saved to {}).",
-                            meta.label,
-                            path.file_name().unwrap_or_default().to_string_lossy()
-                        ));
+                s.menu.rebind_got.push((rb.control_idx, vk));
+                if s.menu.rebind_next.is_empty() {
+                    for (idx, vk) in std::mem::take(&mut s.menu.rebind_got) {
+                        bind_key(s, idx, vk);
                     }
-                    Err(e) => {
-                        s.menu.note = Some(format!(
-                            "Bound {} live, but could not save controls.ini ({e}).",
-                            meta.label
-                        ));
-                    }
+                } else {
+                    let next = s.menu.rebind_next.remove(0);
+                    start_rebind(s, next);
                 }
             }
             show(s);
@@ -536,12 +516,68 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     true
 }
 
+/// A pressed key bound to a control (Del: unbound) and saved.
+fn bind_key(s: &mut State, control_idx: usize, vk: u8) {
+    let meta = mouse::CONTROLS[control_idx];
+    if vk == 0x2E {
+        match mouse::clear_control(meta.key) {
+            Ok(path) => {
+                s.menu.note = Some(format!(
+                    "Cleared {} (saved to {}).",
+                    meta.label,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => {
+                s.menu.note = Some(format!("Cleared {} (save failed: {e}).", meta.label));
+            }
+        }
+    } else {
+        match mouse::rebind_control(meta.key, vk) {
+            Ok((name, path)) => {
+                println!(
+                    "controls       rebound {} -> {} (written to {})",
+                    meta.key,
+                    name,
+                    path.display()
+                );
+                s.menu.note = Some(format!(
+                    "Bound {} -> {name} (saved to {}).",
+                    meta.label,
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                ));
+            }
+            Err(e) => {
+                s.menu.note = Some(format!(
+                    "Bound {} live, but could not save controls.ini ({e}).",
+                    meta.label
+                ));
+            }
+        }
+    }
+}
+
+/// The control a key is awaited for, with the step and how many there are.
+pub(super) fn asking(s: &State) -> Option<(usize, usize, usize)> {
+    let at = s.menu.rebind_got.len() + 1;
+    s.menu.rebind.map(|r| (r.control_idx, at, at + s.menu.rebind_next.len()))
+}
+
+/// Waits for the key that `mouse::CONTROLS[control_idx]` is to have.
+pub(super) fn start_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind { control_idx, wait_release: true });
+    s.menu.note = Some("Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned());
+}
+
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
+    s.menu.rebind_next.clear();
+    s.menu.rebind_got.clear();
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
     mouse::set_capturing_rebind(false);
@@ -847,16 +883,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                     "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
                 );
             }
-            ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
-                s.menu.rebind = Some(Rebind {
-                    control_idx,
-                    wait_release: true,
-                });
-                s.menu.note = Some(
-                    "Press any keyboard key or Mouse3/4/5 (Esc cancels, Del clears).".to_owned(),
-                );
-            }
+            ControlRow::Bind(control_idx) => start_rebind(s, control_idx),
             _ => {
                 s.menu.edit = Some(control_current_edit_idx(cur));
             }
