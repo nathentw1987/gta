@@ -207,10 +207,8 @@ pub(super) fn name(text: &'static str) -> &'static str {
 /// there (as `crate::modules::gameinput` looks), else one beside larp.exe.
 fn controls_path() -> PathBuf {
     let mut places = Vec::new();
-    if let Ok(p) = std::env::var("LARP_CONTROLS_INI")
-        && !p.trim().is_empty()
-    {
-        places.push(PathBuf::from(p.trim()));
+    if let Some(p) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+        places.push(p);
     }
     let exe = std::env::current_exe().ok();
     if let Some(root) = exe.as_deref().and_then(|e| e.parent()).and_then(|p| p.parent()) {

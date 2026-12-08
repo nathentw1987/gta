@@ -365,7 +365,12 @@ fn beside_exe(dir_name: &str) -> Result<String, String> {
 
 /// The DLL to load for `library`, or why there is none to look for.
 fn library_path(library: Library) -> Result<String, String> {
-    let named = |var: &str| std::env::var(var).ok().filter(|p| !p.trim().is_empty());
+    library_path_in(library, |var| larp_core::config::env_path(var).and_then(|p| p.to_str().map(str::to_owned)))
+}
+
+/// [`library_path`] with the folder variables read by `named` (none for
+/// unset), without the spaces and quotes cmd keeps.
+fn library_path_in(library: Library, named: impl Fn(&str) -> Option<String>) -> Result<String, String> {
     match library {
         Library::Amd => {
             let folder = match named("LARP_FSR_PATH") {
@@ -434,5 +439,26 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::{Library, library_path_in};
+
+    #[test]
+    fn a_quoted_folder_variable_names_the_folder_inside_the_quotes() {
+        // As `library_path` reads it: cmd keeps the quotes of
+        // `set LARP_DITTOSR_PATH="D:\My Games\dittosr"`.
+        let quoted = |var: &str| {
+            (var == "LARP_DITTOSR_PATH")
+                .then(|| larp_core::config::env_path_value(r#" "D:\My Games\dittosr\" "#.as_ref()))
+                .flatten()
+                .map(|p| p.display().to_string())
+        };
+        assert_eq!(
+            library_path_in(Library::Ditto, quoted).as_deref(),
+            Ok(r"D:\My Games\dittosr\amd_fidelityfx_dx12.dll")
+        );
     }
 }

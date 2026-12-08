@@ -803,11 +803,9 @@ fn place_key(path: &std::path::Path) -> String {
 }
 
 fn default_controls_save_path() -> PathBuf {
-    if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
+    // Spaces and cmd's quotes trimmed, as for the folder variables.
+    if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+        return explicit;
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin) = exe.parent() {
@@ -1073,11 +1071,8 @@ fn store() -> &'static Mutex<LiveStore> {
         let mut raw_text = String::new();
         let mut loaded_path: Option<PathBuf> = None;
         let mut candidates: Vec<PathBuf> = Vec::new();
-        if let Ok(explicit) = std::env::var("LARP_CONTROLS_INI") {
-            let trimmed = explicit.trim();
-            if !trimmed.is_empty() {
-                candidates.push(PathBuf::from(trimmed));
-            }
+        if let Some(explicit) = larp_core::config::env_path("LARP_CONTROLS_INI") {
+            candidates.push(explicit);
         }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(root) = exe.parent().and_then(|p| p.parent()) {
