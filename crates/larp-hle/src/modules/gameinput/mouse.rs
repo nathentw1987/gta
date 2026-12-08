@@ -513,6 +513,199 @@ const MB_MIDDLE: u32 = 1 << 2;
 const MB_X1: u32 = 1 << 3;
 const MB_X2: u32 = 1 << 4;
 
+const MOUSE_BUTTON_TAP_BITS: [u32; 5] = [MB_LEFT, MB_RIGHT, MB_MIDDLE, MB_X1, MB_X2];
+
+struct MouseButtonPulses {
+    pending: [AtomicU32; 5],
+    release: AtomicU32,
+    // Mouse holds already sampled by `mnk_pad` are delivered through `Taps`.
+    observed: AtomicU32,
+    // Preserve a neutral sample before a new press after a sampled hold.
+    separate: AtomicU32,
+}
+
+impl MouseButtonPulses {
+    const fn new() -> Self {
+        Self {
+            pending: [const { AtomicU32::new(0) }; 5],
+            release: AtomicU32::new(0),
+            observed: AtomicU32::new(0),
+            separate: AtomicU32::new(0),
+        }
+    }
+
+    fn click(&self, bit: u32) {
+        if let Some(i) = MOUSE_BUTTON_TAP_BITS
+            .iter()
+            .position(|&candidate| candidate == bit)
+        {
+            let _ = self.pending[i].fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| Some(n.saturating_add(1)),
+            );
+        }
+    }
+
+    // Button messages can complete between the 8 ms polls. If the held state
+    // was sampled, `Taps` will see its release; otherwise queue a synthetic tap.
+    fn release(&self, bit: u32) {
+        if self.observed.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+            self.separate.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.click(bit);
+        }
+    }
+
+    fn poll(&self, held: u32, active: bool) -> u32 {
+        if !active {
+            self.reset();
+            return 0;
+        }
+        let mut buttons = 0;
+        for (i, &bit) in MOUSE_BUTTON_TAP_BITS.iter().enumerate() {
+            if self.release.load(Ordering::Relaxed) & bit != 0 {
+                self.release.fetch_and(!bit, Ordering::Relaxed);
+            } else if self.separate.load(Ordering::Relaxed) & bit != 0 {
+                self.separate.fetch_and(!bit, Ordering::Relaxed);
+            } else if take_one(&self.pending[i]) {
+                self.release.fetch_or(bit, Ordering::Relaxed);
+                buttons |= bit;
+            } else if held & bit != 0 {
+                buttons |= bit;
+                self.observed.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+        buttons
+    }
+
+    fn reset(&self) {
+        for count in &self.pending {
+            count.store(0, Ordering::Relaxed);
+        }
+        self.release.store(0, Ordering::Relaxed);
+        self.observed.store(0, Ordering::Relaxed);
+        self.separate.store(0, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> ([u32; 5], u32, u32, u32) {
+        (
+            std::array::from_fn(|i| self.pending[i].load(Ordering::Relaxed)),
+            self.release.load(Ordering::Relaxed),
+            self.observed.load(Ordering::Relaxed),
+            self.separate.load(Ordering::Relaxed),
+        )
+    }
+
+    fn restore(&self, state: ([u32; 5], u32, u32, u32)) {
+        for (count, value) in self.pending.iter().zip(state.0) {
+            count.store(value, Ordering::Relaxed);
+        }
+        self.release.store(state.1, Ordering::Relaxed);
+        self.observed.store(state.2, Ordering::Relaxed);
+        self.separate.store(state.3, Ordering::Relaxed);
+    }
+}
+
+fn take_one(counter: &AtomicU32) -> bool {
+    let mut count = counter.load(Ordering::Relaxed);
+    while count != 0 {
+        match counter.compare_exchange_weak(
+            count,
+            count - 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => count = actual,
+        }
+    }
+    false
+}
+
+struct WheelPulses {
+    remainder: AtomicI32,
+    pending: AtomicI32,
+    release: AtomicBool,
+}
+
+impl WheelPulses {
+    const fn new() -> Self {
+        Self {
+            remainder: AtomicI32::new(0),
+            pending: AtomicI32::new(0),
+            release: AtomicBool::new(false),
+        }
+    }
+
+    /// Convert accumulated WM_MOUSEWHEEL units into one D-pad pulse per notch.
+    /// A release poll separates consecutive notches so the title sees distinct taps.
+    fn poll(&self, delta: i32) -> i32 {
+        const WHEEL_DELTA: i32 = 120;
+        let total = self.remainder.load(Ordering::Relaxed).saturating_add(delta);
+        let notches = total / WHEEL_DELTA;
+        self.remainder.store(total % WHEEL_DELTA, Ordering::Relaxed);
+        if notches != 0 {
+            let _ = self.pending.fetch_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |n| Some(n.saturating_add(notches)),
+            );
+        }
+        if self.release.swap(false, Ordering::Relaxed) {
+            return 0;
+        }
+        let mut pending = self.pending.load(Ordering::Relaxed);
+        loop {
+            let direction = pending.signum();
+            if direction == 0 {
+                return 0;
+            }
+            match self.pending.compare_exchange_weak(
+                pending,
+                pending - direction,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    self.release.store(true, Ordering::Relaxed);
+                    return direction;
+                }
+                Err(actual) => pending = actual,
+            }
+        }
+    }
+
+    fn reset(&self) {
+        self.remainder.store(0, Ordering::Relaxed);
+        self.pending.store(0, Ordering::Relaxed);
+        self.release.store(false, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (i32, i32, bool) {
+        (
+            self.remainder.load(Ordering::Relaxed),
+            self.pending.load(Ordering::Relaxed),
+            self.release.load(Ordering::Relaxed),
+        )
+    }
+
+    fn restore(&self, state: (i32, i32, bool)) {
+        self.remainder.store(state.0, Ordering::Relaxed);
+        self.pending.store(state.1, Ordering::Relaxed);
+        self.release.store(state.2, Ordering::Relaxed);
+    }
+}
+
+static MOUSE_BUTTON_PULSES: MouseButtonPulses = MouseButtonPulses::new();
+static WHEEL_PULSES: WheelPulses = WheelPulses::new();
+
+fn release_mouse_button(bit: u32) {
+    if MOUSE_BUTTONS.fetch_and(!bit, Ordering::Relaxed) & bit != 0 {
+        MOUSE_BUTTON_PULSES.release(bit);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Bindings {
     // Map of virtual key code -> button bit
@@ -1962,6 +2155,8 @@ pub(super) fn discard_motion() {
     RAW_DX.store(0, Ordering::Relaxed);
     RAW_DY.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
+    WHEEL_PULSES.reset();
+    MOUSE_BUTTON_PULSES.reset();
     // F10 / other blocked input stops calling `mnk_pad`, which is what
     // otherwise clears this. Leave it set and the F10 Controls row (and
     // `[` / `]` adjustment) would read the ADS-scaled sensitivity.
@@ -2700,7 +2895,7 @@ pub fn handle_window_message(
         }
         wm::WM_LBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_LEFT, Ordering::Relaxed);
+                release_mouse_button(MB_LEFT);
             }
             false
         }
@@ -2712,7 +2907,7 @@ pub fn handle_window_message(
         }
         wm::WM_RBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_RIGHT, Ordering::Relaxed);
+                release_mouse_button(MB_RIGHT);
             }
             false
         }
@@ -2728,7 +2923,7 @@ pub fn handle_window_message(
         }
         wm::WM_MBUTTONUP => {
             if !is_captured() || owns_capture(target) {
-                MOUSE_BUTTONS.fetch_and(!MB_MIDDLE, Ordering::Relaxed);
+                release_mouse_button(MB_MIDDLE);
             }
             false
         }
@@ -2756,9 +2951,9 @@ pub fn handle_window_message(
             let hi = (wparam >> 16) as u16;
             if !is_captured() || owns_capture(target) {
                 if hi == 1 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X1, Ordering::Relaxed);
+                    release_mouse_button(MB_X1);
                 } else if hi == 2 {
-                    MOUSE_BUTTONS.fetch_and(!MB_X2, Ordering::Relaxed);
+                    release_mouse_button(MB_X2);
                 }
             }
             false
@@ -3238,11 +3433,12 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let raw_mb = if captured {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
     };
+    let mb = MOUSE_BUTTON_PULSES.poll(raw_mb, captured);
     let on_any = |vks: &[u8]| -> f32 {
         if any_bound_vk_held(keys, mb, vks) {
             1.0
@@ -3290,7 +3486,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = WHEEL_PULSES.poll(WHEEL_ACCUM.swap(0, Ordering::Relaxed));
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3447,6 +3643,82 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mouse_click_pulses_preserve_clicks_between_input_polls() {
+        let pulses = MouseButtonPulses::new();
+        pulses.release(MB_LEFT);
+        pulses.release(MB_LEFT);
+        assert_eq!(pulses.poll(0, true), MB_LEFT);
+        assert_eq!(pulses.poll(0, true), 0);
+        assert_eq!(pulses.poll(0, true), MB_LEFT);
+        assert_eq!(pulses.poll(0, true), 0);
+    }
+
+    #[test]
+    fn completed_mouse_clicks_precede_a_current_hold() {
+        let pulses = MouseButtonPulses::new();
+        pulses.release(MB_LEFT);
+        assert_eq!(pulses.poll(MB_LEFT, true), MB_LEFT);
+        assert_eq!(pulses.poll(MB_LEFT, true), 0);
+        assert_eq!(pulses.poll(MB_LEFT, true), MB_LEFT);
+    }
+
+    #[test]
+    fn a_mouse_hold_observed_by_the_poll_is_not_replayed_on_release() {
+        let pulses = MouseButtonPulses::new();
+        assert_eq!(pulses.poll(MB_LEFT, true), MB_LEFT);
+        pulses.release(MB_LEFT);
+        assert_eq!(pulses.poll(0, true), 0);
+        assert_eq!(pulses.poll(0, true), 0);
+    }
+
+    #[test]
+    fn a_release_sample_precedes_a_new_click_between_polls() {
+        let pulses = MouseButtonPulses::new();
+        assert_eq!(pulses.poll(MB_LEFT, true), MB_LEFT);
+        pulses.release(MB_LEFT);
+        pulses.release(MB_LEFT);
+        assert_eq!(pulses.poll(0, true), 0);
+        assert_eq!(pulses.poll(0, true), MB_LEFT);
+        assert_eq!(pulses.poll(0, true), 0);
+    }
+
+    #[test]
+    fn wheel_pulses_preserve_each_notch_and_partial_delta() {
+        let pulses = WheelPulses::new();
+        assert_eq!(pulses.poll(360), 1);
+        assert_eq!(pulses.poll(0), 0);
+        assert_eq!(pulses.poll(0), 1);
+        assert_eq!(pulses.poll(0), 0);
+        assert_eq!(pulses.poll(0), 1);
+        assert_eq!(pulses.poll(0), 0);
+        assert_eq!(pulses.poll(60), 0);
+        assert_eq!(pulses.poll(60), 1);
+        assert_eq!(pulses.poll(0), 0);
+    }
+
+    #[test]
+    fn wheel_pulses_preserve_negative_direction() {
+        let pulses = WheelPulses::new();
+        assert_eq!(pulses.poll(-240), -1);
+        assert_eq!(pulses.poll(0), 0);
+        assert_eq!(pulses.poll(0), -1);
+        assert_eq!(pulses.poll(0), 0);
+    }
+
+    #[test]
+    fn pulse_queues_reset_when_input_is_inactive() {
+        let buttons = MouseButtonPulses::new();
+        buttons.release(MB_LEFT);
+        assert_eq!(buttons.poll(0, false), 0);
+        assert_eq!(buttons.poll(0, true), 0);
+
+        let wheel = WheelPulses::new();
+        assert_eq!(wheel.poll(240), 1);
+        wheel.reset();
+        assert_eq!(wheel.poll(0), 0);
     }
 
     #[test]
@@ -4422,6 +4694,8 @@ mod tests {
         raw_dx: i32,
         raw_dy: i32,
         wheel_accum: i32,
+        mouse_button_pulses: ([u32; 5], u32, u32, u32),
+        wheel_pulses: (i32, i32, bool),
     }
 
     #[cfg(windows)]
@@ -4450,6 +4724,8 @@ mod tests {
                 raw_dx: RAW_DX.load(Ordering::Relaxed),
                 raw_dy: RAW_DY.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                mouse_button_pulses: MOUSE_BUTTON_PULSES.snapshot(),
+                wheel_pulses: WHEEL_PULSES.snapshot(),
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
@@ -4465,6 +4741,8 @@ mod tests {
             RAW_DX.store(0, Ordering::Relaxed);
             RAW_DY.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
+            WHEEL_PULSES.reset();
+            MOUSE_BUTTON_PULSES.reset();
             saved
         }
     }
@@ -4489,6 +4767,8 @@ mod tests {
             RAW_DX.store(self.raw_dx, Ordering::Relaxed);
             RAW_DY.store(self.raw_dy, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            MOUSE_BUTTON_PULSES.restore(self.mouse_button_pulses);
+            WHEEL_PULSES.restore(self.wheel_pulses);
         }
     }
 
