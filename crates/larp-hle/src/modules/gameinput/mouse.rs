@@ -2819,6 +2819,19 @@ pub fn handle_window_message(
                     let next = crate::vehicle::cycle_auto_center();
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
+                } else if wparam == 0x7A /* VK_F11 */ && larp_gpu::dlssnr::ready() {
+                    // Only once DLSS 5 NR is loaded (`LARP_DLSS_NR`), so F11 stays free
+                    // for controls.ini otherwise. Ctrl+F11 toggles the 50% split-screen
+                    // A/B compare; F11 toggles DLSS 5 on/off live.
+                    let ctrl = unsafe {
+                        windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x11) < 0
+                    };
+                    if ctrl {
+                        larp_gpu::dlssnr::cycle_split();
+                    } else {
+                        larp_gpu::dlssnr::toggle();
+                    }
+                    return true;
                 } else if owns_capture(target) {
                     if wparam == 0xDB /* '[' */ {
                         let next = adjust_sensitivity(1.0 / 1.15);

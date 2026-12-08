@@ -530,6 +530,9 @@ mod sampler {
                     Tone::Value,
                 ));
             }
+            if let Some(nr) = crate::dlssnr::perf_line() {
+                rows.push(line("DLSS 5", nr, Tone::Value));
+            }
             // Memory: the process's committed private memory, labelled
             // Commit, not RAM: it counts pages committed whether in the PC's
             // physical memory or not, so it reads above the resident figure
