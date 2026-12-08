@@ -94,5 +94,22 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
+    "LARP_SHADER_NV_WAVE64",
     "LARP_SHADER_OPT",
 ];
+
+/// `LARP_SHADER_NV_WAVE64=1` (VIctory 12-07; off by default, keyed in the shader cache by
+/// [`SWITCHES`]): on a host of 32-lane waves (NVIDIA), a console wave64 compute program whose
+/// cross-lane code crosses the two halves is first taken as the console runs it: every skip and
+/// early-out kept, the per-lane branches around its cross-lane code taken by the whole console
+/// wave and the two host waves exchanging through group memory only there (`emit::widen` on the
+/// program as it is, the `WaveWide` / `WaveWideMade` forms), all 64 lanes in two full host
+/// waves. Without it, that form is used only for programs named in `by_hash`; the others take
+/// the forms that leave skips out (lanes the console drops run on), the lane pairs (half the
+/// threads) or the approximate half-wave forms before it. Groups of one console wave only.
+/// Read once.
+pub fn nv_wave64() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_NV_WAVE64").is_ok_and(|v| v.trim() == "1"))
+}
+
