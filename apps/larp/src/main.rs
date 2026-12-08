@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod doctor;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -166,6 +167,13 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Check the packaged runtime layout (larp.exe in in\\); print
+    /// PASS/WARN/FAIL with fixes.
+    Doctor {
+        /// Print the checks as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
@@ -290,6 +298,13 @@ fn main() -> Result<()> {
                 card_budget,
                 &title_args,
             )
+        }
+        Command::Doctor { json } => {
+            let code = doctor::run(json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
