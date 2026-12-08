@@ -88,6 +88,271 @@ fn constrain_then_suspend(constrained: &Notifications, suspend: &Notifications) 
 }
 
 #[cfg(test)]
+mod paint_tests {
+    use super::*;
+    use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect, ValidateRect};
+    use windows_sys::core::w;
+
+    /// What the test procedure does with a WM_PAINT.
+    #[derive(Clone, Copy)]
+    enum Title {
+        /// Answers it without painting (a console procedure).
+        Ignores,
+        /// Passes it on to the default procedure (ours, as the title's
+        /// import is bound), then asks for another paint of the same area.
+        PassesOnThenInvalidates,
+        /// Answers it without painting, but something invalidates another
+        /// area of the window meanwhile.
+        IgnoresWhileInvalidated,
+        /// Answers it without painting while another thread invalidates
+        /// part of the very area the paint was for.
+        IgnoresWhileOverlapInvalidated,
+    }
+
+    thread_local! {
+        static TITLE: std::cell::Cell<Title> = const { std::cell::Cell::new(Title::Ignores) };
+        /// The WM_PAINTs the test procedure was handed.
+        static PAINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    const ELSEWHERE: RECT = RECT {
+        left: 40,
+        top: 40,
+        right: 50,
+        bottom: 50,
+    };
+
+    /// Inside the area the overlap test's paint is for.
+    const INSIDE: RECT = RECT {
+        left: 2,
+        top: 2,
+        right: 6,
+        bottom: 6,
+    };
+
+    extern "system" fn title_proc(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if message == wm::WM_PAINT {
+            PAINTS.set(PAINTS.get() + 1);
+            // SAFETY: our test window, on this thread.
+            unsafe {
+                match TITLE.get() {
+                    Title::Ignores => {}
+                    Title::PassesOnThenInvalidates => {
+                        DefWindowProcW(hwnd, message, wparam, lparam);
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    Title::IgnoresWhileInvalidated => {
+                        InvalidateRect(hwnd, &ELSEWHERE, 0);
+                    }
+                    Title::IgnoresWhileOverlapInvalidated => {
+                        let window = hwnd as usize;
+                        std::thread::spawn(move || {
+                            // SAFETY: the window outlives this join.
+                            InvalidateRect(window as HWND, &INSIDE, 0);
+                        })
+                        .join()
+                        .unwrap();
+                    }
+                }
+            }
+            return 0;
+        }
+        // SAFETY: the system's default for everything else.
+        unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+    }
+
+    /// A window of class `title_proc` behind our procedure, put there by
+    /// `hook`, doing `what` with a WM_PAINT.
+    fn window(what: Title) -> HWND {
+        TITLE.set(what);
+        // SAFETY: a window of this test's thread, destroyed by the caller.
+        unsafe {
+            let class = w!("larp-paint-test");
+            let wc = wm::WNDCLASSW {
+                lpfnWndProc: Some(title_proc),
+                lpszClassName: class,
+                ..std::mem::zeroed()
+            };
+            wm::RegisterClassW(&wc);
+            let hwnd = wm::CreateWindowExW(
+                // Shown (a hidden window has no update region) but off every
+                // monitor, never activated and kept off the taskbar.
+                wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE,
+                class,
+                w!(""),
+                wm::WS_POPUP | wm::WS_VISIBLE,
+                -32000,
+                -32000,
+                64,
+                64,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            hook(hwnd);
+            assert_eq!(
+                wm::GetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC),
+                window_proc as *const () as isize
+            );
+            hwnd
+        }
+    }
+
+    /// The bounds of `hwnd`'s update region, `None` with nothing pending.
+    fn pending(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+        let mut r = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        };
+        // SAFETY: our window, on this thread.
+        (unsafe { GetUpdateRect(hwnd, &mut r, 0) } != 0)
+            .then_some((r.left, r.top, r.right, r.bottom))
+    }
+
+    #[test]
+    fn a_paint_the_title_declines_is_validated() {
+        let hwnd = window(Title::Ignores);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            assert!(pending(hwnd).is_some());
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            assert_eq!(pending(hwnd), None);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a_paint_passed_on_then_asked_for_again_stays_pending() {
+        let hwnd = window(Title::PassesOnThenInvalidates);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            // The title painted (through the default procedure) and asked
+            // for the next paint: that request is not ours to clear.
+            assert_eq!(pending(hwnd), Some((0, 0, 64, 64)));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn only_the_declined_area_is_validated() {
+        let hwnd = window(Title::IgnoresWhileInvalidated);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            let declined = RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            };
+            InvalidateRect(hwnd, &declined, 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            // The area invalidated while the title ran is still pending.
+            assert_eq!(pending(hwnd), Some((40, 40, 50, 50)));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn a_request_overlapping_the_declined_area_while_the_title_runs_stays_pending() {
+        let hwnd = window(Title::IgnoresWhileOverlapInvalidated);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            let declined = RECT {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            };
+            InvalidateRect(hwnd, &declined, 0);
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            // Another thread asked for part of the same area while the title
+            // ran: that request is still pending, the rest was validated.
+            assert_eq!(pending(hwnd), Some((2, 2, 6, 6)));
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    /// Delivers what this thread's queue holds for `hwnd`, as a message
+    /// loop does (the system makes a WM_PAINT when nothing else is queued
+    /// and the window has an update region); stops after `most` messages, so
+    /// a paint that never ends shows as `most` paints instead of a hang.
+    /// The WM_PAINTs the title was handed.
+    fn pump(hwnd: HWND, most: u32) -> u32 {
+        PAINTS.set(0);
+        // SAFETY: our window's messages, on this thread.
+        unsafe {
+            let mut message: wm::MSG = std::mem::zeroed();
+            for _ in 0..most {
+                if wm::PeekMessageW(&mut message, hwnd, 0, 0, wm::PM_REMOVE) == 0 {
+                    break;
+                }
+                wm::DispatchMessageW(&message);
+            }
+        }
+        PAINTS.get()
+    }
+
+    #[test]
+    fn the_system_s_paints_after_a_resize_a_restore_and_a_request_reach_a_declining_title_once_each() {
+        let hwnd = window(Title::Ignores);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            // On a monitor, which a window off every monitor never is
+            // invalidated for, but unseen: layered at alpha 0, and clicks
+            // pass through it.
+            let ex = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
+            wm::SetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE, ex | (wm::WS_EX_LAYERED | wm::WS_EX_TRANSPARENT) as isize);
+            wm::SetLayeredWindowAttributes(hwnd, 0, 0, wm::LWA_ALPHA);
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 64, 64, wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            pump(hwnd, 100);
+            // Larger: the system invalidates the new area.
+            wm::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 128, 128, wm::SWP_NOMOVE | wm::SWP_NOZORDER | wm::SWP_NOACTIVATE);
+            assert_eq!(pump(hwnd, 100), 1, "after the resize");
+            assert_eq!(pending(hwnd), None);
+            // Hidden then shown again, as a restore does: the whole window.
+            wm::ShowWindow(hwnd, wm::SW_HIDE);
+            wm::ShowWindow(hwnd, wm::SW_SHOWNA);
+            assert_eq!(pump(hwnd, 100), 1, "after the restore");
+            assert_eq!(pending(hwnd), None);
+            // A later request is delivered again, not lost.
+            InvalidateRect(hwnd, &INSIDE, 0);
+            assert_eq!(pump(hwnd, 100), 1, "after a new request");
+            assert_eq!(pending(hwnd), None);
+            wm::DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn nothing_pending_is_left_alone() {
+        let hwnd = window(Title::Ignores);
+        // SAFETY: our window, on this thread.
+        unsafe {
+            // Validated already: the extra WM_PAINT finds nothing to do.
+            ValidateRect(hwnd, std::ptr::null());
+            wm::SendMessageW(hwnd, wm::WM_PAINT, 0, 0);
+            assert_eq!(pending(hwnd), None);
+            // Other messages never validate a pending region.
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            wm::SendMessageW(hwnd, wm::WM_NULL, 0, 0);
+            assert!(pending(hwnd).is_some());
+            wm::DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(test)]
 mod suspend_tests {
     use super::*;
 
@@ -360,10 +625,110 @@ extern "system" fn window_proc(
         match title.filter(|&p| p != 0) {
             Some(proc) => {
                 let proc = std::mem::transmute::<isize, wm::WNDPROC>(proc);
-                wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+                if message == wm::WM_PAINT {
+                    paint(hwnd, proc, wparam, lparam)
+                } else {
+                    wm::CallWindowProcW(proc, hwnd, message, wparam, lparam)
+                }
             }
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+thread_local! {
+    /// Set when the title passes a `WM_PAINT` on to the system's default
+    /// procedure (our [`DefWindowProcA`] / [`DefWindowProcW`]), which
+    /// paints it: the title answered it. Per thread, as a window's
+    /// messages are.
+    static PAINT_PASSED_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The title's `DefWindowProcA` (its only way to paint: it imports no
+/// `BeginPaint`, `ValidateRect` or `InvalidateRect`); notes a `WM_PAINT`
+/// passed on for [`paint`].
+pub extern "system" fn DefWindowProcA(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == wm::WM_PAINT {
+        PAINT_PASSED_ON.set(true);
+    }
+    // SAFETY: the title's call, passed on as it is.
+    unsafe { wm::DefWindowProcA(hwnd, message, wparam, lparam) }
+}
+
+/// See [`DefWindowProcA`].
+pub extern "system" fn DefWindowProcW(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == wm::WM_PAINT {
+        PAINT_PASSED_ON.set(true);
+    }
+    // SAFETY: the title's call, passed on as it is.
+    unsafe { wm::DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+/// A `WM_PAINT` for the title's procedure `title`. A console window
+/// procedure answers it without painting and without passing it on, so
+/// the update region stays pending, the system posts the same `WM_PAINT`
+/// again every time the queue is empty, and a title thread that drains its
+/// messages until none are left never stops (#2155). If the title neither
+/// painted nor passed the message on, the region that was pending when it
+/// got the message is the paint it declined. That region is validated before
+/// the title's procedure runs, as `BeginPaint` does at a paint's start, so
+/// whatever is invalidated while it runs (by it, another thread or the
+/// system) goes into a fresh update region and stays pending, even where it
+/// overlaps the one validated. A paint passed on to the default procedure
+/// finds that region validated already; its `BeginPaint` has nothing left to
+/// do, and the end state is the one it would have left.
+///
+/// # Safety
+/// `hwnd` is a window of this thread and `title` its procedure.
+unsafe fn paint(hwnd: HWND, title: wm::WNDPROC, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateRectRgn, DeleteObject, GetUpdateRgn, NULLREGION,
+    };
+    // SAFETY: as the caller says.
+    unsafe {
+        let declined = CreateRectRgn(0, 0, 0, 0);
+        let pending = !declined.is_null() && GetUpdateRgn(hwnd, declined, 0) > NULLREGION;
+        if pending {
+            start_paint(hwnd, declined);
+        }
+        let outer = PAINT_PASSED_ON.replace(false);
+        let result = wm::CallWindowProcW(title, hwnd, wm::WM_PAINT, wparam, lparam);
+        let passed_on = PAINT_PASSED_ON.replace(outer);
+        if pending && !passed_on {
+            said_declined();
+        }
+        if !declined.is_null() {
+            DeleteObject(declined);
+        }
+        result
+    }
+}
+
+/// Validates `region`, `hwnd`'s update region as a `WM_PAINT` for it is
+/// handed to the title ([`paint`]).
+fn start_paint(hwnd: HWND, region: windows_sys::Win32::Graphics::Gdi::HRGN) {
+    use windows_sys::Win32::Graphics::Gdi::ValidateRgn;
+    // SAFETY: a window of this thread and a region of ours.
+    unsafe { ValidateRgn(hwnd, region) };
+}
+
+/// Says, once a run, that the title declined a paint ([`paint`]).
+fn said_declined() {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            "window: the title left a paint pending; validated it as the system's default procedure would"
+        );
     }
 }
 
@@ -480,6 +845,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(DefWindowProcA),
+            hle_export!(DefWindowProcW),
         ],
     }
 }
