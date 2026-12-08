@@ -396,6 +396,13 @@ fn parse_tls(
     if directory_rva == 0 {
         return Ok(None);
     }
+    // Header values are untrusted: the directory itself must lie inside the
+    // image, not merely be backed by file data.
+    if directory_rva >= size_of_image {
+        return Err(PeError::Malformed(format!(
+            "TLS directory RVA {directory_rva:#x} is outside the image (size {size_of_image:#x})"
+        )));
+    }
     let sections = file.section_table();
     let tls = sections
         .pe_data_at(data, directory_rva)
@@ -502,6 +509,41 @@ mod tests {
             matches!(err, PeError::Malformed(_)),
             "expected Malformed, got {err:?}"
         );
+    }
+
+    #[test]
+    fn tls_directory_rva_outside_image_is_rejected() {
+        const SECTION_HEADER: usize = 0x188;
+        const OPTIONAL_HEADER: usize = 0x98;
+        const TLS_DIRECTORY: usize = OPTIONAL_HEADER + layout::OPT_DATA_DIRECTORY + 9 * 8;
+
+        // Section RVA 0x1000, VirtualSize 0x100, SizeOfRawData 0x200: the raw
+        // tail is file-backed padding past the virtual extent, so `object`
+        // still resolves a directory RVA there. SizeOfImage 0x1100 lets the
+        // section's virtual extent pass, so only the directory bound catches
+        // an RVA at or past the end of the image.
+        let mut data = build_pe_with_tls_callback(0);
+        const SECTION_RAW_DATA: usize = 0x200;
+        const SECTION_VIRTUAL_SIZE: usize = 0x100;
+        data[OPTIONAL_HEADER + 56..OPTIONAL_HEADER + 60]
+            .copy_from_slice(&0x1100u32.to_le_bytes()); // SizeOfImage
+        data[SECTION_HEADER + 8..SECTION_HEADER + 12]
+            .copy_from_slice(&(SECTION_VIRTUAL_SIZE as u32).to_le_bytes()); // VirtualSize
+        data[TLS_DIRECTORY..TLS_DIRECTORY + 4].copy_from_slice(&0x1100u32.to_le_bytes()); // directory RVA
+        let callbacks = SECTION_RAW_DATA + SECTION_VIRTUAL_SIZE + layout::TLS64_ADDRESS_OF_CALLBACKS;
+        data[callbacks..callbacks + 8].fill(0); // no callback walk
+
+        let err = ImageInfo::parse(&data)
+            .expect_err("TLS directory RVA at SizeOfImage must be rejected");
+        assert!(
+            matches!(err, PeError::Malformed(ref m) if m.contains("outside the image")),
+            "expected the directory bound to fire, got {err:?}"
+        );
+
+        // The same builder with in-range values must still parse.
+        let ok = build_pe_with_tls_callback(IMAGE_BASE + 0x1200);
+        let info = ImageInfo::parse(&ok).expect("in-image TLS directory must parse");
+        assert_eq!(info.tls.map(|t| t.directory_rva), Some(0x1000));
     }
 
     #[test]
