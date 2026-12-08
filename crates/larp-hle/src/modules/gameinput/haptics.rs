@@ -28,8 +28,12 @@
 //! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it. `LARP_HAPTICS_LOG=1`
 //! logs the group's state once and the levels and frame counts every few
 //! seconds.
+//!
+//! Over Bluetooth Windows makes no audio endpoint for the pad: there the
+//! pad's reader takes the ring instead ([`bt_take`]) and sends it as HID
+//! reports (`super::bt_haptics`), unless a pad on USB is playing it.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 #[cfg(windows)]
 use std::sync::Condvar;
 use std::sync::Mutex;
@@ -76,6 +80,17 @@ static LIVE_DISABLED: AtomicBool = AtomicBool::new(false);
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static LOG: AtomicBool = AtomicBool::new(false);
 static DESCRIBED: AtomicBool = AtomicBool::new(false);
+/// Set while the WASAPI player plays on a USB pad's endpoint: Bluetooth
+/// pads then leave the ring to it.
+static USB_PLAYING: AtomicBool = AtomicBool::new(false);
+/// Bluetooth pads taking the ring ([`bt_attach`]): the player, looking for
+/// a USB endpoint, then does not empty it.
+static BT_SINKS: AtomicUsize = AtomicUsize::new(0);
+/// The Bluetooth pad that streams the ring ([`bt_plays`]), by its
+/// [`bt_id`]; 0 while none does. One pad takes it all: two taking turns
+/// would each get half the frames.
+static BT_OWNER: AtomicU64 = AtomicU64::new(0);
+static BT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 /// Linear gain, as f32 bits.
 static GAIN: AtomicU32 = AtomicU32::new(0);
 
@@ -353,6 +368,68 @@ pub(super) fn on_playstation_connected() {
     }
 }
 
+/// Whether a Bluetooth pad should stream the ring now: the hook is in,
+/// capture is on (`LARP_DS_HAPTICS`, the F10 menu) and the game is not
+/// closing.
+pub(super) fn bt_enabled() -> bool {
+    HOOKED.load(Ordering::Acquire)
+        && ACTIVE.load(Ordering::Acquire)
+        && !LIVE_DISABLED.load(Ordering::Acquire)
+        && !STOPPING.load(Ordering::Acquire)
+}
+
+/// A Bluetooth pad starts taking the ring; [`bt_detach`] when it stops.
+pub(super) fn bt_attach() {
+    BT_SINKS.fetch_add(1, Ordering::AcqRel);
+}
+
+/// The Bluetooth pad `id` stops taking the ring, and gives up the stream
+/// if it had it.
+pub(super) fn bt_detach(id: u64) {
+    let _ = BT_SINKS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    let _ = BT_OWNER.compare_exchange(id, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// A new id for a Bluetooth pad's connection (never 0).
+pub(super) fn bt_id() -> u64 {
+    BT_NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether the Bluetooth pad `id` streams the ring now: [`bt_enabled`], no
+/// USB pad is playing it, and no other Bluetooth pad has the stream (the
+/// first to ask takes it). A pad that does not stream keeps its own rumble.
+pub(super) fn bt_plays(id: u64) -> bool {
+    bt_enabled() && !USB_PLAYING.load(Ordering::Acquire) && take_turn(&BT_OWNER, id)
+}
+
+/// Whether `id` holds `owner`, taking it when no one does.
+fn take_turn(owner: &AtomicU64, id: u64) -> bool {
+    match owner.compare_exchange(0, id, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => true,
+        Err(held) => held == id,
+    }
+}
+
+/// Takes up to `out.len()` frames of the submix for a Bluetooth pad (after
+/// dropping all but the newest [`BACKLOG`]); none while the USB player
+/// plays them.
+pub(super) fn bt_take(out: &mut [[f32; 2]]) -> usize {
+    if USB_PLAYING.load(Ordering::Acquire) {
+        return 0;
+    }
+    let mut guard = lock();
+    let Some(ring) = guard.as_mut() else {
+        return 0;
+    };
+    ring.trim(BACKLOG);
+    ring.pop_into(out)
+}
+
+/// The haptic sounds' gain (`LARP_HAPTICS_GAIN_DB`, the F10 menu), linear.
+pub(super) fn gain() -> f32 {
+    f32::from_bits(GAIN.load(Ordering::Relaxed))
+}
+
 /// Updates the USB actuator gain live in dB (clamped to `-24..=24` dB).
 pub(super) fn set_gain_db(db: f32) {
     if !db.is_finite() {
@@ -535,7 +612,9 @@ pub(super) unsafe fn apply_asked(base: usize, size: usize) {
 /// Plays the ring on the controller's audio endpoint.
 #[cfg(windows)]
 mod player {
-    use super::{BACKLOG, GAIN, LOG, RATE, STOPPING, interleave, lock};
+    use super::{
+        BACKLOG, BT_SINKS, GAIN, LOG, RATE, STOPPING, USB_PLAYING, interleave, lock,
+    };
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
@@ -595,7 +674,10 @@ mod player {
                 Ok(None) => {}
                 Err(e) => tracing::warn!(error = %e, "haptics: could not list audio endpoints"),
             }
-            if let Some(ring) = lock().as_mut() {
+            // A Bluetooth pad may be taking the ring meanwhile.
+            if BT_SINKS.load(Ordering::Acquire) == 0
+                && let Some(ring) = lock().as_mut()
+            {
                 ring.clear();
             }
             if STOPPING.load(Ordering::Acquire) {
@@ -722,6 +804,15 @@ mod player {
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
             client.Start()?;
+            // Bluetooth pads leave the ring to this endpoint until it stops.
+            struct Playing;
+            impl Drop for Playing {
+                fn drop(&mut self) {
+                    USB_PLAYING.store(false, Ordering::Release);
+                }
+            }
+            USB_PLAYING.store(true, Ordering::Release);
+            let _playing = Playing;
             tracing::info!(
                 name,
                 channels,
@@ -942,5 +1033,18 @@ mod tests {
         set_gain_db(f32::NAN);
         set_gain_db(f32::INFINITY);
         assert!((f32::from_bits(GAIN.load(Ordering::Relaxed)) - min_scale).abs() < 1e-5);
+    }
+
+    #[test]
+    fn one_bluetooth_pad_takes_the_stream_until_it_lets_go() {
+        let owner = AtomicU64::new(0);
+        assert!(take_turn(&owner, 7), "the first pad takes it");
+        assert!(take_turn(&owner, 7), "and keeps it");
+        assert!(!take_turn(&owner, 9), "a second pad does not share it");
+        let _ = owner.compare_exchange(7, 0, Ordering::AcqRel, Ordering::Acquire);
+        assert!(
+            take_turn(&owner, 9),
+            "the second takes it once the first lets go"
+        );
     }
 }
