@@ -1054,8 +1054,9 @@ pub fn XAsyncGetResult(
     };
     let hr = call.provider(OP_GET_RESULT, block, buffer_size, buffer);
     if !used.is_null() {
-        // SAFETY: checked non-null.
-        unsafe { used.write(size) };
+        // SAFETY: checked non-null. A failed provider wrote no result, so it
+        // hands out none; only a nonnegative HRESULT carries data.
+        unsafe { used.write(if hr < 0 { 0 } else { size }) };
     }
     call.provider(OP_CLEANUP, block, 0, std::ptr::null_mut());
     hr
@@ -1477,6 +1478,45 @@ mod tests {
         assert_eq!(XAsyncGetResult(&mut *block, identity2, out.len(), out.as_mut_ptr().cast(), &mut used), S_OK);
         assert_eq!(used, 2);
         assert_eq!(out, [9, 8]);
+        XTaskQueueCloseHandle(q);
+    }
+
+    #[test]
+    fn get_result_reports_zero_used_when_the_provider_fails() {
+        const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
+        extern "system" fn provider(op: u32, data: *const ProviderData) -> HRESULT {
+            match op {
+                OP_BEGIN => {
+                    // SAFETY: the runtime passes valid provider data.
+                    unsafe { XAsyncComplete((*data).block, S_OK, 4) };
+                }
+                OP_GET_RESULT => return E_FAIL,
+                _ => {}
+            }
+            S_OK
+        }
+
+        let q = manual_queue();
+        let mut block = Box::new(AsyncBlock {
+            queue: q,
+            context: std::ptr::null_mut(),
+            callback: None,
+            internal: [0; 4],
+        });
+        let identity = 0x4444usize as *const c_void;
+        assert_eq!(
+            XAsyncBegin(&mut *block, std::ptr::null_mut(), identity, std::ptr::null(), Some(provider)),
+            S_OK
+        );
+        assert_eq!(XAsyncGetStatus(&mut *block, true), S_OK);
+
+        let mut buf = [0u8; 4];
+        let mut used = usize::MAX;
+        assert_eq!(
+            XAsyncGetResult(&mut *block, identity, buf.len(), buf.as_mut_ptr().cast(), &mut used),
+            E_FAIL
+        );
+        assert_eq!(used, 0, "a failed provider hands out no result bytes");
         XTaskQueueCloseHandle(q);
     }
 
