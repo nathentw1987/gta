@@ -94,5 +94,18 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
     "LARP_SHADER_LOOP_LIMIT",
+    "LARP_SHADER_NATIVE16",
     "LARP_SHADER_OPT",
 ];
+
+/// `LARP_SHADER_NATIVE16=1` (from VIctory; off by default, keyed in the shader cache by
+/// [`SWITCHES`]): the f32 to f16 narrowing of 16-bit float results (the console's `v_*_f16`,
+/// `v_pk_*_f16`, `v_cvt_f16_f32` in round-to-nearest mode) is the host's IEEE `fptrunc` to a native
+/// half, in place of a rounding on the bits of some 50 integer operations. Same bits: IEEE
+/// round to nearest even, half denormals kept, f32 denormals and overflow as the bit rounding
+/// makes them, NaN still made on the bits (its payload's top, quieted). The program then uses
+/// native 16-bit types (shader model 6.6, `UseNativeLowPrecision`). Read once.
+pub fn native16() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_SHADER_NATIVE16").is_ok_and(|v| v.trim() == "1"))
+}

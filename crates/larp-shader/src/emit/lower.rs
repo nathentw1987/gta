@@ -5045,7 +5045,38 @@ impl<'a> Lower<'a> {
     // title has neither.
     fn f16_narrow(&mut self, f: V) -> V {
         let rtz = self.mode16 == Some(3);
+        if !rtz && crate::native16() {
+            return self.f16_bits_native(f);
+        }
         self.f16_bits(f, rtz)
+    }
+
+    /// [`Self::f16_bits`] to nearest even by the host's `fptrunc` (`LARP_SHADER_NATIVE16`): the
+    /// same bits, the NaN still made here (the host's NaN payload is its own).
+    fn f16_bits_native(&mut self, f: V) -> V {
+        let c = self.cur;
+        let x = self.as_int(f);
+        let fl = self.as_float(x);
+        let (half, i16t, i32t) = (self.s.m.half(), self.s.m.int(16), self.s.t.i32);
+        let h = self.s.m.cast(c, Cast::FpTrunc, fl, half);
+        let b = self.s.m.cast(c, Cast::Bitcast, h, i16t);
+        let r = self.s.m.cast(c, Cast::ZExt, b, i32t);
+        let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+        let (k13, k16) = (k(self, 13), k(self, 16));
+        let t = self.s.m.bin(c, Bin::LShr, x, k16);
+        let m = k(self, 0x8000);
+        let sign = self.s.m.bin(c, Bin::And, t, m);
+        let m = k(self, 0x7FFF_FFFF);
+        let a = self.s.m.bin(c, Bin::And, x, m);
+        let infinity = k(self, 0x7F80_0000);
+        let is_nan = self.s.m.cmp(c, pred::IUGT, a, infinity);
+        let payload = self.s.m.bin(c, Bin::LShr, a, k13);
+        let (low10, quiet) = (k(self, 0x3FF), k(self, 0x7E00));
+        let payload = self.s.m.bin(c, Bin::And, payload, low10);
+        let nan = self.s.m.bin(c, Bin::Or, payload, quiet);
+        let nan = self.s.m.bin(c, Bin::Or, nan, sign);
+        self.s.flags |= flags::LOW_PRECISION | flags::NATIVE_LOW_PRECISION;
+        self.s.m.select(c, is_nan, nan, r)
     }
 
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) or to nearest even, on
