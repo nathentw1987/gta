@@ -15082,6 +15082,7 @@ impl Meter {
             crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
+            crate::shadow::owned_copy_stats_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

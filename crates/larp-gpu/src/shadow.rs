@@ -1419,6 +1419,82 @@ pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::
 /// outside buffers.
 static OWNED_LIVE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// Opt-in allocation-route counters for Issue #1500. Each route stores counts
+// for seven padded-size buckets followed by total padded bytes. A copy is
+// counted once, by where its buffer came from: the title's alias pool, the
+// shared heap of small copies (`crate::ownedslab`), or a committed buffer of
+// its own, which is counted by why it was not pooled (a window, no pool
+// buffer, or a pool buffer that could not be made or held).
+const OWNED_COPY_SIZE_BUCKETS: usize = 7;
+const OWNED_COPY_STAT_FIELDS: usize = OWNED_COPY_SIZE_BUCKETS + 1;
+const OWNED_COPY_WINDOW: usize = 0;
+// Outcome only: `buffer()` can return None for several pool/refusal reasons.
+const OWNED_COPY_POOL_BUFFER_NONE: usize = 1;
+const OWNED_COPY_POOL_FAILED: usize = 2;
+const OWNED_COPY_POOL_HIT: usize = 3;
+// Placed with other small copies after the pool did not take it.
+const OWNED_COPY_SLAB: usize = 4;
+const OWNED_COPY_ROUTES: usize = 5;
+static OWNED_COPY_STATS_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static OWNED_COPY_STATS: [[AtomicU64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES] =
+    [const { [const { AtomicU64::new(0) }; OWNED_COPY_STAT_FIELDS] }; OWNED_COPY_ROUTES];
+
+fn owned_copy_stats_enabled() -> bool {
+    *OWNED_COPY_STATS_ENABLED.get_or_init(|| {
+        std::env::var("LARP_OWNED_COPY_STATS").is_ok_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "on" | "true"
+            )
+        })
+    })
+}
+
+fn owned_copy_size_bucket(size: u64) -> usize {
+    match size {
+        n if n <= 64 * 1024 => 0,
+        n if n <= 256 * 1024 => 1,
+        n if n <= 1024 * 1024 => 2,
+        n if n <= 4 * 1024 * 1024 => 3,
+        n if n <= 16 * 1024 * 1024 => 4,
+        n if n <= 64 * 1024 * 1024 => 5,
+        _ => 6,
+    }
+}
+
+/// The route an owned copy is counted under, by where its buffer came from.
+/// `asked` is what asking the alias pool came to, before anything else was
+/// tried ([`OWNED_COPY_WINDOW`] for a window, which never asks it);
+/// `placed` whether the copy got a buffer placed in a heap at all, and
+/// `slab` whether that heap is the shared one of small copies.
+///
+/// A placed buffer counts as the heap it is in: the slab's, else the
+/// pool's. A committed buffer counts as `asked`, the reason the pool did
+/// not give one, whether or not the slab was then tried and refused.
+fn owned_copy_route(asked: usize, placed: bool, slab: bool) -> usize {
+    match (placed, slab) {
+        (true, true) => OWNED_COPY_SLAB,
+        (true, false) => OWNED_COPY_POOL_HIT,
+        (false, _) => asked,
+    }
+}
+
+fn record_owned_copy_stats(route: usize, padded_size: u64) {
+    if !owned_copy_stats_enabled() {
+        return;
+    }
+    OWNED_COPY_STATS[route][owned_copy_size_bucket(padded_size)].fetch_add(1, Ordering::Relaxed);
+    OWNED_COPY_STATS[route][OWNED_COPY_SIZE_BUCKETS].fetch_add(padded_size, Ordering::Relaxed);
+}
+
+fn take_owned_copy_stats() -> Option<[[u64; OWNED_COPY_STAT_FIELDS]; OWNED_COPY_ROUTES]> {
+    owned_copy_stats_enabled().then(|| {
+        std::array::from_fn(|route| {
+            std::array::from_fn(|field| OWNED_COPY_STATS[route][field].swap(0, Ordering::Relaxed))
+        })
+    })
+}
+
 /// For the reservations' lines: [`OWNED_LIVE`].
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn owned_copies() -> [u64; 3] {
@@ -1725,6 +1801,37 @@ pub(crate) fn memory_line() {
     );
 }
 
+/// Logs the allocation route and padded-size distribution of owned copies once a minute.
+pub(crate) fn owned_copy_stats_line() {
+    const EVERY_MS: u64 = 60_000;
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let next = NEXT.load(Ordering::Relaxed);
+    if now < next
+        || NEXT
+            .compare_exchange(next, now + EVERY_MS, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let Some(stats) = take_owned_copy_stats() else {
+        return;
+    };
+    if stats
+        .iter()
+        .any(|route| route.iter().any(|value| *value != 0))
+    {
+        tracing::info!(
+            "owned-copy allocations in last minute (counts by padded size <=64 KiB, <=256 KiB, <=1 MiB, <=4 MiB, <=16 MiB, <=64 MiB, >64 MiB; final value is total bytes): window={:?}, pool_buffer_none={:?}, pool_create_or_hold_failed={:?}, pool_hit={:?}, slab={:?}",
+            stats[OWNED_COPY_WINDOW],
+            stats[OWNED_COPY_POOL_BUFFER_NONE],
+            stats[OWNED_COPY_POOL_FAILED],
+            stats[OWNED_COPY_POOL_HIT],
+            stats[OWNED_COPY_SLAB],
+        );
+    }
+}
+
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, and the snapshot
 /// buffers kept for reuse and the bytes they reserve.
@@ -2020,13 +2127,24 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer(start as usize, size) }.and_then(|(heap, offset)| {
-            let buffer = host()?.owned_title_buffer(size, Some((&heap, offset))).filter(|buffer| crate::poolheap::hold(buffer, &heap));
-            if buffer.is_none() {
-                crate::poolheap::refused();
+        let (pooled, fallback_route) = if window {
+            (None, OWNED_COPY_WINDOW)
+        } else {
+            match crate::poolheap::buffer(start as usize, size) {
+                None => (None, OWNED_COPY_POOL_BUFFER_NONE),
+                Some((heap, offset)) => {
+                    let buffer = host()?
+                        .owned_title_buffer(size, Some((&heap, offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, &heap));
+                    if buffer.is_none() {
+                        crate::poolheap::refused();
+                        (None, OWNED_COPY_POOL_FAILED)
+                    } else {
+                        (buffer, OWNED_COPY_POOL_HIT)
+                    }
+                }
             }
-            buffer
-        });
+        };
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
@@ -2038,10 +2156,13 @@ impl Shadow {
             slab = Some(placed);
             Some(buffer)
         });
+        let route = owned_copy_route(fallback_route, pooled.is_some(), slab.is_some());
         let buffer = match pooled {
             Some(buffer) => buffer,
             None => host()?.owned_title_buffer(size, None)?,
         };
+        // Counted once the copy has its buffer, never for one not made.
+        record_owned_copy_stats(route, size);
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -5222,5 +5343,63 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+
+#[cfg(test)]
+mod owned_copy_stats_tests {
+    use super::{
+        OWNED_COPY_POOL_BUFFER_NONE, OWNED_COPY_POOL_FAILED, OWNED_COPY_POOL_HIT, OWNED_COPY_ROUTES,
+        OWNED_COPY_SLAB, OWNED_COPY_WINDOW, owned_copy_route, owned_copy_size_bucket,
+    };
+
+    /// Each way `Shadow::owned_copy` can get its buffer, and the one route
+    /// it is counted under.
+    #[test]
+    fn a_copy_is_counted_by_where_its_buffer_came_from() {
+        // The alias pool gave the buffer.
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_HIT, true, false), OWNED_COPY_POOL_HIT);
+        // The pool had none, or its buffer could not be made or held, and
+        // the shared heap of small copies took the copy: the slab's, not
+        // the pool's (what the rebase of #1671 added).
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, true, true), OWNED_COPY_SLAB);
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, true, true), OWNED_COPY_SLAB);
+        // A window never asks the pool; small ones go to the slab too.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, true, true), OWNED_COPY_SLAB);
+        // The slab refused as well (too large, or no room): a committed
+        // buffer, counted by why the pool did not give one.
+        assert_eq!(owned_copy_route(OWNED_COPY_WINDOW, false, false), OWNED_COPY_WINDOW);
+        assert_eq!(
+            owned_copy_route(OWNED_COPY_POOL_BUFFER_NONE, false, false),
+            OWNED_COPY_POOL_BUFFER_NONE
+        );
+        assert_eq!(owned_copy_route(OWNED_COPY_POOL_FAILED, false, false), OWNED_COPY_POOL_FAILED);
+        // Every route is a row of the table.
+        for route in [
+            OWNED_COPY_WINDOW,
+            OWNED_COPY_POOL_BUFFER_NONE,
+            OWNED_COPY_POOL_FAILED,
+            OWNED_COPY_POOL_HIT,
+            OWNED_COPY_SLAB,
+        ] {
+            assert!(route < OWNED_COPY_ROUTES);
+        }
+    }
+
+    #[test]
+    fn padded_copy_size_buckets_cover_boundaries() {
+        assert_eq!(owned_copy_size_bucket(64 * 1024), 0);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 + 1), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024), 1);
+        assert_eq!(owned_copy_size_bucket(256 * 1024 + 1), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024), 2);
+        assert_eq!(owned_copy_size_bucket(1024 * 1024 + 1), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024), 3);
+        assert_eq!(owned_copy_size_bucket(4 * 1024 * 1024 + 1), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024), 4);
+        assert_eq!(owned_copy_size_bucket(16 * 1024 * 1024 + 1), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024), 5);
+        assert_eq!(owned_copy_size_bucket(64 * 1024 * 1024 + 1), 6);
     }
 }
