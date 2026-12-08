@@ -11,6 +11,14 @@ use anyhow::{Context, Result, bail};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
+/// NVIDIA `PS_SHADERDISKCACHE_MAX_SIZE_ID`; the DWORD value is expressed in MB.
+pub const SHADER_CACHE_SIZE_SETTING: u32 = 0x00AC_8497;
+/// NVIDIA SDK default for `PS_SHADERDISKCACHE_MAX_SIZE` (MB), when no override exists.
+pub const SHADER_CACHE_SIZE_DEFAULT_MB: u32 = 0x1000;
+/// `PS_SHADERDISKCACHE_MAX_SIZE` value for an unlimited cache.
+pub const SHADER_CACHE_SIZE_UNLIMITED: u32 = u32::MAX;
+/// NVIDIA's global driver profile; the shader disk-cache cap is a global setting.
+pub const GLOBAL_PROFILE: &str = "_GLOBAL_DRIVER_PROFILE";
 /// Our profile's name.
 pub const PROFILE: &str = "Larp (shader heap)";
 /// The sizes offered, MiB.
@@ -268,6 +276,29 @@ impl Drs {
         }
     }
 
+    fn shader_cache_size(&self, profile: Handle) -> Result<Option<u32>> {
+        let mut setting = zeroed::<Setting>();
+        setting.version = version::<Setting>(1);
+        let status = unsafe {
+            (self.api.get_setting)(self.session, profile, SHADER_CACHE_SIZE_SETTING, &mut *setting)
+        };
+        match status {
+            OK => {
+                if setting.kind != 0 {
+                    bail!(
+                        "NVIDIA shader cache size setting is not a DWORD ({})",
+                        setting.kind
+                    );
+                }
+                Ok(Some(u32::from_le_bytes(
+                    setting.current[..4].try_into().expect("4 bytes"),
+                )))
+            }
+            SETTING_NOT_FOUND => Ok(None),
+            status => bail!("NvAPI_DRS_GetSetting(shader cache size) failed ({status})"),
+        }
+    }
+
     fn set_heap(&self, profile: Handle, bytes: u32) -> Result<()> {
         let mut setting = zeroed::<Setting>();
         setting.version = version::<Setting>(1);
@@ -335,8 +366,26 @@ fn describe(value: Option<u32>) -> String {
     }
 }
 
+fn describe_shader_cache_size(value: Option<u32>) -> String {
+    match value {
+        None => format!(
+            "not explicitly set (NVIDIA SDK default: {SHADER_CACHE_SIZE_DEFAULT_MB} MB)"
+        ),
+        Some(SHADER_CACHE_SIZE_UNLIMITED) => "Unlimited".to_owned(),
+        Some(mb) => format!("{mb} MB (0x{mb:08X})"),
+    }
+}
+
 pub fn status(exes: &[String]) -> Result<()> {
     let drs = Drs::open()?;
+    let cache_size = match drs.find_profile(GLOBAL_PROFILE)? {
+        Some(profile) => drs.shader_cache_size(profile)?,
+        None => None,
+    };
+    println!(
+        "global NVIDIA shader disk cache: {}",
+        describe_shader_cache_size(cache_size)
+    );
     for exe in exes {
         match drs.profile_of(exe)? {
             Some((handle, name)) => {
@@ -414,6 +463,21 @@ pub fn remove() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shader_cache_size_status_describes_default_finite_and_unlimited_values() {
+        assert_eq!(
+            describe_shader_cache_size(None),
+            "not explicitly set (NVIDIA SDK default: 4096 MB)"
+        );
+        assert_eq!(describe_shader_cache_size(Some(0)), "0 MB (0x00000000)");
+        assert_eq!(describe_shader_cache_size(Some(4096)), "4096 MB (0x00001000)");
+        assert_eq!(
+            describe_shader_cache_size(Some(16384)),
+            "16384 MB (0x00004000)"
+        );
+        assert_eq!(describe_shader_cache_size(Some(u32::MAX)), "Unlimited");
+    }
 
     #[test]
     fn a_refused_write_asks_for_an_administrator_prompt() {
