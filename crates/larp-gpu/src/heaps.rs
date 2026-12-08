@@ -105,15 +105,17 @@ struct Pool {
     heaps: Vec<Option<Heap>>,
     /// Said once: no more heaps of this kind can be made.
     refused: bool,
+    /// Said once: a heap made ahead of a take was refused (it says nothing of the next take's).
+    ahead_refused: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
+    Pool { heaps: Vec::new(), refused: false, ahead_refused: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -122,6 +124,65 @@ static COUNT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
     POOLS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Pool {
+    /// A heap of this kind the host would not make, noted: `true` where that is news, to say once.
+    /// One a take asked for refuses the kind for good, its buffers committed from then on. One
+    /// made ahead of a take (`speculative`, [`prereserve`]) only ends the pre-reserving: the kind
+    /// is not refused, and the take that needs it makes a heap again.
+    fn refused_create(&mut self, speculative: bool) -> bool {
+        let said = if speculative { &mut self.ahead_refused } else { &mut self.refused };
+        !std::mem::replace(said, true)
+    }
+}
+
+/// A heap of `kind` made: the driver call, counted and noted; `None` where the host refuses (and,
+/// for a take, the kind committed from then on; a heap made ahead refuses nothing: [`prereserve`]).
+fn create(device: &ID3D12Device, kind: Kind, speculative: bool) -> Option<ID3D12Heap> {
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: match kind {
+            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+            Kind::Shared => D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            },
+        },
+        Alignment: 0,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+    };
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation.
+    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let Some(heap) = made.ok().and(heap) else {
+        let mut pools = pools();
+        let news = pools[kind as usize].refused_create(speculative);
+        if news {
+            if speculative {
+                tracing::warn!(
+                    kind = kind as usize,
+                    "the host refused a heap made ahead: pre-reserving stops, and a heap is made when a take needs one"
+                );
+            } else {
+                tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+            }
+        }
+        return None;
+    };
+    crate::made::at("heap of placed buffers", HEAP);
+    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
+    crate::residency::set_heap(
+        device,
+        &heap,
+        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
+    );
+    crate::host::name(&heap, || "a heap of placed buffers".into());
+    Some(heap)
 }
 
 /// A piece of `len` bytes of a heap of `kind`: the heap, its number and the
@@ -166,42 +227,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             return None;
         }
     }
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: match kind {
-            Kind::Card => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Kind::Upload => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
-            Kind::ReadBack => D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
-            Kind::Shared => D3D12_HEAP_PROPERTIES {
-                Type: D3D12_HEAP_TYPE_CUSTOM,
-                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
-                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-                ..Default::default()
-            },
-        },
-        Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
-    };
-    let mut heap: Option<ID3D12Heap> = None;
-    // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
-        let mut pools = pools();
-        let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
-        }
-        return None;
-    };
-    crate::made::at("heap of placed buffers", HEAP);
-    crate::hostmem::heap_of_pieces(kind.place(), HEAP);
-    crate::residency::set_heap(
-        device,
-        &heap,
-        if kind == Kind::Card { crate::residency::Priority::Critical } else { crate::residency::Priority::Low },
-    );
-    crate::host::name(&heap, || "a heap of placed buffers".into());
+    let heap = create(device, kind, false)?;
     let mut free = BTreeMap::new();
     if HEAP > len {
         free.insert(len, HEAP - len);
@@ -220,6 +246,32 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
         }
     };
     Some((heap, number, 0))
+}
+
+/// `LARP_UPLOAD_PRERESERVE`: makes the heaps of upload memory the flag asks for, empty, once, as the host
+/// starts (in the thread that makes it, before any scene). A heap the host refuses ends the
+/// pre-reserving, said once: upload memory is not refused, and a take makes a heap when it needs
+/// one (as without the flag).
+pub(crate) fn prereserve(device: &ID3D12Device) {
+    for _ in 0..crate::perf_flags::upload_prereserve() {
+        let Some(heap) = create(device, Kind::Upload, true) else { return };
+        let mut free = BTreeMap::new();
+        free.insert(0, HEAP);
+        install(Heap { heap, free, free_bytes: HEAP });
+    }
+}
+
+/// Puts a made, empty heap of upload memory in the pool, in the first free number.
+fn install(made: Heap) {
+    let mut pools = pools();
+    put_in(&mut pools[Kind::Upload as usize], made);
+}
+
+fn put_in(pool: &mut Pool, made: Heap) {
+    match pool.heaps.iter().position(Option::is_none) {
+        Some(i) => pool.heaps[i] = Some(made),
+        None => pool.heaps.push(Some(made)),
+    }
 }
 
 /// Gives a placed buffer's piece back ([`put_back`]), counted.
@@ -250,7 +302,16 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        // `LARP_UPLOAD_PRERESERVE`: the floor of upload heaps that live is not released. The
+        // switch is read first, and the heaps counted only while it is on and a heap has just
+        // emptied: with it unset, a release counts nothing.
+        let floor = || {
+            kind == Kind::Upload as usize && {
+                let n = crate::perf_flags::upload_prereserve();
+                n != 0 && pool.heaps.iter().flatten().count() <= n
+            }
+        };
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() && !floor() {
             pool.heaps[heap].take()
         } else {
             None
@@ -463,4 +524,31 @@ pub(crate) fn counts() -> [u64; 5] {
         heaps,
         COUNT[3].load(Ordering::Relaxed),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Pool;
+
+    // `CreateHeap` cannot be made to fail without a device (no mock: `create` takes the real
+    // `ID3D12Device`), so what a refusal does to the pool is tested at the point `create` asks it:
+    // `Pool::refused_create`.
+    #[test]
+    fn a_heap_refused_ahead_leaves_the_kind_to_the_takes() {
+        let mut pool = Pool::default();
+        assert!(pool.refused_create(true), "a refusal made ahead is said once");
+        assert!(!pool.refused_create(true), "and not again");
+        assert!(!pool.refused, "so a take still makes a heap");
+        assert!(pool.refused_create(false), "a take's refusal is news in its turn");
+        assert!(pool.refused, "and refuses the kind, as before");
+    }
+
+    #[test]
+    fn a_heap_refused_by_a_take_refuses_the_kind() {
+        let mut pool = Pool::default();
+        assert!(pool.refused_create(false));
+        assert!(!pool.refused_create(false), "said once");
+        assert!(pool.refused);
+        assert!(!pool.ahead_refused, "a take's refusal is not the pre-reserve's");
+    }
 }

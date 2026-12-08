@@ -67,9 +67,46 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_UPLOAD_PRERESERVE` read: the number of heaps it asks for, and whether the value was not
+/// understood (to be said once). A number is that many heaps, and one over 16 is 16 (the most the
+/// flag documents); `0`, `off` and an empty value are none; only the words `on`, `true` and `yes`
+/// (any case) are 6, the value the flag has always meant when it is a switch; anything else is
+/// none, warned: `-1`, `1.5`, `0x6` and `abc` are not numbers of this flag, and a typo must not
+/// cost 6 heaps of the user's memory.
+fn parse_prereserve(v: &str) -> (usize, bool) {
+    let v = v.trim();
+    match v.parse::<usize>() {
+        Ok(n) => (n.min(16), false),
+        Err(_) if v.is_empty() || v.eq_ignore_ascii_case("off") => (0, false),
+        Err(_) if ["on", "true", "yes"].iter().any(|w| v.eq_ignore_ascii_case(w)) => (6, false),
+        Err(_) => (0, true),
+    }
+}
+
+/// `LARP_UPLOAD_PRERESERVE=N` (off by default): N heaps, 1 to 16 (`=1` is one heap, not "on"; over
+/// 16 is 16); `0` and `off` are none; the words `on`, `true` and `yes` read as 6, and so does
+/// nothing else ([`parse_prereserve`]). N heaps of upload memory are made when the host starts, and
+/// `put_back` never releases one while that leaves fewer than N, so no `CreateHeap` of 128 MiB (50
+/// to 80 ms in the queue) falls in the middle of a scene.
+#[inline]
+pub(crate) fn upload_prereserve() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("LARP_UPLOAD_PRERESERVE").unwrap_or_default();
+        let (n, warned) = parse_prereserve(&v);
+        if warned {
+            tracing::warn!(
+                value = %v,
+                "perf: LARP_UPLOAD_PRERESERVE is not a number of heaps, `off`, or `on`/`true`/`yes`: no upload heaps are pre-reserved"
+            );
+        }
+        n
+    })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::flag_on;
+    use super::{flag_on, parse_prereserve};
     use std::ffi::OsStr;
 
     #[test]
@@ -87,6 +124,33 @@ mod tests {
                 !flag_on(Some(OsStr::new(v))),
                 "{v:?} should turn the flag off"
             );
+        }
+    }
+
+    #[test]
+    fn prereserve_reads_a_number_of_heaps() {
+        assert_eq!(parse_prereserve(""), (0, false), "unset or empty: off");
+        assert_eq!(parse_prereserve("0"), (0, false));
+        assert_eq!(parse_prereserve("1"), (1, false), "one heap, not \"on\"");
+        assert_eq!(parse_prereserve("6"), (6, false));
+        assert_eq!(parse_prereserve("16"), (16, false));
+        assert_eq!(parse_prereserve("17"), (16, false), "over 16 is 16, as documented");
+        assert_eq!(parse_prereserve(" 6 "), (6, false), "trimmed like the other flags");
+    }
+
+    #[test]
+    fn prereserve_reads_only_the_switch_words() {
+        assert_eq!(parse_prereserve("off"), (0, false));
+        assert_eq!(parse_prereserve("OFF"), (0, false));
+        assert_eq!(parse_prereserve("on"), (6, false));
+        assert_eq!(parse_prereserve("TRUE"), (6, false));
+        assert_eq!(parse_prereserve("yes"), (6, false));
+    }
+
+    #[test]
+    fn prereserve_refuses_anything_else_with_a_warning() {
+        for v in ["-1", "1.5", "0x6", "abc", "trueish", "16 heaps"] {
+            assert_eq!(parse_prereserve(v), (0, true), "{v:?} should be off, warned");
         }
     }
 }
