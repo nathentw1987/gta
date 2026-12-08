@@ -6,9 +6,9 @@
 //! the title's initializer returns 0, leaving `manager+0x52C == 0` and running
 //! completely silent.
 //!
-//! Fast path: calls the original initializer untouched and returns immediately
-//! on non-zero return (zero overhead and zero behavior change on working
-//! setups).
+//! Fast path: calls the original initializer untouched, emits one startup /
+//! device-reinitialization success line, and returns on non-zero return. There
+//! is no per-frame work and no change to the title's COM or stream behavior.
 //!
 //! Failure path (`ret == 0`):
 //! 1. Probes the failed `IMMDevice` to emit one structured `tracing::warn!`
@@ -170,6 +170,11 @@ where
     ret
 }
 
+/// The title returns success in the low byte of EAX; preserve that ABI check.
+fn spatial_init_succeeded(ret: u32) -> bool {
+    ret & 0xFF != 0
+}
+
 unsafe extern "system" fn hook_spatial_init(
     this: *mut c_void,
     device: *mut c_void,
@@ -188,7 +193,13 @@ unsafe extern "system" fn hook_spatial_init(
     // Fast path (99% of users): run the title's initializer untouched.
     // SAFETY: forwarding the title's exact arguments to the original function.
     let ret = unsafe { orig(this, device, headphones, device_changed, config) };
-    if ret & 0xFF != 0 {
+    if spatial_init_succeeded(ret) {
+        tracing::info!(
+            ret = format_args!("{ret:#x}"),
+            headphones,
+            device_changed,
+            "audio: spatial init succeeded on default endpoint"
+        );
         return ret;
     }
 
@@ -664,6 +675,14 @@ mod tests {
         // Null pointer is a safe no-op.
         let r_null = unsafe { retry_with_force_stereo(std::ptr::null_mut(), || 1) };
         assert_eq!(r_null, 0);
+    }
+
+    #[test]
+    fn spatial_init_success_uses_only_the_low_return_byte() {
+        assert!(!spatial_init_succeeded(0));
+        assert!(!spatial_init_succeeded(0x100));
+        assert!(spatial_init_succeeded(1));
+        assert!(spatial_init_succeeded(0x101));
     }
 
     #[test]
