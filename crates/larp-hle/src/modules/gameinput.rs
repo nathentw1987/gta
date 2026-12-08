@@ -46,6 +46,12 @@ pub(crate) fn playstation_touchpad_map_enabled() -> bool {
     playstation::touchpad_map_enabled()
 }
 
+/// Whether a PlayStation pad is open now (no device listing: cheap enough
+/// for every file the title opens).
+pub fn playstation_pad_open() -> bool {
+    playstation::connected_now()
+}
+
 /// Stops rumble and releases DualSense adaptive trigger resistance on all open
 /// PlayStation pads before process exit (#875).
 pub fn stop_playstation_rumble() -> bool {
@@ -60,8 +66,8 @@ pub fn stop_playstation_rumble() -> bool {
 }
 
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
-/// any of the four slots right now. Asked once at start for the prompt style:
-/// an empty slot can take up to ~67 ms to answer.
+/// any of the four slots right now. An empty slot can take up to ~67 ms to
+/// answer.
 #[cfg(windows)]
 pub fn xinput_pad_present() -> bool {
     use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
@@ -85,6 +91,9 @@ pub fn install_dualsense_triggers() {
     {
         playstation::install_hook();
         haptics::install();
+        if playstation::mode() != playstation::Mode::Off {
+            playstation::watch();
+        }
         install_console_ctrl_handler();
     }
 }
@@ -119,6 +128,35 @@ pub fn dualsense_haptics_live() -> bool {
     {
         false
     }
+}
+
+/// Turns the police radio on the DualSense speaker on or off, live from the
+/// F10 menu (`1` or `0`; see `LARP_DS_POLICE_RADIO`).
+pub fn set_dualsense_police_radio(mode: &str) {
+    #[cfg(windows)]
+    {
+        haptics::set_police_radio(mode);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = mode;
+    }
+}
+
+/// Turns the DualSense speaker on or off live from the F10 menu (`1`/`0`).
+pub fn set_dualsense_speaker(mode: &str) {
+    #[cfg(windows)]
+    haptics::set_speaker(mode);
+    #[cfg(not(windows))]
+    let _ = mode;
+}
+
+/// Updates the DualSense speaker's gain live in dB from the F10 menu.
+pub fn set_dualsense_speaker_gain_db(db: f32) {
+    #[cfg(windows)]
+    haptics::set_speaker_gain_db(db);
+    #[cfg(not(windows))]
+    let _ = db;
 }
 
 /// Updates the USB PadHaptics actuator gain live in dB from the F10 menu.

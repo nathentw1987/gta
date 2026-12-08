@@ -7,8 +7,9 @@
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
 //! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
-//! of it is kept here. Prompts do not follow rebinding or a device change,
-//! and the title's animated prompts keep their own pictures.
+//! of it is kept here. Prompts do not follow rebinding, and the title's
+//! animated prompts keep their own pictures. A device change is followed in
+//! `auto`: [`hook::set_style`] switches the style at runtime.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -34,6 +35,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// The title's own Xbox pictures, as it made them: with the hook in
+    /// place, so that a pad plugged in later can switch the style.
+    Xbox,
 }
 
 impl Style {
@@ -50,6 +54,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Xbox => read_icons(movie).map(|_| movie.to_vec()),
         }
     }
 }
@@ -549,7 +554,10 @@ pub(crate) fn key_caps(
 /// Hand-built movies for the tests of this module and of [`hook`].
 #[cfg(test)]
 pub(crate) mod fixtures {
-    use super::ICONS;
+    use larp_core::pad::PadControl;
+    use larp_formats::gfx::{self, Contour, Edge, Movie, Point};
+
+    use super::{controls, ICONS};
 
     pub(crate) const END: u16 = 0;
     pub(crate) const SHOW_FRAME: u16 = 1;
@@ -678,6 +686,63 @@ pub(crate) mod fixtures {
     pub(crate) fn icon_movie(icons: &[(u32, Vec<u16>)]) -> Vec<u8> {
         parts(icons).movie()
     }
+
+    pub(crate) const WHITE: [u8; 4] = [0xFF; 4];
+    pub(crate) const LETTERS: [u8; 4] = [10, 20, 30, 0xFF];
+
+    /// A shape of one rectangle in one colour.
+    pub(crate) fn solid(
+        id: u16,
+        rgba: [u8; 4],
+        [left, top, right, bottom]: [i32; 4],
+    ) -> gfx::ShapeBody {
+        let point = |x, y| Point { x, y };
+        let rectangle = Contour {
+            start: point(left, top),
+            edges: [
+                point(right, top),
+                point(right, bottom),
+                point(left, bottom),
+                point(left, top),
+            ]
+            .map(Edge::Line)
+            .to_vec(),
+        };
+        gfx::shape(id, rgba, &[rectangle]).unwrap()
+    }
+
+    fn is_trigger(number: u32) -> bool {
+        matches!(
+            controls(number),
+            Some([PadControl::LeftTrigger | PadControl::RightTrigger])
+        )
+    }
+
+    /// The fixture icons drawn like the title's: a frame filling the
+    /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
+    /// are its two letters, the left one first. The fixtures' own shapes
+    /// have no bounds to read, so this is the movie the PlayStation style
+    /// can draw anew.
+    pub(crate) fn title_like() -> Vec<u8> {
+        let fixture = icon_movie(&known_icons());
+        let movie = Movie::parse(&fixture).unwrap();
+        let bodies: Vec<_> = known_icons()
+            .into_iter()
+            .flat_map(|(number, shapes)| {
+                let (next, front) = if is_trigger(number) {
+                    ([300, 320, 600, 960], [680, 320, 980, 960])
+                } else {
+                    ([200, 200, 1080, 1080], [440, 320, 840, 960])
+                };
+                [
+                    solid(shapes[0], WHITE, [0, 0, 1280, 1280]),
+                    solid(shapes[1], LETTERS, next),
+                    solid(shapes[2], LETTERS, front),
+                ]
+            })
+            .collect();
+        movie.replace_shapes(&bodies).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -691,9 +756,9 @@ mod tests {
 
     use super::fixtures::{
         DEFINE_SHAPE_3, PLACE_OBJECT_3, SHOW_FRAME, icon_movie, known_icons, mask, parts, picture,
-        place, tag,
+        place, tag, title_like,
     };
-    use super::{Glyph, ICONS, Refusal, controls, icon_number, input_labels, key_caps, key_label, label};
+    use super::{Glyph, ICONS, Refusal, Style, controls, icon_number, input_labels, key_caps, key_label, label};
 
     #[test]
     fn look_prompts_match_the_stock_controls() {
@@ -823,6 +888,15 @@ mod tests {
             Err(Refusal::NotIconMovie)
         );
         assert_eq!(key_caps(b"GFX", &square), Err(Refusal::NotIconMovie));
+    }
+
+    #[test]
+    fn the_xbox_style_serves_the_icon_movie_as_the_title_made_it() {
+        let movie = title_like();
+        let none = |_| None;
+        assert_eq!(Style::Xbox.redraw(&movie, &none), Ok(movie.clone()));
+        // Only the icon movie: any other is refused, as by the other styles.
+        assert_eq!(Style::Xbox.redraw(b"GFX", &none), Err(Refusal::NotIconMovie));
     }
 
     #[test]

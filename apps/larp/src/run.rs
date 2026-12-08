@@ -143,14 +143,21 @@ pub fn run(
     //   LARP_PROMPTS=auto (default), chosen once at start:
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
-    //     no controller at all                   -> keyboard key caps
+    //     LARP_CONTROLS=pad                      -> Xbox prompts
+    //     otherwise                              -> keyboard key caps
+    //   A connected XInput pad alone does not pick Xbox prompts: virtual pads
+    //   (Steam Input, remappers, wireless dongles) report one even while the
+    //   player is on the keyboard (#2044).
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    // In `auto`, the hook is placed whatever the first pick (Xbox prompts
+    // are the title's own movie, served through it), and a pad plugged in or
+    // unplugged after start is followed: the prompts switch with it.
     {
-        let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
-            PromptsAsked::Auto => auto_prompt_style(),
+        let asked = prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref());
+        let style = match asked {
+            PromptsAsked::Auto => Some(auto_prompt_style()),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
@@ -158,11 +165,12 @@ pub fn run(
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                larp_game::prompts::Style::Xbox => "Xbox pictures",
             };
             
-            if style == larp_game::prompts::Style::KeyCaps
-                && larp_hle::modules::gameinput::mouse::mnk_enabled()
-            {
+            // Whatever the first style: the prompts may switch to key caps
+            // later, and then show the keys bound.
+            if larp_hle::modules::gameinput::mouse::mnk_enabled() {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
@@ -170,7 +178,12 @@ pub fn run(
             
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
-                    Ok(()) => println!("prompts        {label}: hook placed"),
+                    Ok(()) => {
+                        println!("prompts        {label}: hook placed");
+                        if asked == PromptsAsked::Auto {
+                            watch_prompt_style();
+                        }
+                    }
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }
             }
@@ -725,18 +738,16 @@ fn prompts_asked(value: Option<&std::ffi::OsStr>) -> PromptsAsked {
     }
 }
 
-/// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
-/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
-/// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
-fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
+/// The prompt style `LARP_PROMPTS=auto` picks at start: key caps when
+/// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`), PlayStation symbols
+/// for a DualSense/DS4, the stock Xbox prompts for `LARP_CONTROLS=pad`, else
+/// key caps. A connected XInput pad alone does not pick Xbox prompts (#2044):
+/// Steam Input, remappers and wireless dongles show one while the player is
+/// on the keyboard.
+fn auto_prompt_style() -> larp_game::prompts::Style {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
-    let style = pick_prompt_style(
-        mode,
-        gameinput::playstation_pad_present,
-        gameinput::xinput_pad_present,
-    );
+    let style = pick_prompt_style(mode, gameinput::playstation_pad_present);
     tracing::info!(
         controls = match mode {
             ControlsMode::Mnk => "mnk",
@@ -744,38 +755,63 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
             ControlsMode::Auto => "auto",
         },
         style = match style {
-            Some(larp_game::prompts::Style::KeyCaps) => "key caps",
-            Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            larp_game::prompts::Style::KeyCaps => "key caps",
+            larp_game::prompts::Style::PlayStation => "PlayStation",
+            larp_game::prompts::Style::Xbox => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );
     style
 }
 
-/// [`auto_prompt_style`]'s choice; the pad checks are asked only when needed
-/// (an empty XInput slot is slow to answer).
+/// [`auto_prompt_style`]'s choice; the pad check is asked only when needed.
 fn pick_prompt_style(
     mode: larp_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
-    xinput_pad: impl FnOnce() -> bool,
-) -> Option<larp_game::prompts::Style> {
+) -> larp_game::prompts::Style {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     if mode == ControlsMode::Mnk {
-        Some(Style::KeyCaps)
+        Style::KeyCaps
     } else if playstation_pad() {
-        Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
-        None
+        Style::PlayStation
+    } else if mode == ControlsMode::Pad {
+        Style::Xbox
     } else {
-        Some(Style::KeyCaps)
+        Style::KeyCaps
     }
+}
+
+/// The style to switch to, once the hook is placed: the pick only when it
+/// differs from the style drawn now.
+fn watch_step(
+    current: larp_game::prompts::Style,
+    picked: larp_game::prompts::Style,
+) -> Option<larp_game::prompts::Style> {
+    (picked != current).then_some(picked)
+}
+
+/// Follows a PlayStation pad plugged in or unplugged after start while the
+/// hook is placed in `auto`: redraws the icon movie in the style the devices
+/// ask for. Every half a second, from the pad reader's own open-pad flag (an
+/// atomic: no device listing, no XInput probe); the style only changes when
+/// the pick differs from the style drawn now.
+fn watch_prompt_style() {
+    std::thread::spawn(|| loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let picked = pick_prompt_style(
+            larp_hle::modules::gameinput::mouse::controls_mode(),
+            larp_hle::modules::gameinput::playstation_pad_open,
+        );
+        if let Some(style) = watch_step(larp_game::prompts::hook::current_style(), picked) {
+            larp_game::prompts::hook::set_style(style);
+        }
+    });
 }
 
 #[cfg(test)]
 mod prompt_style_tests {
-    use super::{PromptsAsked, pick_prompt_style, prompts_asked};
+    use super::{PromptsAsked, pick_prompt_style, prompts_asked, watch_step};
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
     use std::ffi::OsStr;
@@ -804,34 +840,76 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true), Style::KeyCaps);
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true), Style::PlayStation);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true), Style::PlayStation);
     }
 
     #[test]
-    fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+    fn pad_mode_keeps_xbox_prompts() {
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false), Style::Xbox);
     }
 
     #[test]
-    fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+    fn auto_without_a_playstation_pad_shows_key_caps() {
+        // Also with an XInput pad connected (#2044): a virtual one (Steam
+        // Input, remappers) does not mean the player is on a gamepad, so no
+        // XInput check is asked at all.
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false), Style::KeyCaps);
     }
 
     #[test]
     fn mnk_never_asks_about_pads() {
-        let style = pick_prompt_style(
-            ControlsMode::Mnk,
-            || panic!("PlayStation check asked"),
-            || panic!("XInput check asked"),
+        let style = pick_prompt_style(ControlsMode::Mnk, || panic!("PlayStation check asked"));
+        assert_eq!(style, Style::KeyCaps);
+    }
+
+    #[test]
+    fn a_pad_plugged_in_after_start_switches_the_style_it_watches() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let plugged = AtomicBool::new(false);
+        let pick = || pick_prompt_style(ControlsMode::Auto, || plugged.load(Ordering::Relaxed));
+        // No pad at start: key caps, and nothing to switch to.
+        assert_eq!(pick(), Style::KeyCaps);
+        assert_eq!(watch_step(Style::KeyCaps, pick()), None);
+        // A pad plugged in: PlayStation symbols, drawn over the key caps.
+        plugged.store(true, Ordering::Relaxed);
+        assert_eq!(pick(), Style::PlayStation);
+        assert_eq!(watch_step(Style::KeyCaps, pick()), Some(Style::PlayStation));
+        // Still plugged in: nothing changes.
+        assert_eq!(watch_step(Style::PlayStation, pick()), None);
+        // Unplugged again: back to key caps.
+        plugged.store(false, Ordering::Relaxed);
+        assert_eq!(
+            watch_step(Style::PlayStation, pick()),
+            Some(Style::KeyCaps)
         );
-        assert_eq!(style, Some(Style::KeyCaps));
+    }
+
+    #[test]
+    fn in_pad_mode_a_dualsense_plugged_in_and_out_switches_both_ways() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let plugged = AtomicBool::new(false);
+        let pick = || pick_prompt_style(ControlsMode::Pad, || plugged.load(Ordering::Relaxed));
+        // Pad mode at start: the title's own prompts, through the hook, so
+        // that they can switch later.
+        assert_eq!(pick(), Style::Xbox);
+        plugged.store(true, Ordering::Relaxed);
+        assert_eq!(watch_step(Style::Xbox, pick()), Some(Style::PlayStation));
+        plugged.store(false, Ordering::Relaxed);
+        assert_eq!(watch_step(Style::PlayStation, pick()), Some(Style::Xbox));
+    }
+
+    #[test]
+    fn pad_mode_without_pads_still_follows_a_dualsense() {
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true), Style::PlayStation);
+        assert_eq!(watch_step(Style::Xbox, Style::PlayStation), Some(Style::PlayStation));
     }
 }
 
@@ -847,7 +925,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -884,15 +962,21 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "1" => Some("1"),
             _ => None,
         }),
-        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| match v {
+        ("ds_speaker", "LARP_DS_SPEAKER", |v| match v {
+            "1" => Some("1"),
             "0" => Some("0"),
-            "4" => Some("4"),
-            "6" => Some("6"),
-            "8" => Some("8"),
-            "10" => Some("10"),
-            "12" => Some("12"),
-            "14" => Some("14"),
             _ => None,
+        }),
+        ("ds_police_radio", "LARP_DS_POLICE_RADIO", |v| match v {
+            "1" => Some("1"),
+            "0" => Some("0"),
+            _ => None,
+        }),
+        ("ds_speaker_gain", "LARP_DS_SPEAKER_GAIN_DB", |v| {
+            larp_hle::settings::DS_SPEAKER_GAIN_DB.iter().find(|(k, _)| *k == v).map(|(k, _)| *k)
+        }),
+        ("haptics_gain", "LARP_HAPTICS_GAIN_DB", |v| {
+            larp_hle::settings::HAPTICS_GAIN_DB.iter().find(|(k, _)| *k == v).map(|(k, _)| *k)
         }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("fg_backend", "LARP_FG_BACKEND", |v| (v == "streamline").then_some("streamline")),

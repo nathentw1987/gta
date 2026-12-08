@@ -781,32 +781,12 @@ mod tests {
     use larp_core::pad::PadControl;
     use larp_formats::gfx::{self, Contour, Edge, Movie, Point, ShapeLook};
 
-    use super::super::fixtures::{icon_movie, known_icons};
+    use super::super::fixtures::{LETTERS, WHITE, icon_movie, known_icons, solid, title_like};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
         Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
         rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
     };
-
-    const WHITE: [u8; 4] = [0xFF; 4];
-    const LETTERS: [u8; 4] = [10, 20, 30, 0xFF];
-
-    /// A shape of one rectangle in one colour.
-    fn solid(id: u16, rgba: [u8; 4], [left, top, right, bottom]: [i32; 4]) -> gfx::ShapeBody {
-        let point = |x, y| Point { x, y };
-        let rectangle = Contour {
-            start: point(left, top),
-            edges: [
-                point(right, top),
-                point(right, bottom),
-                point(left, bottom),
-                point(left, top),
-            ]
-            .map(Edge::Line)
-            .to_vec(),
-        };
-        gfx::shape(id, rgba, &[rectangle]).unwrap()
-    }
 
     /// The icon number that pictures `wanted` alone.
     fn number_of(wanted: PadControl) -> u16 {
@@ -821,37 +801,6 @@ mod tests {
     /// shapes 100n, 100n + 1 and 100n + 2, back to front.
     fn front(wanted: PadControl) -> u16 {
         100 * number_of(wanted) + 2
-    }
-
-    fn is_trigger(number: u32) -> bool {
-        matches!(
-            controls(number),
-            Some([PadControl::LeftTrigger | PadControl::RightTrigger])
-        )
-    }
-
-    /// The fixture icons drawn like the title's: a frame filling the
-    /// 1280-twip cell, a shape, then the letter. A trigger's last two shapes
-    /// are its two letters, the left one first.
-    fn title_like() -> Vec<u8> {
-        let fixture = icon_movie(&known_icons());
-        let movie = Movie::parse(&fixture).unwrap();
-        let bodies: Vec<_> = known_icons()
-            .into_iter()
-            .flat_map(|(number, shapes)| {
-                let (next, front) = if is_trigger(number) {
-                    ([300, 320, 600, 960], [680, 320, 980, 960])
-                } else {
-                    ([200, 200, 1080, 1080], [440, 320, 840, 960])
-                };
-                [
-                    solid(shapes[0], WHITE, [0, 0, 1280, 1280]),
-                    solid(shapes[1], LETTERS, next),
-                    solid(shapes[2], LETTERS, front),
-                ]
-            })
-            .collect();
-        movie.replace_shapes(&bodies).unwrap()
     }
 
     /// A square half an em wide on the baseline, clockwise with y up.
