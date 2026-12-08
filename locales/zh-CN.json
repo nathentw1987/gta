@@ -163,6 +163,8 @@
         "look.start.perf_overlay.label": "启动时的性能面板 (F9)",
         "look.start.prompts.about": "游戏显示的按钮：按所连接的手柄（自动）、Xbox、PlayStation 或键盘按键。",
         "look.start.prompts.label": "按钮图标",
+        "look.start.scroll_scope_zoom.about": "使用狙击步枪或精确射手步枪的瞄准镜时，滚轮向上放大，向下缩小。",
+        "look.start.scroll_scope_zoom.label": "鼠标滚轮缩放瞄准镜",
         "look.start.sensitivity.about": "鼠标移动时镜头转动的幅度（默认 1）。",
         "look.start.sensitivity.label": "鼠标灵敏度",
         "look.start.stream_budget.about": "游戏流式加载纹理和几何体所用的内存（替代主机的）：显存较小的显卡可调低。",

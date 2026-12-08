@@ -163,6 +163,8 @@
         "look.start.perf_overlay.label": "Panneau de performances au démarrage (F9)",
         "look.start.prompts.about": "Les boutons affichés : selon la manette branchée (auto), Xbox, PlayStation ou touches du clavier.",
         "look.start.prompts.label": "Icônes des boutons",
+        "look.start.scroll_scope_zoom.about": "Dans la lunette d'un fusil de précision ou de tireur d'élite, molette vers le haut zoome et vers le bas dézoome.",
+        "look.start.scroll_scope_zoom.label": "La molette zoome dans les lunettes",
         "look.start.sensitivity.about": "Rotation de la caméra par mouvement de souris (1 par défaut).",
         "look.start.sensitivity.label": "Sensibilité de la souris",
         "look.start.stream_budget.about": "Mémoire où le jeu charge textures et géométrie, au lieu de celle de la console : à baisser pour une carte avec moins de mémoire.",

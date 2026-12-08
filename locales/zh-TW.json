@@ -162,6 +162,8 @@
         "look.start.perf_overlay.label": "啟動時的效能面板 (F9)",
         "look.start.prompts.about": "遊戲顯示的按鈕：依連接的手把（自動）、Xbox、PlayStation 或鍵盤按鍵。",
         "look.start.prompts.label": "按鈕圖示",
+        "look.start.scroll_scope_zoom.about": "使用狙擊步槍或精確射手步槍的瞄準鏡時，滾輪向上放大，向下縮小。",
+        "look.start.scroll_scope_zoom.label": "滑鼠滾輪縮放瞄準鏡",
         "look.start.sensitivity.about": "滑鼠移動時鏡頭轉動的幅度（預設 1）。",
         "look.start.sensitivity.label": "滑鼠靈敏度",
         "look.start.stream_budget.about": "遊戲串流材質與幾何所用的記憶體（取代主機的）：記憶體較小的顯示卡可調低。",

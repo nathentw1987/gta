@@ -163,6 +163,8 @@
         "look.start.perf_overlay.label": "Leistungsanzeige beim Start (F9)",
         "look.start.prompts.about": "Welche Tasten das Spiel zeigt: nach angeschlossenem Controller (auto), Xbox, PlayStation oder Tastatur.",
         "look.start.prompts.label": "Tastensymbole",
+        "look.start.scroll_scope_zoom.about": "Durch das Zielfernrohr eines Scharfschützen- oder Präzisionsgewehrs zoomt Mausrad hoch hinein und runter heraus.",
+        "look.start.scroll_scope_zoom.label": "Mausrad zoomt Zielfernrohre",
         "look.start.sensitivity.about": "Wie weit sich die Kamera pro Mausbewegung dreht (1 ist Standard).",
         "look.start.sensitivity.label": "Mausempfindlichkeit",
         "look.start.stream_budget.about": "Speicher für gestreamte Texturen und Geometrie statt dem der Konsole: für Karten mit weniger Speicher senken.",

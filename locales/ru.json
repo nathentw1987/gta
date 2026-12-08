@@ -157,6 +157,8 @@
     "look.start.perf_overlay.label": "Оверлей FPS при старте (F9)",
     "look.start.prompts.about": "Какие иконки кнопок показывать в игре: авто по геймпаду, Xbox, PlayStation или клавиши клавиатуры.",
     "look.start.prompts.label": "Иконки кнопок",
+    "look.start.scroll_scope_zoom.about": "В прицеле снайперской или марксманской винтовки колесо вверх приближает, вниз отдаляет.",
+    "look.start.scroll_scope_zoom.label": "Колесо мыши меняет увеличение прицела",
     "look.start.sensitivity.about": "Скорость поворота камеры от движения мыши (1 — значение по умолчанию).",
     "look.start.sensitivity.label": "Чувствительность мыши",
     "look.start.stream_budget.about": "Объём памяти под стриминг текстур и геометрии вместо консольного: снизьте, если не хватает VRAM.",

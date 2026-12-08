@@ -30,6 +30,7 @@ mod taps;
 mod playstation;
 mod ps5_trigger;
 mod script;
+mod scopezoom;
 mod sdl;
 mod stats;
 #[cfg(any(windows, test))]

@@ -160,6 +160,8 @@
         "look.start.perf_overlay.label": "Başlangıçta performans paneli (F9)",
         "look.start.prompts.about": "Oyunun gösterdiği düğmeler: bağlı kumandaya göre (otomatik), Xbox, PlayStation veya klavye tuşları.",
         "look.start.prompts.label": "Düğme simgeleri",
+        "look.start.scroll_scope_zoom.about": "Keskin nişancı veya nişancı tüfeğinin dürbününde teker yukarı yakınlaştırır, aşağı uzaklaştırır.",
+        "look.start.scroll_scope_zoom.label": "Fare tekeri dürbünü yakınlaştırır",
         "look.start.sensitivity.about": "Fare hareketine göre kameranın dönme miktarı (varsayılan 1).",
         "look.start.sensitivity.label": "Fare hassasiyeti",
         "look.start.stream_budget.about": "Oyunun doku ve geometri akıttığı bellek, konsolunki yerine: daha az belleği olan kartlarda düşürün.",

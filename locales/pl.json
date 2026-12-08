@@ -159,6 +159,8 @@
         "look.start.perf_overlay.label": "Panel wydajności przy starcie (F9)",
         "look.start.prompts.about": "Jakie przyciski pokazuje gra: zależnie od podłączonego kontrolera (auto), Xbox, PlayStation lub klawisze klawiatury.",
         "look.start.prompts.label": "Ikony przycisków",
+        "look.start.scroll_scope_zoom.about": "Przez lunetę karabinu snajperskiego lub wyborowego kółko w górę przybliża, w dół oddala.",
+        "look.start.scroll_scope_zoom.label": "Kółko myszy przybliża w lunetach",
         "look.start.sensitivity.about": "Jak bardzo obraca się kamera przy ruchu myszy (1 to wartość domyślna warstwy).",
         "look.start.sensitivity.label": "Czułość myszy",
         "look.start.stream_budget.about": "Pamięć, do której gra strumieniuje tekstury i geometrię, zamiast wartości z konsoli: zmniejsz ją dla karty z mniejszą ilością pamięci.",

@@ -160,6 +160,8 @@
         "look.start.perf_overlay.label": "Pannello prestazioni all'avvio (F9)",
         "look.start.prompts.about": "Quali pulsanti mostra il gioco: scelti in base al controller collegato (auto), Xbox, PlayStation o tasti della tastiera.",
         "look.start.prompts.label": "Icone dei pulsanti",
+        "look.start.scroll_scope_zoom.about": "Nel mirino di un fucile di precisione o da tiratore, rotellina su ingrandisce e giù riduce.",
+        "look.start.scroll_scope_zoom.label": "La rotellina regola lo zoom dei mirini",
         "look.start.sensitivity.about": "Di quanto ruota la telecamera per il movimento del mouse (1 è il valore predefinito del layer).",
         "look.start.sensitivity.label": "Sensibilità del mouse",
         "look.start.stream_budget.about": "La memoria in cui il gioco carica texture e geometria, al posto di quella della console: abbassala per una scheda con meno memoria.",

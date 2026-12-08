@@ -161,6 +161,8 @@
         "look.start.perf_overlay.label": "Panel de rendimiento al iniciar (F9)",
         "look.start.prompts.about": "Qué botones muestra el juego: según el mando conectado (auto), Xbox, PlayStation o teclas del teclado.",
         "look.start.prompts.label": "Iconos de botones",
+        "look.start.scroll_scope_zoom.about": "Con la mira de un rifle de francotirador o de tirador, rueda arriba acerca y rueda abajo aleja.",
+        "look.start.scroll_scope_zoom.label": "La rueda del ratón hace zoom en las miras",
         "look.start.sensitivity.about": "Cuánto gira la cámara al mover el ratón (1 es el valor por defecto).",
         "look.start.sensitivity.label": "Sensibilidad del ratón",
         "look.start.stream_budget.about": "Memoria en la que el juego carga texturas y geometría, en lugar de la de la consola: bájala en tarjetas con menos memoria.",

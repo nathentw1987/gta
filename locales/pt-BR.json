@@ -159,6 +159,8 @@
         "look.start.perf_overlay.label": "Painel de desempenho ao iniciar (F9)",
         "look.start.prompts.about": "Quais botões o jogo mostra: conforme o controle conectado (automático), Xbox, PlayStation ou teclas do teclado.",
         "look.start.prompts.label": "Ícones de botões",
+        "look.start.scroll_scope_zoom.about": "Na luneta de um rifle de precisão ou de atirador, roda para cima aproxima e para baixo afasta.",
+        "look.start.scroll_scope_zoom.label": "A roda do mouse dá zoom nas lunetas",
         "look.start.sensitivity.about": "Quanto a câmera gira com o movimento do mouse (1 é o padrão da camada).",
         "look.start.sensitivity.label": "Sensibilidade do mouse",
         "look.start.stream_budget.about": "Memória onde o jogo carrega texturas e geometria por streaming, no lugar da do console: reduza para uma placa com menos memória.",
