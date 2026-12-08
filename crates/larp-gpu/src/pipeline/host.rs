@@ -842,18 +842,31 @@ impl HostPipeline {
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
-        let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+        let linked = if let Some(mesh) = mesh
+            && stages.iter().all(|&(shader, _, quad)| translation(shader, quad).is_some_and(|stage| !stage.replaced))
+        {
+            let pixel = find("pixel").and_then(|ps| Some((ps.container.as_slice(), &translation(ps, quad)?.host)));
+            match larp_shader::emit::link_mesh_pipeline((&mesh.container, &mesh.translated()?.host), pixel, quad) {
+                Ok(stages) => stages,
+                Err(error) => {
+                    tracing::warn!(%error, ?shaders, "mesh output linking failed; using original stages");
+                    None
+                }
+            }
+        } else { None };
+        let dxil = |index: usize| {
+            match (&linked, index) {
+                (Some((mesh, _)), 0) => mesh.as_slice(),
+                (Some((_, Some(pixel))), 1) => pixel.as_slice(),
+                _ => code_slice(stages.get(index).and_then(|&(shader, _, quad)| translation(shader, quad))),
+            }
         };
-        // The same code as bytes for the pipeline's name on disk, borrowed
-        // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let code = |index: usize| {
+            let bytes = dxil(index);
+            if bytes.is_empty() { D3D12_SHADER_BYTECODE::default() } else {
+                D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() }
+            }
+        };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.

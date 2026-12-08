@@ -511,7 +511,7 @@ fn translate_program(
                                 t.lines.push(format!("{}  replaced by {}", label(), file.display()));
                             }
                         }
-                        check(shader, t, checks, label);
+                        check(shader, replaced.is_none().then_some(container.raw), t, checks, label);
                     }
                     Err(ShaderError::Unsupported { offset, what }) => t
                         .fail(format!("emit: {what}"), || {
@@ -541,7 +541,7 @@ fn translate_program(
                 if t.list {
                     t.lines.push(format!("{}  replaced without a translation by {}", label(), file.display()));
                 }
-                check(shader, t, checks, label);
+                check(shader, None, t, checks, label);
             }
             None => shader_replace::untranslated(hash, stage),
         }
@@ -552,6 +552,7 @@ fn translate_program(
 /// Validates an emitted shader if asked to.
 fn check(
     mut shader: emit::HostShader,
+    source: Option<&[u8]>,
     t: &mut Tally,
     checks: &mut Checks,
     label: impl Fn() -> String,
@@ -638,7 +639,15 @@ fn check(
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            t.fail(format!("validator: {first}"), label);
+            let budget = "vertex plus primitive output size is greater than 32768";
+            let depth_link = shader.stage == HwStage::Ms && first.contains(budget)
+                && text.lines().filter(|line| line.contains("error")).all(|line| line.contains(budget))
+                && source.is_some_and(|source| match emit::link_mesh_pipeline((source, &shader), None, false) {
+                    Ok(Some((mut depth, None))) => v.validate(&mut depth).is_ok(),
+                    _ => false,
+                });
+            t.fail(if depth_link { "validator: standalone mesh exceeds 32 KiB; depth-only link validates".to_owned() }
+                else { format!("validator: {first}") }, label);
         }
     }
 }

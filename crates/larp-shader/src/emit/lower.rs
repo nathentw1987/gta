@@ -3826,6 +3826,7 @@ impl<'a> Lower<'a> {
             .collect();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
+            super::mesh_link::prune(&mut self.s).map_err(Stop::Fail)?;
             self.s.finish()
         };
         Ok(Lowered {

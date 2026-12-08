@@ -227,7 +227,9 @@ impl Host {
             let mut blob = None;
             let mut error = None;
             D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error))
-                .map_err(err)?;
+                .map_err(|cause| error.as_ref().map_or_else(|| err(cause), |details| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(details.GetBufferPointer().cast(), details.GetBufferSize())).into_owned()
+                }))?;
             let blob: ID3DBlob = blob.ok_or("no root signature blob")?;
             let bytes = std::slice::from_raw_parts(
                 blob.GetBufferPointer().cast::<u8>(),
@@ -425,6 +427,7 @@ impl Host {
             targets: Sub<D3D12_RT_FORMAT_ARRAY>,
             dsv: Sub<DXGI_FORMAT>,
             samples: Sub<DXGI_SAMPLE_DESC>,
+            topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
         }
         let outputs = sig(ps, FourCC::OSG1)?;
         let mut blend = D3D12_BLEND_DESC::default();
@@ -454,6 +457,7 @@ impl Host {
             BytecodeLength: b.len(),
         };
         let mut stream = Stream {
+            topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
             root: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,
                 root.as_raw(),
