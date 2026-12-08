@@ -1440,6 +1440,76 @@ mod tests {
             NvidiaShadowPolicy::UseOd
         );
     }
+
+    #[test]
+    fn wave_reduction_guards_and_single_thread_tile_writes_stay_intact() {
+        let s_07c9 = include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl");
+        assert!(s_07c9.contains("[WaveSize(32)]"));
+        assert!(s_07c9.contains("_13674.x | _13674.y"));
+        assert!(s_07c9.contains("if (_single_wave)"));
+        assert!(s_07c9.contains("_gs_tile_ballot[1u] = 0u;"));
+        assert!(s_07c9.contains("if (_single_wave_r)"));
+        assert!(s_07c9.contains("if (0u == _150)"));
+
+        let s_002e = include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.hlsl");
+        assert!(s_002e.contains("if (0u == gl_LocalInvocationIndex)"));
+
+        let s_1f1f = include_str!("../../../shaders/replace/1f1fbd86759b3da2.compute.hlsl");
+        assert!(s_1f1f.contains("tree_sum()"));
+        assert!(s_1f1f.contains("sqrt(max(far2, 0.0f))"));
+    }
+
+    #[test]
+    fn screen_probes_barriers_quad_grad_decal_nans_and_structure_guards_stay_intact() {
+        for shader in [
+            include_str!("../../../shaders/replace/002e93a6cc2aa355.compute.hlsl"),
+            include_str!("../../../shaders/replace/07c93bfb77fecebb.compute.hlsl"),
+            include_str!("../../../shaders/replace/0e64f14fae060d04.compute.hlsl"),
+        ] {
+            assert!(shader.contains("if (shows_structure(_rsH))"));
+        }
+
+        let s_0e64 = include_str!("../../../shaders/replace/0e64f14fae060d04.compute.hlsl");
+        assert!(s_0e64.contains("if (0u == _345)"));
+
+        let s_191e = include_str!("../../../shaders/replace/191ecaed66eea3b1.compute.hlsl");
+        assert!(s_191e.contains("groupshared uint tile_mark_flag;"));
+        assert!(s_191e.contains("InterlockedOr(tile_mark_flag, 1u, prev);"));
+        assert!(s_191e.contains("if ((gi == 0u) && (tile_mark_flag != 0u))"));
+
+        for shader in [
+            include_str!("../../../shaders/replace/0f9382de73901605.compute.hlsl"),
+            include_str!("../../../shaders/replace/ca91c1392fd098a4.compute.hlsl"),
+            include_str!("../../../shaders/replace/d5f6125b52723fc9.compute.hlsl"),
+            include_str!("../../../shaders/replace/f76abe011ea678b3.compute.hlsl"),
+        ] {
+            let (_, body) = shader.split_once("void comp_main()").expect("comp_main present");
+            assert!(body.contains("exited = true;"));
+            assert!(body.contains("WaveActiveBallot(!exited).x"));
+            assert!(!body.contains("return;"));
+        }
+
+        let s_2561 = include_str!("../../../shaders/replace/2561af9577c47289.compute.hlsl");
+        assert!(s_2561.contains("void quad_uv_grad("));
+        assert!(s_2561.contains("quad_uv_grad(_3664,"));
+
+        let s_559d = include_str!("../../../shaders/replace/559d9f0184e15fe3.compute.hlsl");
+        assert!(s_559d.contains("!isfinite(_5907) || isnan(_5953_d)"));
+
+        for shader in [
+            include_str!("../../../shaders/replace/b96880482a17f632.compute.hlsl"),
+            include_str!("../../../shaders/replace/c4183d3cbee28e8e.compute.hlsl"),
+            include_str!("../../../shaders/replace/e4a9f58e3acfcf7b.compute.hlsl"),
+        ] {
+            assert!(shader.contains("bool has_obj = (vis.y & 0xffffu) != 0u;"));
+        }
+        for shader in [
+            include_str!("../../../shaders/replace/c4183d3cbee28e8e.compute.hlsl"),
+            include_str!("../../../shaders/replace/e4a9f58e3acfcf7b.compute.hlsl"),
+        ] {
+            assert!(shader.contains("sqrt(max(u12, 0.0f))"));
+        }
+    }
 }
 
 #[cfg(test)]
