@@ -861,7 +861,11 @@ fn send(job: Job) -> bool {
             // SAFETY: a plain call on our own thread.
             unsafe {
                 use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                // `LARP_BLOB_WRITER=1`: above the compile workers, so that the queue keeps up while they
+                // run (12-08: ~100 entries written a minute against ~1,000 made, the rest lost at a
+                // run's end and made again by the next start).
+                let priority = if writer_on() { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL };
+                let _ = SetThreadPriority(GetCurrentThread(), priority);
             }
             for job in jobs {
                 match job {
@@ -948,10 +952,29 @@ pub(crate) fn save_soon() {
 /// writer's queue to be written, then says the counts.
 pub(crate) fn end() {
     let began = Instant::now();
-    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(2) {
+    // With `LARP_BLOB_WRITER=1` up to 30 s: what is still queued at the end is made again next start.
+    let most = Duration::from_secs(if writer_on() { 30 } else { 2 });
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < most {
         std::thread::sleep(Duration::from_millis(10));
     }
+    let left = COUNTS.queue.load(Relaxed);
+    if writer_on() {
+        tracing::info!(left, waited_ms = began.elapsed().as_millis() as u64, "LARP_BLOB_WRITER: pipeline blobs still queued at the end (made again next start)");
+    }
     say("the end");
+}
+
+/// `LARP_BLOB_WRITER=1` (off by default): the blob writer above the compile workers' priority, and up to 30 s
+/// at the end for its queue.
+fn writer_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_BLOB_WRITER").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("LARP_BLOB_WRITER=1: pipeline blobs written above the compile workers' priority, up to 30 s at the end for the queue");
+        }
+        on
+    })
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
