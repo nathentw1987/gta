@@ -92,6 +92,9 @@ pub struct Title {
     /// Game saves live beside it ([`Title::saves`]).
     pub storage: PathBuf,
     pub storage_bytes: u64,
+    /// Where game saves are kept when the user moved them (`saves_dir` in the
+    /// settings file); none: the default folder beside the storage ([`Title::saves`]).
+    pub saves_dir: Option<PathBuf>,
 }
 
 impl Title {
@@ -112,12 +115,19 @@ impl Title {
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
             storage_bytes: storage_mb.unwrap_or(0) << 20,
+            saves_dir: None,
         }
     }
 
-    /// Where game saves live: next to persistent local storage, under the
-    /// data directory, never the cache.
+    /// Where game saves live: the folder the user chose for them, else next
+    /// to persistent local storage, under the data directory, never the
+    /// cache.
     pub fn saves(&self) -> PathBuf {
+        self.saves_dir.clone().unwrap_or_else(|| self.default_saves())
+    }
+
+    /// The saves folder when none is chosen.
+    pub fn default_saves(&self) -> PathBuf {
         self.storage.with_file_name("saves")
     }
 
@@ -218,5 +228,22 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod saves_tests {
+    use super::*;
+
+    #[test]
+    fn saves_are_beside_the_storage_unless_the_user_moved_them() {
+        let mut title = Title { storage: PathBuf::from(r"D:\data\1234\storage"), ..Title::default() };
+        assert_eq!(title.saves(), PathBuf::from(r"D:\data\1234\saves"));
+        assert_eq!(title.settings_file(), PathBuf::from(r"D:\data\1234\settings.ini"));
+        title.saves_dir = Some(PathBuf::from(r"E:\my saves"));
+        assert_eq!(title.saves(), PathBuf::from(r"E:\my saves"));
+        // Only the saves move: the default folder and the settings file stay.
+        assert_eq!(title.default_saves(), PathBuf::from(r"D:\data\1234\saves"));
+        assert_eq!(title.settings_file(), PathBuf::from(r"D:\data\1234\settings.ini"));
     }
 }

@@ -231,7 +231,13 @@ pub(super) fn default_text() -> String {
          ; Keep warmed graphics pipelines resident in system RAM. Enable only on PCs with 64 GB\n\
          ; or more of installed system RAM and sufficient commit headroom.\n\
          ; Values: default (off), off, on. Takes effect at the next start. LARP_KEEP_GRAPHICS_PIPELINES wins.\n\
-         keep_graphics_pipelines = default\n",
+         keep_graphics_pipelines = default\n\
+         \n\
+         ; Save data folder. Where the game's saves are kept, in place of the `saves` folder beside this file. Only\n\
+         ; the saves move (this file and the rest stay). Existing saves are NOT moved or copied: copy them to the new\n\
+         ; folder first, or the game starts without them. A path with `;` or `#` in it cannot be written here.\n\
+         ; Values: default, a folder's path. Takes effect at the next start.\n\
+         saves_dir = default\n",
     );
     out
 }
