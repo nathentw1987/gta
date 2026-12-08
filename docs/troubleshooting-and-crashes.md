@@ -58,6 +58,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
   - Use **`series-s.cmd`** (not `series-x.cmd`).
   - Edit `Larp\options.ini` and set `stream_budget = 2000` (or `2500`).
   - Close VRAM-heavy background apps (web browsers, Wallpaper Engine, hardware-accelerated overlays).
+  - For deeper 6–8 GB VRAM and 16 GB RAM tuning, see [Section 2F](#f-68-gb-vram--16-gb-ram-tuning-windows--linuxproton) below.
 
 ### D. `Error: no replacement shaders: none of these folders exists`
 - **Cause:** You ran `larp.exe` outside the Larp runtime folder. (A source build run from `target\release\` finds `target\shader-replace` on its own; with a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to the repository's `target\shader-replace`.)
@@ -67,6 +68,35 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Cause:** Either `configure.cmd` was never run (`no game-dir.txt`), `game-dir.txt` points to the wrong folder (no `game_scarlett_master.exe`), `options.ini` has an invalid value (`frame_rate` only accepts `30`, `40`, or `60`), or you double-clicked `larp.exe` directly.
 - **Fix:** Run `configure.cmd` first, check `Larp\options.ini`, and run `series-s.cmd` from an open Command Prompt window to read any error message printed.
 - **If the error says `options.ini: not an option: game_dir =`:** remove the `game_dir` line from `options.ini`. The launcher does not accept the game path as an `options.ini` setting; select the folder with `configure.cmd` (which writes `game-dir.txt`). When launching `larp.exe` directly, the equivalent runtime setting is the `LARP_GAME_DIR` environment variable.
+
+### F. 6–8 GB VRAM & 16 GB RAM Tuning (Windows + Linux/Proton)
+On 6–8 GB GPUs or 16 GB RAM systems, VRAM spill and allocator headroom limits cause severe stalls, missing close-range decals, or GPU allocation faults even when `series-s.cmd` boots cleanly. Apply these levers in order (on Windows, add `LARP_*` overrides after the cleanup block in `Larp\bin\launch.ps1`, or pass flags directly to `larp.exe run <exe> --execute` — see [environment-variables.md](environment-variables.md)):
+
+- **6–8 GB VRAM (Windows & Linux):**
+  - **Series S + memory caps:** Start in `series-s` mode with explicit memory limits via CLI, e.g. `larp.exe run <game_exe> --execute --console series-s --card-budget 4500 --stream-budget 1536` (on 6 GB cards; if configuring from the `F10` menu instead, the lowest presets are `Card budget: 4096 MB` and `Stream budget: 2000 MB`, or set `stream_budget` in `options.ini`). Keep `texture_detail` at default (`full`) rather than dropping it — lowering `texture_detail` under tight VRAM can leave storefront and wall decals blank without saving peak VRAM.
+  - **Upscaler scale:** Set `LARP_UPSCALER_SCALE=performance` (`960x544` internal render at 1080p) to reduce render-target and shading load on 6 GB cards.
+  - **Drop retained startup pipelines:** Set `LARP_KEEP_DRAWN_PIPELINES=0` to release graphics pipelines built at startup from host RAM once no longer held (reducing memory pressure on tight-RAM/VRAM systems, with a minor trade-off of brief first-use rebuilds; observed VRAM savings varied across runs).
+  - **Targeted `[untested]` trims in `data\7952987A\settings.ini`:** Leave `decal_quality`, `texture_detail`, and `taa` at default, and avoid `vrs_enabled = on` on NVIDIA if GPU fence stalls occur. Series S defaults leave character and prop texture caps at `ultra`; these trims reduced cutscene-transition stalls and GPU frame time while preserving close-range signage (back up `settings.ini` first):
+    ```ini
+    [untested]
+    people_texture_limit = medium
+    people_props_texture_limit = medium
+    vehicle_texture_limit = low
+    directional_shadow_quality = low
+    shadow_soft_shadows = low
+    shadow_particle_shadows = off
+    rt_dynamic_shadows = off
+    global_illumination_quality = low
+    lighting_quality = low
+    particle_quality = low
+    pom_quality = low
+    alpha_transmission = low
+    fur_display_quality = low
+    ```
+- **16 GB System RAM (Windows & Linux):**
+  - Keep a healthy SSD pagefile (Section 2C) and consider setting `MIMALLOC_PURGE_DELAY=10` (tells `mimalloc` to schedule freed Rust allocator pages for decommit after `10 ms` instead of its `1000 ms` default). Leave DirectStorage defaults alone unless testing explicitly — on `<= 16 GiB` systems, `larp` already RAM-caps default DirectStorage workers at `4` (with `32 MiB` staging).
+- **NVIDIA Linux / Proton (`vkd3d-proton`):**
+  - See the **Linux / Proton** entries in Section 4 below for `LARP_RT_POSITIONS_MB` (whole-committed RT positions' pool sizing under `LARP_WINE_NO_SPARSE=1`) and fixing DLSS Frame Generation `0xbad00005` DLL mismatches.
 
 ---
 
@@ -138,6 +168,8 @@ Match the **`+0x...`** offset after `dll` to the table below:
   - Use the **Linux/Proton release zip** and the `linux/` scripts inside it (see `README-LINUX.txt` in the zip) — do not use `configure.cmd`/`series-x.cmd` on Linux (Windows PowerShell wrappers). Scripts are pure LF.
   - Black world/models but UI fine on Linux = Wine's stub `d3dcompiler_47.dll`: run `linux/setup.sh` (installs Microsoft's real one) or `winetricks -q d3dcompiler_47`.
   - **NVIDIA GPUs with 12 GB VRAM running Series X:** if card memory is exhausted while entering the world, try `LARP_WINE_NO_SPARSE=0` for one run (export it in the shell before starting `linux/run.sh`). This restores reserved/tiled buffers; one RTX 5070 12 GB A/B report measured about 0.2–0.6 GiB less whole-card use ([#897](https://github.com/larpcity/larp/issues/897)). Treat this as a per-system workaround, not a new default: `LARP_WINE_NO_SPARSE=1` remains the NVIDIA Wine default to avoid a known Proton/vkd3d-proton GPU-VA mapping failure (`intermapRegisterDmaMapping`). If that failure appears, switch back to `1`.
+  - **NVIDIA GPUs with 6–8 GB VRAM under `LARP_WINE_NO_SPARSE=1`:** because sparse buffers are off by default on NVIDIA/Wine, the ray-tracing positions' pool is committed whole upfront. If `play.log` reports a `512 MiB` pool on a 6–8 GB card, set `LARP_RT_POSITIONS_MB=256` (or `192`); in 6 GB Series S testing against a `512 MiB` baseline, live pool occupancy peaked at `33.2–78.6 MB` across open-world and cutscene-transition scenes and lowering to `128 MiB` cut `316 MiB` measured peak VRAM (checking exact pool occupancy and refused-allocation counts requires a diagnostics build with debug logging; see also [Section 2F](#f-68-gb-vram--16-gb-ram-tuning-windows--linuxproton)).
+  - **DLSS Frame Generation `0xbad00005` (`InvalidParameter`) on NVIDIA Linux (and mixed Windows DLL folders):** when DLSS frame generation gives up after 8 failures, `play.log` reports the loaded `nvngx_dlssg.dll` version; compare it with the file version of `nvngx_dlss.dll` in `LARP_DLSS_PATH` or `larp.exe`'s folder. Under Wine/Proton, the host NVIDIA driver's Wine copy of `nvngx_dlssg.dll` (often `/usr/lib/nvidia/wine/nvngx_dlssg.dll`) can supply an older build (e.g. `310.2.1`) that mismatches a newer `nvngx_dlss.dll` (e.g. `310.9.16`). Place matching `nvngx_dlss.dll` and `nvngx_dlssg.dll` versions together in `LARP_DLSS_PATH` or `larp.exe`'s folder (NGX searches `larp.exe`'s folder before `LARP_DLSS_PATH` / `dlss\`), or switch to FSR Frame Generation (`LARP_FRAME_GENERATOR=fsr` / `F10` selector with `LARP_FSR_PATH`). Also test on X11 (unset `PROTON_ENABLE_WAYLAND`) if Wayland stalls on present-wait.
   - **AMD RDNA 2 / RADV warm-cache corruption (`#732`):** set `LARP_PIPELINE_BLOBS=0` in `linux.env` (skips disk blob deserialization while keeping `created-pipelines.bin` and Mesa's cache).
   - **AMD RADV copy queue (opt-in, `#498`):** set `LARP_RADV_TRANSFER_QUEUE=1` (or `RADV_EXPERIMENTAL=transfer_queue`) on Mesa RADV — reported ~2x frame-time improvement on RX 7900 XTX.
   - `Unable to read VR Path Registry ... openvrpaths.vrpath` (`#472`) is harmless on non-VR setups — do not install SteamVR; inspect earlier `play.log` lines for the actual error.
