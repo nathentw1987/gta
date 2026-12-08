@@ -203,3 +203,12 @@ pub(crate) extern "system" fn statistics(
     }
     S_OK
 }
+
+/// The frames a second shown pictures aim for, where `LARP_FRAME_RATE`
+/// names it.
+pub fn target_rate() -> Option<u32> {
+    std::env::var("LARP_FRAME_RATE")
+        .ok()
+        .and_then(|rate| rate.trim().parse::<u32>().ok())
+        .filter(|rate| (1..=1000).contains(rate))
+}
