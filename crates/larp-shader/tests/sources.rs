@@ -66,3 +66,44 @@ fn sources_holds_every_source_but_the_data_entries_once() {
         "`larp_shader::sources` holds an entry twice"
     );
 }
+
+#[test]
+fn manifest_sources_covers_every_non_test_and_data_file_once() {
+    let excluded = ["emit/buffer_tests.rs", "emit/host.rs", "emit/validator.rs"];
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&src, &mut files);
+    files.sort();
+    let manifest = larp_shader::manifest_sources();
+    let mut expected = 0;
+    let mut missing = Vec::new();
+    for path in &files {
+        let text = std::fs::read_to_string(path).unwrap();
+        let name = path
+            .strip_prefix(&src)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let listed = manifest.iter().any(|s| *s == text);
+        if excluded.contains(&name.as_str()) {
+            assert!(
+                !listed,
+                "{name}: test helper should not be in `manifest_sources`"
+            );
+        } else {
+            expected += 1;
+            if !listed {
+                missing.push(name);
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "sources missing from `larp_shader::manifest_sources`: {missing:?}"
+    );
+    assert_eq!(
+        expected,
+        manifest.len(),
+        "`larp_shader::manifest_sources` holds an entry twice"
+    );
+}
