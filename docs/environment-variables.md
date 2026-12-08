@@ -44,6 +44,8 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_HAPTICS_GAIN_DB` | float dB | `8.0` | Gain in dB applied to the `PadHaptics` USB actuator stream. Also adjustable live (`0` to `+14 dB`) in `F10 → Controls`. |
 | `LARP_HAPTICS_LOG` | `0`, `1` | `0` | Logs `PadHaptics` mixer frame rates, drops, and peak levels every 5 seconds. |
 | `LARP_PAD_EFFECTS_LOG` | `0`, `1` | `0` | Logs PS5 R2 vehicle throttle notch state transitions. |
+| `LARP_SPEECH` | `0`/`off`, `1`/`on` | `1` (on) | Enables native Windows SAPI 5 speech synthesis for the title's in-game accessibility screen narration; set `0` for silent fallback. |
+| `LARP_SPEECH_VOICE` | voice name or ID substring | system default | Optional host SAPI 5 voice override for in-game screen narration (matched against installed voice display names and token IDs). |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
