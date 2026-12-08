@@ -91,6 +91,9 @@ static ARMED_AIMING: AtomicBool = AtomicBool::new(false);
 /// `walk_scale` / `LARP_WALK_SCALE`: the left stick's length while the walk key is held.
 static WALK_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
 const DEFAULT_WALK_SCALE: f32 = 0.4;
+/// `smooth_movement` / `LARP_SMOOTH_MOVEMENT` (off by default): on foot, the
+/// movement keys move the left stick like a thumb would ([`eased_left`]).
+static SMOOTH_MOVEMENT: AtomicBool = AtomicBool::new(false);
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -1173,6 +1176,10 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_WALK_SCALE"))
             .unwrap_or(DEFAULT_WALK_SCALE)
             .clamp(0.1, 0.95);
+        let smooth_movement = custom
+            .get("smooth_movement")
+            .map(|v| on_off(v))
+            .unwrap_or_else(|| std::env::var("LARP_SMOOTH_MOVEMENT").is_ok_and(|v| on_off(v.trim())));
         let flight_mouse = custom
             .get("flight_mouse")
             .map(|v| on_off(v))
@@ -1189,6 +1196,7 @@ fn store() -> &'static Mutex<LiveStore> {
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+        SMOOTH_MOVEMENT.store(smooth_movement, Ordering::Relaxed);
 
         let bindings = Arc::new(build_bindings(&custom));
         if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
@@ -3410,6 +3418,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    // `smooth_movement`: on foot only; vehicles, flight and the stick drag
+    // keep the keys as they are.
+    if !SMOOTH_MOVEMENT.load(Ordering::Relaxed) || driving || flying || flight_mouse || left_drag.is_some() {
+        LEFT_EASED_AT.store(0, Ordering::Relaxed);
+    } else {
+        (left_x, left_y) = eased_left(normalize_unit_circle(left_x, left_y), super::now());
+    }
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -3423,6 +3438,59 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         right_x: rx,
         right_y: ry,
     }
+}
+
+/// The left stick on foot as [`eased_left`] last left it, and when (µs,
+/// `super::now`; 0: start again from the keys).
+static LEFT_EASED: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
+static LEFT_EASED_AT: AtomicU64 = AtomicU64::new(0);
+/// The time constant of [`ease_left`]: about 0.2 s to turn a quarter.
+const LEFT_EASE_US: f32 = 70_000.0;
+/// A gap after which [`ease_left`] starts again from the keys.
+const LEFT_EASE_GAP_US: f32 = 250_000.0;
+
+/// [`ease_left`] with the stick and time kept from the last call.
+fn eased_left(target: (f32, f32), now: u64) -> (f32, f32) {
+    let last = LEFT_EASED_AT.swap(now.max(1), Ordering::Relaxed);
+    let was = (
+        f32::from_bits(LEFT_EASED[0].load(Ordering::Relaxed)),
+        f32::from_bits(LEFT_EASED[1].load(Ordering::Relaxed)),
+    );
+    let dt = (last != 0).then(|| now.saturating_sub(last) as f32);
+    let out = ease_left(was, target, dt);
+    LEFT_EASED[0].store(out.0.to_bits(), Ordering::Relaxed);
+    LEFT_EASED[1].store(out.1.to_bits(), Ordering::Relaxed);
+    out
+}
+
+/// The left stick `dt` µs after `was`, eased toward where the movement keys
+/// point (`target`, in the unit circle): its direction turns along the
+/// shorter arc and its length follows, so rolling W, W+D, D sweeps the
+/// stick through every angle between instead of jumping in eighths. Let
+/// go, it returns to the middle twice as fast. `dt` `None` (a first read)
+/// or longer than [`LEFT_EASE_GAP_US`]: the keys as they are. Minigames
+/// that ask for both sticks at once with the mouse as the right one, such
+/// as breaking into a car, need the left one to move like a stick.
+fn ease_left(was: (f32, f32), target: (f32, f32), dt: Option<f32>) -> (f32, f32) {
+    use std::f32::consts::{PI, TAU};
+    let (to_len, was_len) = (target.0.hypot(target.1), was.0.hypot(was.1));
+    let ease = if to_len > 0.0 { LEFT_EASE_US } else { LEFT_EASE_US / 2.0 };
+    let k = match dt {
+        Some(dt) if dt <= LEFT_EASE_GAP_US => 1.0 - (-dt / ease).exp(),
+        _ => 1.0,
+    };
+    let mut out = if to_len > 0.0 && was_len > 0.05 {
+        let (from, to) = (was.1.atan2(was.0), target.1.atan2(target.0));
+        let turn = (to - from + PI).rem_euclid(TAU) - PI;
+        let (angle, len) = (from + turn * k, was_len + (to_len - was_len) * k);
+        (len * angle.cos(), len * angle.sin())
+    } else {
+        (was.0 + (target.0 - was.0) * k, was.1 + (target.1 - was.1) * k)
+    };
+    if (out.0 - target.0).abs() < 0.01 && (out.1 - target.1).abs() < 0.01 {
+        out = target;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -3440,6 +3508,34 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn eased_movement_starts_from_the_keys_and_follows_them() {
+        // A first read, or after a gap: the keys as they are.
+        assert_eq!(ease_left((0.0, 0.0), (0.0, 1.0), None), (0.0, 1.0));
+        assert_eq!(ease_left((1.0, 0.0), (0.0, 1.0), Some(LEFT_EASE_GAP_US + 1.0)), (0.0, 1.0));
+        // Then it follows: part of the way after one frame, there soon after.
+        let one = ease_left((0.0, 0.0), (0.0, 1.0), Some(16_000.0));
+        assert!(one.1 > 0.1 && one.1 < 0.5, "{one:?}");
+        let mut at = one;
+        for _ in 0..30 {
+            at = ease_left(at, (0.0, 1.0), Some(16_000.0));
+        }
+        assert_eq!(at, (0.0, 1.0));
+    }
+
+    #[test]
+    fn eased_movement_turns_along_the_shorter_arc_at_full_length() {
+        // From W (up) to D (right): through up-right, not through the middle.
+        let half = ease_left((0.0, 1.0), (1.0, 0.0), Some(LEFT_EASE_US * std::f32::consts::LN_2));
+        let len = half.0.hypot(half.1);
+        assert!((len - 1.0).abs() < 0.01, "{half:?}");
+        assert!(half.0 > 0.6 && half.1 > 0.6, "{half:?}");
+        // Let go: back to the middle faster than it set out.
+        let back = ease_left((0.0, 1.0), (0.0, 0.0), Some(16_000.0));
+        let out = ease_left((0.0, 0.0), (0.0, 1.0), Some(16_000.0));
+        assert!(1.0 - back.1 > out.1, "{back:?} {out:?}");
     }
 
     fn ks(vk: u8) -> KeyState {
@@ -3529,6 +3625,15 @@ mod tests {
         assert_eq!(cfg.walk_vks, vec![b'G', 0x05]);
         let off = build_bindings(&parse_ini_text("walk = none\n"));
         assert!(off.walk_vks.is_empty());
+    }
+
+    #[test]
+    fn smooth_movement_does_not_change_the_inferred_binding_profile() {
+        let modern = parse_ini_text("profile = modern\nsmooth_movement = 1\n");
+        assert_eq!(infer_profile(&modern), Profile::Modern);
+        let mut classic = preset_entries(Profile::Classic);
+        classic.insert("smooth_movement".into(), "1".into());
+        assert_eq!(infer_profile(&classic), Profile::Classic);
     }
 
     #[test]
