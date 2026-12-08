@@ -762,6 +762,12 @@ mod gpu {
             let mut body = vec![s_mov_b32(7, 0x80), vop1(0x001, 5, 128)];
             body.extend(s_load_dwordx4_at(12, 6, 3));
             body.extend(access);
+            // The stored bytes are read back raw through another view of the
+            // same memory: an s_barrier (a UAV fence on the host) makes the
+            // typed view's store visible to it, as the console's waits before
+            // a barrier do. Without it the read is unordered, and
+            // vkd3d-proton (Proton, NVIDIA and RADV) returns the old bytes.
+            body.push(S_BARRIER);
             body.extend(out);
             build_cs(&body, true)
         };
