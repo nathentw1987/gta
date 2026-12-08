@@ -186,7 +186,27 @@ fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<()> {
     if std::fs::read(path).is_ok_and(|existing| existing == bytes) {
         return Ok(());
     }
-    let tmp = path.with_extension("tmp");
+    // Unique per call (pid + nanos + a per-thread counter): a fixed name lets
+    // a concurrent writer of the same image interleave into our temp file
+    // before the rename. The counter also separates two calls in the same
+    // process whose nanos readings collide.
+    static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = format!(
+        ".{}.{}.{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let tmp = path.with_file_name(format!(
+        "{}.{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default(),
+        unique
+    ));
     std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("renaming to {}", path.display()))?;
     Ok(())
@@ -546,4 +566,72 @@ unsafe fn write_slot(slot: *mut usize, rva: u32, value: usize) -> Result<(), Slo
     let mut ignored = 0;
     unsafe { VirtualProtect(slot as *const c_void, 8, old, &mut ignored) };
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::write_if_changed;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "larp-loader-write-if-changed-{tag}-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+            NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn pattern(seed: u8, len: usize) -> Vec<u8> {
+        (0..len).map(|i| seed.wrapping_add(i as u8)).collect()
+    }
+
+    #[test]
+    fn write_if_changed_preserves_bytes() {
+        let dir = tmp_dir("preserves");
+        // A dotted file name: the temp name must be appended to it, not
+        // replace its extension.
+        let path = dir.join("image.dll");
+        let bytes = pattern(7, 4096);
+        write_if_changed(&path, &bytes).unwrap();
+        write_if_changed(&path, &bytes).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let siblings: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(siblings.is_empty(), "temp files left behind: {siblings:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn write_if_changed_concurrent_writers_no_torn_file() {
+        let dir = tmp_dir("concurrent");
+        let path = dir.join("image.dll");
+        const LEN: usize = 1 << 20;
+        let a = pattern(0x11, LEN);
+        let b = pattern(0xEE, LEN);
+        let (pa, pb) = (path.clone(), path.clone());
+        let (ta, tb) = (a.clone(), b.clone());
+        let h1 = std::thread::spawn(move || write_if_changed(&pa, &ta));
+        let h2 = std::thread::spawn(move || write_if_changed(&pb, &tb));
+        h1.join().unwrap().unwrap();
+        h2.join().unwrap().unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert!(
+            written == a || written == b,
+            "published file is torn: {} bytes, matches neither writer",
+            written.len()
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
