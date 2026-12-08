@@ -1634,8 +1634,13 @@ fn progress() {
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
         let mut commit_warning_active = false;
+        // LARP_LOADER=line (crate::loader): drawn again each 33 ms while shown,
+        // for its spinner; whether it was last shown held.
+        let line = crate::loader::wanted();
+        let mut line_held = false;
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            let tick = if line && shown.is_some() { 33 } else { 250 };
+            std::thread::sleep(Duration::from_millis(tick));
             if (keep_graphics_pipelines() || keep_drawn_pipelines_enabled())
                 && last_commit_sample.elapsed() >= COMMIT_SAMPLE_INTERVAL
             {
@@ -1703,14 +1708,22 @@ fn progress() {
                     batch_made_from = super::blobs::MADE.load(Ordering::Relaxed);
                     batch_loaded_from = super::blobs::LOADED.load(Ordering::Relaxed);
                     if shown.take().is_some() {
-                        crate::overlay::hide_top();
+                        if line {
+                            crate::loader::finish(line_held);
+                        } else {
+                            crate::overlay::hide_top();
+                        }
                     }
                     continue;
                 }
             } else {
                 empty_since = None;
             }
-            if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
+            if line && (hold || of >= SHOWN_FROM) {
+                shown = Some((made, of, loading_cache));
+                line_held = hold;
+                crate::loader::show(made, of, hold);
+            } else if (hold || of >= SHOWN_FROM) && shown != Some((made, of, loading_cache)) {
                 shown = Some((made, of, loading_cache));
                 crate::overlay::show_at_top(progress_panel(made, of, loading_cache));
             }

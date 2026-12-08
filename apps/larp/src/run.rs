@@ -154,6 +154,24 @@ pub fn run(
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        // LARP_LOADER=line writes in the title's own font, read from
+        // its font library as the store hands the movie over: the movie hook
+        // watches movies even with the stock Xbox prompts (then redrawing none).
+        let loader = larp_hle::loader::wanted();
+        if loader {
+            larp_game::prompts::hook::watch(larp_hle::loader::font_movie);
+        }
+        if style.is_none()
+            && loader
+            && let Some(b) = build
+        {
+            match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, None) } {
+                Ok(()) => println!("loader         movie hook placed for the title's font"),
+                Err(refused) => {
+                    println!("loader         no movie hook for the title's font: {refused}")
+                }
+            }
+        }
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
@@ -169,7 +187,8 @@ pub fn run(
             }
             
             if let Some(b) = build {
-                match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
+                let install = larp_game::prompts::hook::install;
+                match unsafe { install(&image, b.key_prompts, Some(style)) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
                     Err(refused) => println!("prompts        {label}: {refused}"),
                 }

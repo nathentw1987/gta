@@ -2,10 +2,13 @@
 //!
 //! Reads an uncompressed movie's shapes, sprites, placements and class
 //! names, writes solid vector shapes, and builds a copy of a movie with some
-//! of its shapes replaced. It does not read compressed (`CFX`) movies, and it
-//! does not interpret scripts, fonts, bitmaps or placement matrices.
+//! of its shapes replaced, and reads chosen glyphs of its `DefineFont3`
+//! fonts ([`font`]). It does not read compressed (`CFX`) movies, and it
+//! does not interpret scripts, bitmaps or placement matrices.
 
 use std::collections::HashMap;
+
+pub mod font;
 use std::ops::Range;
 
 /// Tag codes of the SWF tag stream.
@@ -292,6 +295,15 @@ impl<'a> Movie<'a> {
             tags,
             shape_counts,
         })
+    }
+
+    /// The glyphs of `chars` in the movie's `DefineFont3` font named `name`
+    /// (the first of that name), if it has one that reads.
+    #[must_use]
+    pub fn font(&self, name: &str, chars: &str) -> Option<font::Font> {
+        self.bodies(font::DEFINE_FONT_3)
+            .find(|body| font::name(body) == Some(name.as_bytes()))
+            .and_then(|body| font::read(body, chars))
     }
 
     fn bodies(&self, code: u16) -> impl Iterator<Item = &'a [u8]> {
