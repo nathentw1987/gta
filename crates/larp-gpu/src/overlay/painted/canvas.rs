@@ -43,6 +43,8 @@ impl Face {
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Align {
     Left,
+    Right,
+    Center,
 }
 
 impl Canvas {
@@ -69,6 +71,60 @@ impl Canvas {
         p[1] = (f32::from(g) * a + f32::from(p[1]) * keep).round() as u8;
         p[2] = (f32::from(b) * a + f32::from(p[2]) * keep).round() as u8;
         p[3] = (255.0 * a + f32::from(p[3]) * keep).round() as u8;
+    }
+
+    /// A rectangle of `color` at `alpha` (floating coordinates, rounded).
+    pub fn rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: [u8; 3], alpha: f32) {
+        let (x0, y0) = (x.round() as i32, y.round() as i32);
+        let (x1, y1) = (
+            (x + w).round().max(x0 as f32 + 1.0) as i32,
+            (y + h).round().max(y0 as f32 + 1.0) as i32,
+        );
+        let left = x0.clamp(0, self.w as i32) as usize;
+        let right = x1.clamp(0, self.w as i32) as usize;
+        if left >= right || alpha <= 0.0 { return; }
+        let a = alpha.min(1.0);
+        let source = [color[0], color[1], color[2], 255].map(|v| f32::from(v) * a);
+        let clear = source.map(|v| v.round() as u8);
+        for yy in y0.max(0)..y1.min(self.h as i32) {
+            let at = yy as usize * self.w as usize;
+            let (row, _) = self.px[(at + left) * 4..(at + right) * 4].as_chunks_mut::<4>();
+            for p in row {
+                if *p == [0; 4] || a == 1.0 {
+                    *p = clear;
+                } else {
+                    *p = std::array::from_fn(|i| (source[i] + f32::from(p[i]) * (1.0 - a)).round() as u8);
+                }
+            }
+        }
+    }
+
+    /// The outline of a box with rounded corners, `thick` wide inside its edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn round_outline(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        thick: f32,
+        color: [u8; 3],
+    ) {
+        let (x, y, w, h) = (x.round(), y.round(), w.round(), h.round());
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        for yy in y as i32..(y + h) as i32 {
+            for xx in x as i32..(x + w) as i32 {
+                // The pixel middle's distance outside the rounded box (negative inside).
+                let dx = (xx as f32 + 0.5 - cx).abs() - (w / 2.0 - radius);
+                let dy = (yy as f32 + 0.5 - cy).abs() - (h / 2.0 - radius);
+                let out = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius;
+                let cover = (0.5 - out).min(out + thick + 0.5).clamp(0.0, 1.0);
+                if cover > 0.0 {
+                    self.put(xx, yy, color, cover);
+                }
+            }
+        }
     }
 
     /// `text` in Segoe UI of `size` pixels and `weight` (400 normal, 600 semibold, 700 bold),
@@ -107,6 +163,8 @@ impl Canvas {
         let (w, h, mask) = (found.0, found.1, &found.2);
         let x0 = match align {
             Align::Left => x,
+            Align::Right => x - w as f32,
+            Align::Center => x - w as f32 / 2.0,
         }
         .round() as i32;
         // (Bahnschrift's letters sit higher in their cell: the same middle as Segoe UI's.)
@@ -123,14 +181,18 @@ impl Canvas {
         // A dark halo first (below and to the right, and a lighter one on the other sides), so that
         // small text reads over a bright picture and over a grey one (no backdrop).
         let off = (size / 14.0).round().max(1.0) as i32;
-        for (dx, dy, c, a) in [
-            (off, off, [0u8, 0, 0], 0.80 * alpha),
-            (off, 0, [0u8, 0, 0], 0.55 * alpha),
-            (0, off, [0u8, 0, 0], 0.55 * alpha),
-            (-off, 0, [0u8, 0, 0], 0.30 * alpha),
-            (0, -off, [0u8, 0, 0], 0.30 * alpha),
-            (0, 0, color, alpha),
+        for (dx, dy, c, a, table) in [
+            (off, off, [0u8, 0, 0], 0.80 * alpha, 0),
+            (off, 0, [0u8, 0, 0], 0.55 * alpha, 1),
+            (0, off, [0u8, 0, 0], 0.55 * alpha, 1),
+            (-off, 0, [0u8, 0, 0], 0.30 * alpha, 2),
+            (0, -off, [0u8, 0, 0], 0.30 * alpha, 2),
+            (0, 0, color, alpha, 3),
         ] {
+            if alpha == 1.0 && table < 3 {
+                self.black_halo(x0 + dx, y0 + dy, w, h, mask, table);
+                continue;
+            }
             for yy in 0..h {
                 for xx in 0..w {
                     let m = mask[(yy * w + xx) as usize];
@@ -146,6 +208,56 @@ impl Canvas {
             }
         }
         w as f32
+    }
+
+    /// Blend one black halo pass. Each byte lookup uses the same rounded
+    /// source-over expression as put(), indexed by coverage and destination.
+    fn black_halo(&mut self, x: i32, y: i32, w: u32, h: u32, mask: &[u8], pass: usize) {
+        type Tables = Vec<([u8; 256], [u8; 256])>;
+        static TABLES: std::sync::OnceLock<[Tables; 3]> = std::sync::OnceLock::new();
+        let tables = &TABLES.get_or_init(|| [0.80_f32, 0.55, 0.30].map(|opacity| {
+            (0..256).map(|coverage| {
+                let a = opacity * f32::from(coverage as u8) / 255.0;
+                let dst = |d: usize| d as f32 * (1.0 - a);
+                (std::array::from_fn(|d| dst(d).round() as u8),
+                 std::array::from_fn(|d| (255.0 * a + dst(d)).round() as u8))
+            }).collect()
+        }))[pass];
+        let left = (-x).clamp(0, w as i32) as usize;
+        let right = (self.w as i32 - x).clamp(0, w as i32) as usize;
+        if left >= right { return; }
+        for yy in (-y).clamp(0, h as i32)..(self.h as i32 - y).clamp(0, h as i32) {
+            let at = yy as usize * w as usize;
+            let start = ((y + yy) as usize * self.w as usize + (x + left as i32) as usize) * 4;
+            let row = &mut self.px[start..start + (right - left) * 4];
+            for (p, &m) in row.chunks_exact_mut(4).zip(&mask[at + left..at + right]) {
+                if m != 0 {
+                    let (rgb, alpha) = &tables[m as usize];
+                    for c in &mut p[..3] { *c = rgb[*c as usize]; }
+                    p[3] = alpha[p[3] as usize];
+                }
+            }
+        }
+    }
+
+    /// The width `text` would take.
+    pub fn measure(&self, size: f32, weight: i32, text: &str) -> f32 {
+        let size = if weight >= 600 && size <= 18.0 * self.k {
+            size * FIGURES
+        } else {
+            size
+        };
+        GDI.with(|g| {
+            let mut g = g.borrow_mut();
+            let g = g.get_or_insert_with(Gdi::new);
+            // (As the settings menu: figures and headings in Bahnschrift, the rest in Verdana.)
+            g.choose(if weight >= 600 {
+                Face::Names
+            } else {
+                self.face
+            });
+            g.measure(size, weight, text)
+        }) as f32
     }
 }
 
@@ -163,10 +275,10 @@ fn is_digit(unit: u16) -> bool {
     (u16::from(b'0')..=u16::from(b'9')).contains(&unit)
 }
 
-/// Whether a text is laid out digit by digit: Segoe UI's semibold digits differ in width (its
-/// regular and bold ones do not). (Not with a surrogate pair, which must not be split.)
+/// Whether a text is laid out digit by digit: the figures' face (Bahnschrift) has digits of
+/// different widths (the labels' does not). (Not with a surrogate pair, which must not be split.)
 fn tabular(weight: i32, wide: &[u16]) -> bool {
-    weight == 600
+    weight >= 600
         && wide.iter().any(|&u| is_digit(u))
         && !wide.iter().any(|u| (0xD800..0xE000).contains(u))
 }
@@ -291,6 +403,20 @@ impl Gdi {
         unsafe { SelectObject(self.dc, font) };
     }
 
+    fn measure(&mut self, size: f32, weight: i32, text: &str) -> u32 {
+        use windows_sys::Win32::Graphics::Gdi::GetTextExtentPoint32W;
+        let times = self.times(size);
+        self.font(size.round() * times as f32, weight);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        if tabular(weight, &wide) {
+            return self.places(&wide).1.div_ceil(times);
+        }
+        let mut sz = windows_sys::Win32::Foundation::SIZE::default();
+        // SAFETY: our DC; the string and its length.
+        unsafe { GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz) };
+        (sz.cx.max(0) as u32).div_ceil(times)
+    }
+
     /// How many times as large a text of `size` is drawn before it is brought down: GDI fits
     /// small letters to the pixels, which opened holes in words ("Tem p"); drawn large and
     /// averaged down they keep their shapes. Less for a text too tall for the picture.
@@ -365,7 +491,7 @@ impl Gdi {
         unsafe {
             GetTextExtentPoint32W(self.dc, wide.as_ptr(), wide.len() as i32, &mut sz);
             let places =
-                (self.face == Face::Plain && tabular(weight, &wide)).then(|| self.places(&wide));
+                tabular(weight, &wide).then(|| self.places(&wide));
             if let Some((_, total)) = &places {
                 sz.cx = *total as i32;
             }
@@ -407,5 +533,43 @@ impl Gdi {
                 .collect();
             Some((w, h, mask))
         }
+    }
+}
+
+#[test]
+fn black_halo_matches_source_over_for_every_byte() {
+    // Each row has one coverage and every destination byte, including alpha.
+    let mut before = Canvas::new(256, 256);
+    let mut mask = Vec::with_capacity(256 * 256);
+    for (i, p) in before.px.chunks_exact_mut(4).enumerate() {
+        p.fill((i % 256) as u8);
+        mask.push((i / 256) as u8);
+    }
+    for (pass, opacity) in [0.80, 0.55, 0.30].into_iter().enumerate() {
+        let mut fast = Canvas::new(256, 256);
+        fast.px.copy_from_slice(&before.px);
+        let mut plain = Canvas::new(256, 256);
+        plain.px.copy_from_slice(&before.px);
+        fast.black_halo(0, 0, 256, 256, &mask, pass);
+        for (i, &coverage) in mask.iter().enumerate() {
+            plain.put((i % 256) as i32, (i / 256) as i32, [0; 3], opacity * f32::from(coverage) / 255.0);
+        }
+        assert_eq!(fast.px, plain.px);
+    }
+}
+
+#[test]
+fn clipped_rect_matches_pixel_blending() {
+    let mut actual = Canvas::new(8, 8);
+    let mut expected = Canvas::new(8, 8);
+    for (x, y, w, h, opacity) in [(-2, 1, 8, 5, 0.3), (3, -1, 8, 7, 0.85), (1, 5, 3, 5, 1.0)] {
+        let color = [32, 174, 255];
+        actual.rect(x as f32, y as f32, w as f32, h as f32, color, opacity);
+        for yy in y..y+h {
+            for xx in x..x+w {
+                expected.put(xx, yy, color, opacity);
+            }
+        }
+        assert_eq!(actual.px, expected.px);
     }
 }
