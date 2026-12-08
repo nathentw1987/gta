@@ -38,10 +38,25 @@ const ROUND_BYTES: usize = 8;
 /// The tables larp ships with (see [`Tables::parse`]).
 const BUILTIN: &[u8] = include_bytes!("bcpack-tables.bin");
 
-/// What decides this decoder's output: its source and its tables. The
+/// The version of what this decoder writes. **Raise it when the output for
+/// any input changes**; the test `decoder_output_is_pinned` fails until it
+/// is raised and [`DECODER_GOLDEN`] updated. A change that writes the same
+/// bytes (a comment, a refactor, a speed-up) keeps it, and keeps every
+/// user's store of decoded results (#2444: the identity used to be this
+/// file's text, so any edit emptied the store).
+pub const DECODER_VERSION: u32 = 1;
+
+/// The blake3 of the decoder's output for the fixed inputs of
+/// `decoder_output_is_pinned`, as of [`DECODER_VERSION`].
+#[cfg(test)]
+const DECODER_GOLDEN: &str = "2a3fedb334d1dc774d1b5ec3030ef65ba0894d4c193c9afd0594e294add8ac11";
+
+const DECODER_VERSION_BYTES: [u8; 4] = DECODER_VERSION.to_le_bytes();
+
+/// What decides this decoder's output: its version and its tables. The
 /// storage module's store of decoded results is valid only for the decoder
 /// that filled it, and is emptied when either changes.
-pub const IDENTITY: [&[u8]; 2] = [include_bytes!("bcpack.rs"), BUILTIN];
+pub const IDENTITY: [&[u8]; 2] = [&DECODER_VERSION_BYTES, BUILTIN];
 
 /// Bytes of the table file (see [`Tables::parse`]).
 pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
@@ -1234,6 +1249,68 @@ mod tests {
             }
             assert_eq!(ix.ix.as_flattened()[1..], was.ix.as_flattened()[..31], "entry {k}");
         }
+    }
+
+    /// The decoder's output for fixed inputs: every BC format, a few block
+    /// counts, both BC7 dictionary readings, pseudo-random streams (no game
+    /// data), hashed together with each call's result.
+    fn decoder_output_hash() -> (String, usize, usize) {
+        let mut hash = blake3::Hasher::new();
+        let (mut calls, mut decoded) = (0, 0);
+        // A fixed xorshift stream: the same bytes on every machine and run.
+        let mut state = 0x2444_bc9a_c0de_0001u64;
+        let mut stream = vec![0u8; 1 << 20];
+        for b in &mut stream {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state >> 24) as u8;
+        }
+        for old_bc7 in [false, true] {
+            let tables = Tables::parse_with(BUILTIN, old_bc7).unwrap();
+            for bc in [1u8, 3, 4, 5, 6, 7] {
+                let block = if matches!(bc, 1 | 4) { 8 } else { 16 };
+                // A few long runs, and many short ones from other offsets: a
+                // random stream soon names a BC6H or BC7 mode the format
+                // lacks, an error that is pinned too.
+                let long = [1usize, 7, 64, 333]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, b)| (n * 4099, b));
+                let short = (0..32).map(|k| (20_000 + k * 997, 4));
+                for (at, blocks) in long.chain(short) {
+                    let src = &stream[at..];
+                    let mut dst = vec![0u8; blocks * block];
+                    let result = decode(bc, src, &mut dst, &tables);
+                    calls += 1;
+                    decoded += usize::from(result.is_ok() && dst.iter().any(|&b| b != 0));
+                    hash.update(&[bc, u8::from(old_bc7), u8::from(result.is_ok())]);
+                    hash.update(&dst);
+                }
+            }
+        }
+        (hash.finalize().to_hex().to_string(), calls, decoded)
+    }
+
+    #[test]
+    fn decoder_output_is_pinned() {
+        let (got, calls, decoded) = decoder_output_hash();
+        // The inputs must reach the decoder's paths, not stop at an error.
+        assert!(
+            decoded * 4 >= calls * 3,
+            "most fixed inputs decode to blocks ({decoded} of {calls})"
+        );
+        assert_eq!(
+            got, DECODER_GOLDEN,
+            "the decoder's output changed: raise DECODER_VERSION (it empties every user's store of decoded \
+             results) and set DECODER_GOLDEN to the new hash; a change that should not alter output is a bug"
+        );
+    }
+
+    #[test]
+    fn the_identity_is_the_version_and_tables_not_the_source() {
+        assert_eq!(IDENTITY[0], DECODER_VERSION.to_le_bytes());
+        assert_eq!(IDENTITY[1], BUILTIN);
     }
 
     #[test]
