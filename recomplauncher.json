@@ -1,0 +1,594 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "LARP",
+  "repo": "larpcity/larp",
+  "inputs": [
+    {
+      "id": "game",
+      "role": "game",
+      "label": "Unpacked Xbox Series game folder",
+      "help": "Select the folder containing game_scarlett_master.exe. Original game files are not included.",
+      "formats": [
+        {
+          "type": "folder"
+        }
+      ],
+      "check": {
+        "file": "game_scarlett_master.exe"
+      }
+    }
+  ],
+  "start": {
+    "program": [
+      "bin/larp.exe"
+    ],
+    "args": [
+      "run",
+      "{input:game}/game_scarlett_master.exe",
+      "--execute"
+    ],
+    "env": {
+      "LARP_GAME_DIR": "{input:game}",
+      "LARP_DATA_DIR": "{data}",
+      "LARP_CACHE_DIR": "{data}/cache",
+      "LARP_CONTROLS_INI": "{data}/7952987A/controls.ini",
+      "LARP_DLSS_PATH": "{install}/bin/dlss",
+      "LARP_FSR_PATH": "{install}/bin/fsr",
+      "LARP_SHADER_REPLACE": "{install}/bin/shader-replace",
+      "LARP_PROMPTS": "{pad}"
+    }
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [
+        {
+          "path": "{data}/7952987A/settings.ini"
+        }
+      ]
+    }
+  ],
+  "groups": [
+    {
+      "id": "System"
+    },
+    {
+      "id": "Picture"
+    },
+    {
+      "id": "Performance",
+      "advanced": true
+    }
+  ],
+  "settings": [
+    {
+      "id": "console",
+      "label": "Console profile",
+      "help": "Series S uses the lower-memory profile; Series X uses the higher-memory profile.",
+      "in": "args",
+      "group": "System",
+      "choices": [
+        {
+          "label": "Series X (default)",
+          "args": [
+            "--console",
+            "series-x"
+          ]
+        },
+        {
+          "label": "Series S",
+          "args": [
+            "--console",
+            "series-s"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "language",
+      "label": "Interface language",
+      "help": "Automatic follows the system language.",
+      "in": "args",
+      "group": "System",
+      "choices": [
+        {
+          "label": "Automatic",
+          "args": [
+            "--lang",
+            "auto"
+          ]
+        },
+        {
+          "label": "English",
+          "args": [
+            "--lang",
+            "en"
+          ]
+        },
+        {
+          "label": "German",
+          "args": [
+            "--lang",
+            "de"
+          ]
+        },
+        {
+          "label": "French",
+          "args": [
+            "--lang",
+            "fr"
+          ]
+        },
+        {
+          "label": "Spanish",
+          "args": [
+            "--lang",
+            "es"
+          ]
+        },
+        {
+          "label": "Polish",
+          "args": [
+            "--lang",
+            "pl"
+          ]
+        },
+        {
+          "label": "Portuguese (Brazil)",
+          "args": [
+            "--lang",
+            "pt-BR"
+          ]
+        },
+        {
+          "label": "Russian",
+          "args": [
+            "--lang",
+            "ru"
+          ]
+        },
+        {
+          "label": "Turkish",
+          "args": [
+            "--lang",
+            "tr"
+          ]
+        },
+        {
+          "label": "Chinese (Simplified)",
+          "args": [
+            "--lang",
+            "zh-CN"
+          ]
+        },
+        {
+          "label": "Chinese (Traditional)",
+          "args": [
+            "--lang",
+            "zh-TW"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "resolution",
+      "label": "Output resolution",
+      "help": "Game default uses the title's own output size. Changes apply after restarting.",
+      "in": "main",
+      "group": "Picture",
+      "defaults": {
+        "picture/resolution": "default"
+      },
+      "choices": [
+        {
+          "label": "Game default",
+          "set": {
+            "picture/resolution": "default"
+          }
+        },
+        {
+          "label": "3840 × 2160",
+          "set": {
+            "picture/resolution": "3840x2160"
+          }
+        },
+        {
+          "label": "5120 × 1440",
+          "set": {
+            "picture/resolution": "5120x1440"
+          }
+        },
+        {
+          "label": "3440 × 1440",
+          "set": {
+            "picture/resolution": "3440x1440"
+          }
+        },
+        {
+          "label": "2560 × 1440",
+          "set": {
+            "picture/resolution": "2560x1440"
+          }
+        },
+        {
+          "label": "1920 × 1080",
+          "set": {
+            "picture/resolution": "1920x1080"
+          }
+        },
+        {
+          "label": "1664 × 936",
+          "set": {
+            "picture/resolution": "1664x936"
+          }
+        },
+        {
+          "label": "1280 × 720",
+          "set": {
+            "picture/resolution": "1280x720"
+          }
+        }
+      ]
+    },
+    {
+      "id": "frame-rate",
+      "label": "Frame-rate cap",
+      "help": "Game default uses the title's own frame-rate target.",
+      "in": "main",
+      "group": "Picture",
+      "defaults": {
+        "picture/frame_rate": "default"
+      },
+      "choices": [
+        {
+          "label": "Game default",
+          "set": {
+            "picture/frame_rate": "default"
+          }
+        },
+        {
+          "label": "30 FPS",
+          "set": {
+            "picture/frame_rate": "30"
+          }
+        },
+        {
+          "label": "40 FPS",
+          "set": {
+            "picture/frame_rate": "40"
+          }
+        },
+        {
+          "label": "60 FPS",
+          "set": {
+            "picture/frame_rate": "60"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upscaler",
+      "label": "Upscaler",
+      "help": "Automatic selects DLSS or FSR when available, otherwise the title's own path.",
+      "in": "main",
+      "group": "Picture",
+      "defaults": {
+        "picture/upscaler": "default"
+      },
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "picture/upscaler": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "picture/upscaler": "off"
+          }
+        },
+        {
+          "label": "NVIDIA DLSS",
+          "set": {
+            "picture/upscaler": "dlss"
+          }
+        },
+        {
+          "label": "AMD FSR",
+          "set": {
+            "picture/upscaler": "fsr"
+          }
+        },
+        {
+          "label": "DittoSR",
+          "set": {
+            "picture/upscaler": "dittosr"
+          }
+        }
+      ]
+    },
+    {
+      "id": "upscaler-mode",
+      "label": "Upscaler quality",
+      "help": "Only applies while an upscaler is enabled. Game default uses the layer's Performance mode.",
+      "in": "main",
+      "group": "Picture",
+      "defaults": {
+        "picture/upscaler_mode": "default"
+      },
+      "choices": [
+        {
+          "label": "Default (Performance)",
+          "set": {
+            "picture/upscaler_mode": "default"
+          }
+        },
+        {
+          "label": "Native (anti-aliasing)",
+          "set": {
+            "picture/upscaler_mode": "native"
+          }
+        },
+        {
+          "label": "Ultra Quality",
+          "set": {
+            "picture/upscaler_mode": "ultra quality"
+          }
+        },
+        {
+          "label": "Quality",
+          "set": {
+            "picture/upscaler_mode": "quality"
+          }
+        },
+        {
+          "label": "Balanced",
+          "set": {
+            "picture/upscaler_mode": "balanced"
+          }
+        },
+        {
+          "label": "Performance",
+          "set": {
+            "picture/upscaler_mode": "performance"
+          }
+        },
+        {
+          "label": "Ultra Performance",
+          "set": {
+            "picture/upscaler_mode": "ultra performance"
+          }
+        }
+      ]
+    },
+    {
+      "id": "texture-detail",
+      "label": "Texture detail",
+      "help": "Lower detail reduces streamed texture memory use on GPUs with limited VRAM.",
+      "in": "main",
+      "group": "Performance",
+      "advanced": true,
+      "defaults": {
+        "picture/texture_detail": "default"
+      },
+      "choices": [
+        {
+          "label": "Default (Full)",
+          "set": {
+            "picture/texture_detail": "default"
+          }
+        },
+        {
+          "label": "Full",
+          "set": {
+            "picture/texture_detail": "full"
+          }
+        },
+        {
+          "label": "One level down",
+          "set": {
+            "picture/texture_detail": "1 level down"
+          }
+        },
+        {
+          "label": "Two levels down",
+          "set": {
+            "picture/texture_detail": "2 levels down"
+          }
+        }
+      ]
+    },
+    {
+      "id": "frame-generator",
+      "label": "Frame-generation backend",
+      "help": "Automatic selects the available backend; manual choices require the matching runtime and GPU support.",
+      "in": "main",
+      "group": "Performance",
+      "advanced": true,
+      "defaults": {
+        "picture/frame_generator": "default"
+      },
+      "choices": [
+        {
+          "label": "Automatic",
+          "set": {
+            "picture/frame_generator": "default"
+          }
+        },
+        {
+          "label": "NVIDIA DLSS",
+          "set": {
+            "picture/frame_generator": "dlss"
+          }
+        },
+        {
+          "label": "AMD FSR",
+          "set": {
+            "picture/frame_generator": "fsr"
+          }
+        },
+        {
+          "label": "MVFG",
+          "set": {
+            "picture/frame_generator": "mvfg"
+          }
+        },
+        {
+          "label": "Ditto",
+          "set": {
+            "picture/frame_generator": "ditto"
+          }
+        }
+      ]
+    },
+    {
+      "id": "frame-generation",
+      "label": "Frame generation",
+      "help": "Requires an enabled upscaler and a compatible GPU/backend.",
+      "in": "main",
+      "group": "Performance",
+      "advanced": true,
+      "defaults": {
+        "picture/frame_generation": "default"
+      },
+      "choices": [
+        {
+          "label": "Default (Off)",
+          "set": {
+            "picture/frame_generation": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "picture/frame_generation": "off"
+          }
+        },
+        {
+          "label": "2×",
+          "set": {
+            "picture/frame_generation": "2x"
+          }
+        },
+        {
+          "label": "3×",
+          "set": {
+            "picture/frame_generation": "3x"
+          }
+        },
+        {
+          "label": "4×",
+          "set": {
+            "picture/frame_generation": "4x"
+          }
+        },
+        {
+          "label": "5×",
+          "set": {
+            "picture/frame_generation": "5x"
+          }
+        },
+        {
+          "label": "6×",
+          "set": {
+            "picture/frame_generation": "6x"
+          }
+        }
+      ]
+    },
+    {
+      "id": "reflex",
+      "label": "NVIDIA Reflex",
+      "help": "NVIDIA GPUs only. Game default uses the layer's default Reflex mode.",
+      "in": "main",
+      "group": "Performance",
+      "advanced": true,
+      "defaults": {
+        "picture/reflex": "default"
+      },
+      "choices": [
+        {
+          "label": "Default",
+          "set": {
+            "picture/reflex": "default"
+          }
+        },
+        {
+          "label": "Off",
+          "set": {
+            "picture/reflex": "off"
+          }
+        },
+        {
+          "label": "On",
+          "set": {
+            "picture/reflex": "on"
+          }
+        },
+        {
+          "label": "On + Boost",
+          "set": {
+            "picture/reflex": "boost"
+          }
+        }
+      ]
+    }
+  ],
+  "folders": {
+    "logs": [
+      {
+        "path": "{install}/logs"
+      },
+      {
+        "path": "{install}/bin/logs"
+      }
+    ],
+    "mods": [
+      {
+        "path": "{install}/mods"
+      }
+    ],
+    "saves": [
+      {
+        "path": "{data}/7952987A/saves"
+      }
+    ],
+    "cache": [
+      {
+        "path": "{data}/cache"
+      }
+    ]
+  },
+  "actions": [
+    {
+      "id": "open-saves",
+      "label": "Open Saves Folder",
+      "open": "saves"
+    },
+    {
+      "id": "open-mods",
+      "label": "Open Mods Folder",
+      "open": "mods"
+    },
+    {
+      "id": "open-logs",
+      "label": "Open Logs Folder",
+      "open": "logs"
+    },
+    {
+      "id": "clear-cache",
+      "label": "Clear Shader Cache",
+      "help": "Clears shader and pipeline caches. The next launch rebuilds them and may take longer.",
+      "clear": "cache"
+    }
+  ],
+  "saves": [
+    "{data}/7952987A/saves",
+    "{data}/7952987A/storage",
+    "{data}/7952987A/settings.ini",
+    "{data}/7952987A/controls.ini"
+  ]
+}

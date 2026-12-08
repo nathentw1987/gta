@@ -25,6 +25,12 @@ Version numbers are `MAJOR.MINOR.PATCH`: patch = fixes, minor = new features, ma
 
 The FULL zip is the whole package (`configure.cmd`, `series-x.cmd`, `series-s.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). **It is LarpCity's own complete package: no CNF base package or files from another fork are needed, and no game files are included** — you supply your own game folder.
 
+## RecompLauncher
+
+Include the repository-root [`recomplauncher.json`](../recomplauncher.json) at the root of every **FULL** release archive (Windows NVIDIA, Windows AMD, and Linux/Proton). The repository has no automated release-packaging workflow, so this is a manual step when preparing a FULL zip. The smaller UPDATE zip can remain executable-only.
+
+RecompLauncher stores the profile under its managed `{data}` directory (`{data}/7952987A`); shader and pipeline caches live separately in `{data}/cache`. When moving an existing standalone install to RecompLauncher, copy the existing `data/7952987A` profile into the new `{data}/7952987A` directory and copy any existing `controls.ini` there. Do not copy the cache; it is rebuilt automatically.
+
 ## Updating without recompiling shaders
 
 Extract a new FULL zip to a *new* folder, then copy `cache\`, `data\` and `game-dir.txt` from the old folder — or simply extract the **UPDATE** zip over your existing folder. Starting from an empty `cache\` forces a full shader recompile.
