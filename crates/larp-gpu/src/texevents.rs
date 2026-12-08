@@ -986,6 +986,10 @@ struct Arena {
     data: *mut u8,
     used: u64,
 }
+// SAFETY: the mapping is process memory written only by the holder of the cut (as `Queue`'s,
+// which holds one). An arena is only moved between threads (made on one, installed by another),
+// never shared: it is not `Sync`.
+unsafe impl Send for Arena {}
 
 #[derive(Default)]
 struct Queue {
@@ -1058,7 +1062,11 @@ impl Queue {
         let spare = if self.arena.as_ref().is_none_or(|a| a.used + len > ARENA) {
             match made {
                 Some(Made::Arena(a)) => self.arena.replace(a).map(Made::Arena),
-                _ => return Err(Want::Arena),
+                // `LARP_UPLOAD_AHEAD`: the one a thread of its own made meanwhile.
+                _ => match take_next() {
+                    Some(a) => self.arena.replace(a).map(Made::Arena),
+                    None => return Err(Want::Arena),
+                },
             }
         } else {
             made
@@ -1066,6 +1074,9 @@ impl Queue {
         let a = self.arena.as_mut().ok_or(Want::Arena)?;
         let at = a.used;
         a.used += len;
+        if a.used * 4 > ARENA * 3 {
+            make_next();
+        }
         // SAFETY: inside the arena's mapping (`ARENA` bytes).
         Ok(((a.buffer.clone(), at, unsafe { a.data.add(at as usize) }), spare))
     }
@@ -1094,15 +1105,49 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
+    // `LARP_UPLOAD_SINGLEFLIGHT`: one thread at a time makes an arena. The others block on
+    // `CREATE`, and when they have it they cut again (the arena made is installed before the
+    // thread that made it lets `CREATE` go): they make one only if there is still no room.
+    let mut want = want;
+    let mut create = None;
+    if crate::perf_flags::upload_singleflight() && matches!(want, Want::Arena) {
+        let guard = match CREATE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => CREATE.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        match q.cut(len, None) {
+            Ok((cut, _)) => return Some(then(q, cut)),
+            Err(w) => want = w,
+        }
+        drop(g);
+        create = Some(guard);
+    }
     let made = make_upload(want)?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
+        // Not wanted any more, but made. With `LARP_UPLOAD_SINGLEFLIGHT` or `LARP_UPLOAD_AHEAD` it goes
+        // in as the arena if the current one has no room (the next cut finds it); otherwise it is let
+        // go, as before these switches.
+        let keep = crate::perf_flags::upload_singleflight() || crate::perf_flags::upload_ahead();
+        let spare = match made {
+            Made::Arena(a) if keep && q.arena.as_ref().is_none_or(|c| c.used + PLACEMENT > ARENA) => q.arena.replace(a).map(Made::Arena),
+            other => Some(other),
+        };
         drop(g);
-        drop(made);
+        drop(create);
+        drop(spare);
         return None;
     }
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
+    // The arena is in the queue: those that waited for it may cut from it.
+    drop(create);
     let r = then(q, cut);
     drop(g);
     drop(spare);
@@ -1110,6 +1155,38 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
 }
 
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
+
+/// `LARP_UPLOAD_AHEAD`: the arena made ahead, for the cut that finds the current one full.
+static NEXT: Mutex<Option<Arena>> = Mutex::new(None);
+
+fn take_next() -> Option<Arena> {
+    NEXT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// `LARP_UPLOAD_AHEAD`: when the current arena is three quarters used, one is made on a thread of
+/// its own (once at a time, none if one is waiting already) and left in [`NEXT`].
+fn make_next() {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !crate::perf_flags::upload_ahead()
+        || NEXT.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+        || BUSY.swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("larp-upload-arena".into()).spawn(|| {
+        // Let go on every way out, an unwind included, so a failed make does not stop the next.
+        let _busy = crate::heaps::ResetOnDrop(&BUSY);
+        if let Some(Made::Arena(a)) = make_upload(Want::Arena) {
+            *NEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(a);
+        }
+    });
+    if spawned.is_err() {
+        BUSY.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// `LARP_UPLOAD_SINGLEFLIGHT`: held by the thread that makes an upload arena until it is in the queue.
+static CREATE: Mutex<()> = Mutex::new(());
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());

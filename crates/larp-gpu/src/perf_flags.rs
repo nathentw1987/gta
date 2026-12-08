@@ -67,6 +67,24 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_UPLOAD_SINGLEFLIGHT=1` (off by default): of the threads that find no upload arena with room
+/// (`texevents::upload_then`), one makes it and the others wait for it, not each their own (a
+/// burst of 12 to 14 heaps of 128 MiB, 1.6 s of `CreateHeap`, nearly all let go again).
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_UPLOAD_SINGLEFLIGHT"))
+}
+
+/// `LARP_UPLOAD_AHEAD=1` (off by default): the next upload arena of `texevents` is made on a thread
+/// of its own when the current one is three quarters used, and a heap of `crate::heaps` for upload
+/// memory is made ahead when no other has a 32 MiB piece free.
+#[inline]
+pub(crate) fn upload_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_UPLOAD_AHEAD"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
