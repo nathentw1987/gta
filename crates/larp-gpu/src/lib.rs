@@ -78,6 +78,9 @@ mod draw;
 mod perf_flags;
 pub mod dxgi;
 pub mod fence;
+/// Diagnostics-only fault injection (`LARP_FAULT`).
+#[cfg(feature = "diagnostics")]
+pub mod faults;
 pub mod frame;
 mod finals;
 pub mod cardzones;
