@@ -29,6 +29,16 @@ use super::{
     UP, VIEW, X, Y, KeyState,
 };
 
+#[cfg(windows)]
+mod pad_cursor;
+
+#[cfg(windows)]
+pub(super) fn on_controller_gesture() {
+    if controls_mode() == ControlsMode::Auto && mnk_enabled() {
+        pad_cursor::queue(raw_input_hwnd());
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlsMode {
     Auto,
@@ -2558,6 +2568,9 @@ pub fn handle_window_message(
     } else {
         false
     };
+    if pad_cursor::handle(hwnd, message, wparam, lparam) {
+        return true;
+    }
     if !mnk_enabled() {
         if owns_capture(target) {
             MAP_RELEASED.store(false, Ordering::Relaxed);
