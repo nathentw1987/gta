@@ -77,11 +77,26 @@ fn parse_direct_camera(value: Option<&str>) -> bool {
     }
 }
 
+/// Whether the direct camera is wanted for this `LARP_MOUSE_CAMERA` value:
+/// [`parse_direct_camera`], except that with the native mouse look asked for
+/// (`LARP_NATIVE_MOUSE_LOOK=1`, resolved by `crate::input_gates`) an unset
+/// value leaves the mouse to it; set explicitly, the value decides as before.
+fn direct_camera_wanted(value: Option<&str>, native_look: bool) -> bool {
+    let unset = value.is_none_or(|v| v.trim().is_empty());
+    parse_direct_camera(value) && !(unset && native_look)
+}
+
+/// Whether the direct camera would be on for this environment, given whether
+/// the native mouse look is asked for (`crate::input_gates` resolves the
+/// native switches with it).
+pub(crate) fn direct_camera_asked(native_look_asked: bool) -> bool {
+    mouse::mnk_enabled() && direct_camera_wanted(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref(), native_look_asked)
+}
+
 /// Direct 1:1 mouse camera is on by default when mouse and keyboard are active,
-/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated`.
-static WANTED: LazyLock<bool> = LazyLock::new(|| {
-    mouse::mnk_enabled() && parse_direct_camera(std::env::var("LARP_MOUSE_CAMERA").ok().as_deref())
-});
+/// unless opted out via `LARP_MOUSE_CAMERA=stick|0|off|false|emulated` (or left
+/// unset with `LARP_NATIVE_MOUSE_LOOK=1`, `crate::mouselook`).
+static WANTED: LazyLock<bool> = LazyLock::new(|| direct_camera_asked(crate::mouselook::requested()));
 /// Radians per count at `sensitivity = 1.0` (`LARP_MOUSE_CAMERA_SENS`).
 static CAMERA_SENS: LazyLock<f32> = LazyLock::new(|| {
     std::env::var("LARP_MOUSE_CAMERA_SENS")
@@ -374,7 +389,7 @@ pub unsafe fn install(base: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_direct_camera;
+    use super::{direct_camera_wanted, parse_direct_camera};
 
     #[test]
     fn direct_camera_defaults_on_with_stick_opt_out() {
@@ -389,5 +404,30 @@ mod tests {
         assert!(!parse_direct_camera(Some("off")));
         assert!(!parse_direct_camera(Some("false")));
         assert!(!parse_direct_camera(Some(" OFF ")));
+    }
+
+    #[test]
+    fn native_mouse_look_takes_the_mouse_only_when_the_camera_is_left_unset() {
+        // Without the native look: as before.
+        assert!(direct_camera_wanted(None, false));
+        assert!(direct_camera_wanted(Some("direct"), false));
+        assert!(!direct_camera_wanted(Some("stick"), false));
+        // With it: unset (or blank) yields; an explicit value still decides.
+        assert!(!direct_camera_wanted(None, true));
+        assert!(!direct_camera_wanted(Some(" "), true));
+        assert!(direct_camera_wanted(Some("direct"), true));
+        assert!(!direct_camera_wanted(Some("off"), true));
+    }
+
+    /// `direct_camera_wanted` without the native look is `parse_direct_camera`:
+    /// the direct camera's default and opt-outs are main's.
+    #[test]
+    fn without_the_native_look_the_direct_camera_is_unchanged() {
+        let values = [
+            "", " ", "direct", "1", "native", "stick", "0", "off", " OFF ", "emulated", "x",
+        ];
+        for v in std::iter::once(None).chain(values.into_iter().map(Some)) {
+            assert_eq!(direct_camera_wanted(v, false), parse_direct_camera(v), "{v:?}");
+        }
     }
 }

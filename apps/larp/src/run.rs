@@ -148,24 +148,42 @@ pub fn run(
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
     //   LARP_PROMPTS=xbox: keep stock Xbox prompts
+    //   LARP_PROMPT_ICONS=1: the pad icons keep the pad's pictures
+    //     (Xbox, or PlayStation when that style is picked) and the movie gets a key
+    //     cap / mouse picture for every KEY_* / MOUSE_* source; `prompticons`
+    //     has the title pick the action's key while the keyboard is in use.
     {
         let style = match prompts_asked(std::env::var_os("LARP_PROMPTS").as_deref()) {
             PromptsAsked::Auto => auto_prompt_style(),
             PromptsAsked::Xbox => None,
             PromptsAsked::Forced(style) => Some(style),
         };
+        let native_icons = larp_game::prompts::native_requested();
+        let style = match style {
+            Some(larp_game::prompts::Style::PlayStation) => Some(larp_game::prompts::Style::PlayStation),
+            _ if native_icons => Some(larp_game::prompts::Style::Stock),
+            other => other,
+        };
+        if native_icons {
+            larp_game::prompts::use_native_icons();
+        }
         if let Some(style) = style {
             let label = match style {
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
+                larp_game::prompts::Style::Stock => "pad pictures + native key icons",
             };
             
-            if style == larp_game::prompts::Style::KeyCaps
+            if (style == larp_game::prompts::Style::KeyCaps || native_icons)
                 && larp_hle::modules::gameinput::mouse::mnk_enabled()
             {
                 larp_game::prompts::use_bound_keys(
                     larp_hle::modules::gameinput::mouse::bound_keys(),
                 );
+                // A names Enter (its preferred key) with the native keyboard.
+                if larp_hle::input_gates::gates().kbm {
+                    larp_game::prompts::use_preferred_keys();
+                }
             }
             
             if let Some(b) = build {
@@ -260,6 +278,49 @@ pub fn run(
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };
+    // The mapper's mouse/cursor sources (`LARP_CURSOR_PROBE`, `LARP_MENU_CURSOR`;
+    // both off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menucursor::install(image.base()) };
+    // The input-context probe (`LARP_CONTEXT_PROBE=1`, log only; off by
+    // default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::contextprobe::install(image.base()) };
+    // The native mouse look (`LARP_NATIVE_MOUSE_LOOK=1`; off by default; build
+    // 1.0.2.1 only), before the menu mappings (which add its look mappings).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::mouselook::install(image.base()) };
+    // The menu cursor actions' mouse mappings and events (`LARP_MENU_MAPPINGS=1`;
+    // off by default; build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::menumappings::install(image.base()) };
+    // The engine's keyboard+mouse device attached to the input mapper
+    // (`LARP_NATIVE_KBM=1`; off by default; build 1.0.2.1 only), before the
+    // title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::nativekbm::install(image.base()) };
+    // The prompts on screen for the key table's routes by prompt (only when
+    // the table has one, with `LARP_NATIVE_KEYMAP=1`; build 1.0.2.1 only),
+    // before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptroute::install(image.base()) };
+    // The prompts show the key of their action with the keyboard in use
+    // (`LARP_PROMPT_ICONS`; off by default; build 1.0.2.1 only), after the
+    // native kbm, before the last input and the title run.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::prompticons::install(image.base()) };
+    // The text elements that drew input icons lay out again when the device
+    // in use changes (`LARP_PROMPT_RELAYOUT`, on with `LARP_PROMPT_ICONS`;
+    // build 1.0.2.1 only), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrelayout::install(image.base()) };
+    // The title's device in use follows the last device with real input
+    // again, starting on the keyboard without a host pad (with
+    // `LARP_NATIVE_KBM=1` unless `LARP_LAST_INPUT=0`; build 1.0.2.1 only),
+    // after the menu mappings and the native kbm (they compare 0x41c94d0's
+    // bytes), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::lastinput::install(image.base()) };
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
@@ -267,12 +328,22 @@ pub fn run(
     crate::hooks::speech(&hash, image.base());
     crate::hooks::video_planes(&hash, image.base());
     crate::heap_events::heap_events(&hash, image.base());
+    // The input icons' draw for the prompt relayout, detoured there only when
+    // no module above did (`crate::keymapscreen` hands its draws over): after
+    // every module that may detour `0x2a52d80`, before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::promptrelayout::install_icon_draws(image.base()) };
     // Direct 1:1 mouse camera (`LARP_MOUSE_CAMERA=direct`), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mousehook::install(image.base()) };
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The player's state for the key table's routes by state (only when the
+    // table has one, with `LARP_NATIVE_KEYMAP=1`), or its change log
+    // (`LARP_PLAYER_STATE_PROBE=1`); off by default; build 1.0.2.1 only.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::playerstate::install(&hash, image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -746,7 +817,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         style = match style {
             Some(larp_game::prompts::Style::KeyCaps) => "key caps",
             Some(larp_game::prompts::Style::PlayStation) => "PlayStation",
-            None => "Xbox",
+            Some(larp_game::prompts::Style::Stock) | None => "Xbox",
         },
         "prompts: LARP_PROMPTS=auto picked the button style"
     );

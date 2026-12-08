@@ -144,6 +144,19 @@ static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as 
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because a menu of the title or the `F10` menu
+/// opened (`crate::menucursor::free_reason`); taken back when it closes.
+static MENU_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The title's window and the thread that owns it (its messages come here).
+static WINDOW: AtomicUsize = AtomicUsize::new(0);
+static WINDOW_THREAD: AtomicU32 = AtomicU32::new(0);
+/// A [`WM_LARP_MOUSE_SYNC`] is posted and not handled yet.
+static SYNC_POSTED: AtomicBool = AtomicBool::new(false);
+/// Ours, posted to the title's window: let the mouse go or take it back as
+/// the menus say ([`request_sync`]); `set_capture` asked off the window's
+/// thread (`wparam` 1: capture). Past `larp_gpu`'s own (`0x804c`, `0x804d`).
+const WM_LARP_MOUSE_SYNC: u32 = 0x8000 + 0x5c;
+const WM_LARP_SET_CAPTURE: u32 = 0x8000 + 0x5d;
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -2418,6 +2431,63 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
+/// Asks the title's window's thread to let the mouse go or take it back as
+/// the menus now say (`crate::menucursor::watch_state`). Any thread: the
+/// cursor calls (`ShowCursor`'s count is the calling thread's, `SetCursor`,
+/// `ClipCursor`) are made on the window's thread, when it gets the message.
+pub(crate) fn request_sync() {
+    let hwnd = WINDOW.load(Ordering::Relaxed);
+    if hwnd == 0 || SYNC_POSTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    // SAFETY: a plain post to the title's window.
+    let posted = unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd as _, WM_LARP_MOUSE_SYNC, 0, 0)
+    };
+    if posted == 0 {
+        SYNC_POSTED.store(false, Ordering::Release);
+    }
+}
+
+/// On the window's thread: lets the mouse go while a menu wants it
+/// (`crate::menucursor::free_reason`), takes it back when the menu that let
+/// it go closes, and sets the Windows arrow again.
+#[cfg(windows)]
+fn sync_menu_capture(hwnd: windows_sys::Win32::Foundation::HWND) {
+    SYNC_POSTED.store(false, Ordering::Release);
+    let reason = crate::menucursor::free_reason();
+    let on_map = crate::mapmouse::is_map_active();
+    let was = CAPTURED.load(Ordering::Relaxed);
+    let mut changed = None;
+    if let Some(why) = reason {
+        if was && !on_map {
+            set_capture(hwnd, false);
+            MENU_RELEASED.store(true, Ordering::Relaxed);
+            changed = Some(("let go", why));
+        }
+    } else if MENU_RELEASED.swap(false, Ordering::Relaxed) {
+        // SAFETY: a plain query.
+        let focused = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() } == hwnd;
+        if !was && !on_map && focused && super::maps_keys() && set_capture(hwnd, true) {
+            changed = Some(("taken back", "the menu closed"));
+        }
+    }
+    crate::menucursor::refresh_arrow(hwnd);
+    if let Some((what, why)) = changed {
+        let (showing, count, cursor) = crate::menucursor::cursor_report();
+        tracing::info!(
+            what,
+            why,
+            captured = CAPTURED.load(Ordering::Relaxed),
+            cursor_showing = showing,
+            show_count = count,
+            cursor = format_args!("{cursor:#x}"),
+            frame = larp_gpu::frame::current(),
+            "mouse: {what} for a menu ({why})"
+        );
+    }
+}
+
 /// Acquires, transfers, or releases relative mouse capture for `hwnd`.
 ///
 /// Returns `true` when `capture` is `true` and `hwnd` holds active mouse capture
@@ -2427,6 +2497,27 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
 /// capture owner undisturbed).
 #[cfg(windows)]
 pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) -> bool {
+    let owner = WINDOW_THREAD.load(Ordering::Relaxed);
+    // SAFETY: plain thread query.
+    if crate::input_state::tracking()
+        && owner != 0
+        && owner != unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+    {
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::warn!(capture, "mouse: capture asked off the window's thread: posted to it");
+        }
+        // SAFETY: a plain post to the title's window.
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(
+                hwnd,
+                WM_LARP_SET_CAPTURE,
+                usize::from(capture),
+                0,
+            )
+        };
+        return false;
+    }
     let target = hwnd as usize;
     if capture {
         if target == 0 {
@@ -2550,6 +2641,31 @@ pub fn handle_window_message(
 ) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    if WINDOW.swap(hwnd as usize, Ordering::Relaxed) != hwnd as usize {
+        // SAFETY: plain thread query.
+        WINDOW_THREAD.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    }
+    match message {
+        WM_LARP_MOUSE_SYNC => {
+            sync_menu_capture(hwnd);
+            crate::menucursor::apply_pad_cursor();
+            return true;
+        }
+        WM_LARP_SET_CAPTURE => {
+            set_capture(hwnd, wparam != 0);
+            return true;
+        }
+        _ => {}
+    }
+
+    // The cursor's position, buttons and wheel for the title's mapper
+    // (`crate::input_state`, once a native input module keeps the mouse),
+    // and the Windows arrow while the mouse is let go (`crate::menucursor`).
+    crate::input_state::note_message(hwnd, message, wparam, lparam);
+    if crate::menucursor::on_message(message, lparam) {
+        return true;
+    }
+
     reconcile_thread_cursor();
 
     let target = hwnd as usize;
@@ -2620,10 +2736,17 @@ pub fn handle_window_message(
         && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
         && !menu_open
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
-        && set_capture(hwnd, true)
     {
-        MAP_RELEASED.store(false, Ordering::Relaxed);
-        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        // Back to a menu of the title (the map is opened from the pause
+        // menu): the mouse stays let go until that menu closes too.
+        if crate::menucursor::free_reason().is_some() {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+            MENU_RELEASED.store(true, Ordering::Relaxed);
+        } else if set_capture(hwnd, true) {
+            MAP_RELEASED.store(false, Ordering::Relaxed);
+            MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        }
     }
 
     match message {
@@ -2643,19 +2766,27 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KILLFOCUS => {
+            crate::nativekbm::focus_lost();
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                MENU_RELEASED.store(false, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
                 set_capture(hwnd, false);
             }
             false
         }
+        wm::WM_ACTIVATEAPP if wparam == 0 => {
+            crate::nativekbm::focus_lost();
+            false
+        }
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
+                crate::nativekbm::focus_lost();
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+                    MENU_RELEASED.store(false, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
                     set_capture(hwnd, false);
                 }
@@ -2688,8 +2819,11 @@ pub fn handle_window_message(
             if menu_open || REBIND_CAPTURING.load(Ordering::Relaxed) {
                 return false;
             }
+            // While the title reads the cursor (`LARP_MENU_CURSOR`) or has a
+            // menu with the cursor actions on (`LARP_MENU_MAPPINGS`), the click
+            // is theirs, not a "capture the mouse" click.
             if !owns_capture(target) {
-                if super::maps_keys() && set_capture(hwnd, true) {
+                if super::maps_keys() && !crate::menucursor::wants_clicks() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -2778,9 +2912,19 @@ pub fn handle_window_message(
         wm::WM_SYSKEYDOWN => {
             // On Windows, F10 delivers WM_SYSKEYDOWN rather than WM_KEYDOWN.
             // Release capture when opening the menu and mark it to re-capture on close.
-            if wparam == 0x79 /* VK_F10 */ && owns_capture(target) && !menu_open {
-                set_capture(hwnd, false);
-                MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+            if wparam == 0x79 /* VK_F10 */ {
+                let was_captured = owns_capture(target);
+                if was_captured && !menu_open {
+                    set_capture(hwnd, false);
+                    MENU_CAPTURE.store(MENU_CAP_F10_PENDING, Ordering::Relaxed);
+                }
+                if (lparam & (1 << 30)) == 0 && crate::input_state::tracking() {
+                    if was_captured {
+                        MENU_RELEASED.store(true, Ordering::Relaxed);
+                    }
+                    set_capture(hwnd, false);
+                    crate::menucursor::refresh_arrow(hwnd);
+                }
             }
             false
         }
@@ -2797,6 +2941,7 @@ pub fn handle_window_message(
             } else if !is_repeat
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
+                && upstream_hotkey_on(wparam, crate::keymap::pad_keys_off())
             {
                 if wparam == 0x74 /* VK_F5 */ {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
@@ -2848,6 +2993,8 @@ pub fn handle_window_message(
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
                     crate::mousehook::add_motion(dx, dy);
                 }
+                // `MOUSE_X/Y` of the native keyboard+mouse device (LARP_NATIVE_KBM_MOUSE=1; nothing otherwise).
+                crate::nativekbm::add_motion(dx, dy);
             }
             false
         }
@@ -3184,6 +3331,16 @@ fn apply_flight_overrides(
     }
 }
 
+/// Upstream's window hotkeys (F5 force on-foot, F6 capture, F8 auto-center,
+/// `[` / `]` sensitivity) that still act. With the keys reaching the title's
+/// mapper by action (`crate::keymap`) F6 (photo mode) and `[` / `]` (the
+/// sniper zoom) are the title's own keys in the key table, and F5 only steers
+/// the virtual pad's keyboard driving: those stay with the title, so no key
+/// does two things. F8 (the auto-center hook, no key of the table) stays.
+fn upstream_hotkey_on(vk: usize, native_keys: bool) -> bool {
+    !(native_keys && matches!(vk, 0x74 /* F5 */ | 0x75 /* F6 */ | 0xDB /* [ */ | 0xDD /* ] */))
+}
+
 /// Of a key axis and a mouse axis, the one pushed further.
 fn stronger(key: f32, mouse: f32) -> f32 {
     if mouse.abs() > key.abs() { mouse } else { key }
@@ -3230,6 +3387,14 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
+    // N5 (`crate::keymap`, `LARP_NATIVE_KEYMAP=1`): once the keys reach the
+    // title's mapper by action, the virtual pad presses nothing for the
+    // keyboard (no action twice); `LARP_LEGACY_PAD_KEYS=1` keeps the binds.
+    // The mouse buttons and the wheel stay here unless the engine's device
+    // sends them itself (`LARP_NATIVE_KBM_MOUSE=1`).
+    let native_keys = crate::keymap::pad_keys_off();
+    let native_mouse = native_keys && crate::input_state::delivers_mouse();
+    let pad_keys: &[KeyState] = if native_keys { &[] } else { keys };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -3238,7 +3403,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     LAST_MAP_POLL_US.store(super::now(), Ordering::Release);
     let wheel_open = crate::mousehook::refresh_radial_wheel_cache();
 
-    let mb = if captured {
+    let mb = if captured && !native_mouse {
         MOUSE_BUTTONS.load(Ordering::Relaxed)
     } else {
         0
@@ -3259,8 +3424,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::vehicle::Seat::None
     };
     let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
-    let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
+    // With the keys by action the pilot-seat flight keys (upstream #1458)
+    // stand down too: the title's own aircraft controls get those keys.
+    let flying = !native_keys && cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    // With the native mouse (the mapper gets MOUSE_X/Y) the virtual-pad mouse paths stay off.
+    let flight_mouse = flying && captured && !map_open && !native_mouse && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
     // under `LARP_MOUSE_CAMERA=direct`: temporarily pauses direct camera look and
@@ -3273,7 +3441,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && !key_held(keys, 0x09); // don't collide with Alt+Tab
     // Puzzle drag (`left_stick_drag` / `right_stick_drag`): while held the
     // mouse places that stick, and it stays where the mouse leaves it.
-    let drag_ok = captured && !map_open;
+    let drag_ok = captured && !map_open && !native_mouse;
     let left_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.left_drag_vks);
     let right_drag_held = drag_ok && any_bound_vk_held(keys, mb, &cfg.right_drag_vks);
     // The mouse is on a stick now, not the direct camera.
@@ -3285,12 +3453,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
     let mut buttons = if flying {
-        eval_flight_buttons(&cfg, keys, mb, direct_active)
+        eval_flight_buttons(&cfg, pad_keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        eval_buttons(&cfg, pad_keys, mb, driving, cinematic, direct_active)
     };
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel = if native_mouse { 0 } else { wheel };
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3302,15 +3471,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // is not itself bound to a mouse button and, in the pilot's seat, while no
     // flight binding (e.g. `flight_fire = Mouse1`) claims that key or button.
     let mut left_trigger =
-        trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
+        trigger_for_seat(pad_keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
-        trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+        trigger_for_seat(pad_keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
         apply_driving_overrides(
             &cfg,
-            keys,
+            pad_keys,
             mb,
             wheel_open,
             cinematic,
@@ -3379,6 +3548,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
     // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
     // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // With the native mouse look (LARP_NATIVE_MOUSE_LOOK=1, `mouselook`) the mouse goes to the
+    // title's mapper as MOUSE_X/Y (INPUT_LOOK_LR/UD), never to the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -3388,7 +3559,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
-    } else if !rs_mouse_held && crate::mousehook::camera_live() {
+    } else if (!rs_mouse_held && crate::mousehook::camera_live()) || crate::mouselook::active() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
         // On the map with `LARP_MAP_MOUSE=wheel` the mouse moves nothing.
@@ -3984,6 +4155,15 @@ mod tests {
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
         assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+    }
+
+    #[test]
+    fn native_keys_leave_the_titles_hotkeys_alone() {
+        for vk in [0x74, 0x75, 0xDB, 0xDD] {
+            assert!(super::upstream_hotkey_on(vk, false));
+            assert!(!super::upstream_hotkey_on(vk, true));
+        }
+        assert!(super::upstream_hotkey_on(0x77, true));
     }
 
     #[test]
