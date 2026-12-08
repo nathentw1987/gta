@@ -90,6 +90,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_FEATURE_ARCHITECTURE, D3D12_FEATURE_DATA_ARCHITECTURE,
+};
 
 /// The pager's page and a small page's slot.
 pub const PAGE: usize = 64 << 10;
@@ -187,6 +190,38 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     (process_budget.min(physical) / 3) & !0xFFFF
 }
 
+/// Resolve the automatic budget against the memory model of the adapter.
+///
+/// On UMA, the DXGI local-segment budget is backed by system RAM. The
+/// adapter's DedicatedVideoMemory is only its small preallocated reservation
+/// (often 128 MiB), not the memory the GPU can actually use. Use the WDDM
+/// process budget as the physical limit in that case.
+fn auto_stream_budget_for_adapter(
+    asked: u64,
+    process_budget: u64,
+    physical: u64,
+    uma: bool,
+) -> u64 {
+    let physical = if uma { process_budget } else { physical };
+    auto_stream_budget(asked, process_budget, physical)
+}
+
+/// Whether D3D12 reports the host adapter as unified-memory architecture.
+fn adapter_is_uma(host: &crate::host::Host) -> bool {
+    let mut architecture = D3D12_FEATURE_DATA_ARCHITECTURE::default();
+    // SAFETY: CheckFeatureSupport fills the correctly sized architecture
+    // structure for node zero on this live device.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_ARCHITECTURE,
+            (&mut architecture as *mut D3D12_FEATURE_DATA_ARCHITECTURE).cast(),
+            std::mem::size_of::<D3D12_FEATURE_DATA_ARCHITECTURE>() as u32,
+        )
+    }
+    .is_ok()
+        && architecture.UMA.0 != 0
+}
+
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
 /// [`lower_budget`] lowers it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
@@ -227,12 +262,24 @@ fn budget_from(from: u8) -> &'static str {
 /// refused where the use equals the budget). Only lower: one at or above
 /// the title's leaves the title's.
 fn lower_budget() {
-    let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
-    let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
+    let requested = ASKED.load(Relaxed) & !0xFFFF;
+    let host = crate::host::host();
+    let physical = host.map_or(0, |h| h.adapter_memory());
+    let uma = host.is_some_and(adapter_is_uma);
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_stream_budget(asked, process, physical);
+    let from = if requested != 0 {
+        BUDGET_ASKED
+    } else {
+        BUDGET_AUTO
+    };
+    let source = if requested != 0 {
+        "--stream-budget"
+    } else if uma {
+        "auto for this UMA adapter's WDDM local-memory budget"
+    } else {
+        "auto for this card's memory"
+    };
+    let asked = auto_stream_budget_for_adapter(requested, process, physical, uma);
     if asked == 0 {
         return;
     }
@@ -265,6 +312,9 @@ fn lower_budget() {
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
+        uma = uma,
+        dedicated_mb = physical >> 20,
+        process_budget_mb = process >> 20,
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
@@ -1283,6 +1333,46 @@ mod tests {
         assert_eq!(auto_stream_budget(0, 16 << 30, 16 << 30), 0);
         assert_eq!(auto_stream_budget(0, 0, 0), 0);
         assert_eq!(auto_stream_budget(0, 8 << 30, 0), 0);
+    }
+
+    #[test]
+    fn auto_stream_budget_uses_wddm_local_budget_for_uma() {
+        const MIB: u64 = 1 << 20;
+        let process = 6 << 30;
+        let dedicated = 128 * MIB;
+
+        // Before UMA handling, a 128 MiB preallocated reservation throttles
+        // a 6 GiB WDDM budget to about 42 MiB.
+        let before = auto_stream_budget(0, process, dedicated);
+        assert_eq!(before, (dedicated / 3) & !0xFFFF);
+
+        // UMA's local segment is system-backed, so use its live WDDM budget
+        // as the physical limit. Keep the budget policy centralized in the
+        // existing helper, including any later floors or caps.
+        let after = auto_stream_budget_for_adapter(0, process, dedicated, true);
+        assert_eq!(after, 2 << 30);
+        assert!(after > before);
+
+        // If WDDM cannot report a local-segment budget on UMA, do not mistake
+        // the tiny dedicated reservation for the adapter's usable capacity.
+        assert_eq!(auto_stream_budget_for_adapter(0, 0, dedicated, true), 0);
+
+        // Large UMA budgets keep the existing 10 GiB classification gate.
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, 12 << 30, dedicated, true),
+            0
+        );
+
+        // Discrete adapters and explicit launch overrides keep their old
+        // behavior.
+        assert_eq!(
+            auto_stream_budget_for_adapter(0, process, dedicated, false),
+            before
+        );
+        assert_eq!(
+            auto_stream_budget_for_adapter(1 << 30, process, dedicated, true),
+            1 << 30
+        );
     }
 
     fn refused(budget: u64, budget_bytes: u64, room: u64, room_bytes: u64) -> Refused {
