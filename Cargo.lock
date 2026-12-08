@@ -325,6 +325,7 @@ dependencies = [
  "larp-core",
  "larp-tracy",
  "tracing",
+ "zlib-rs",
 ]
 
 [[package]]
