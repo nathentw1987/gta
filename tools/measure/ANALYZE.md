@@ -29,3 +29,12 @@ column the duration is the sum of the frame gaps. Exit code and `status`:
 
 Usernames, absolute paths, hostnames, e-mails and IPs are stripped from the report; version fields and
 hashes are kept. Metrics are observations, not gates. Tests: `python -m unittest discover -s tools/measure/tests -v`.
+
+
+## Compare two measurement reports
+
+analyze.py writes one redacted report per run. Use compare.py to compare baseline and candidate reports and flag differences in game, save, host, or PresentMon identity:
+
+    python tools\measure\compare.py measure-out\before.report.json measure-out\after.report.json --threshold-percent 5
+
+The command writes after.report.compare.json and after.report.compare.md. Frame-time and hitch metrics are lower-is-better; FPS is higher-is-better. VRAM and working-set deltas are reported as resource observations and do not determine the performance verdict. Configuration differences are listed as warnings. A scene, game, save, host, or PresentMon identity mismatch makes the result inconclusive unless --allow-mismatch is explicitly supplied. Add --fail-on-regression to return exit code 3 when a comparable run regresses beyond the threshold.
