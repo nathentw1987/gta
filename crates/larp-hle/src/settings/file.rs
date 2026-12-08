@@ -86,6 +86,15 @@ impl File {
     /// at the end of the file. The replaced line's inline comment stays
     /// after the new value.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
+        self.set_in(key, value, section(page));
+    }
+
+    /// The same for one of the layer's own keys, which are in `[layer]`.
+    pub(super) fn set_layer(&mut self, key: &str, value: &str) {
+        self.set_in(key, value, "layer");
+    }
+
+    fn set_in(&mut self, key: &str, value: &str, section: &str) {
         let line = format!("{key} = {value}");
         if let Some(i) = self
             .lines
@@ -98,7 +107,7 @@ impl File {
             };
             return;
         }
-        let header = format!("[{}]", section(page));
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.

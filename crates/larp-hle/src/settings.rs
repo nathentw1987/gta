@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod folders;
 mod extra;
 mod file;
 mod look;
@@ -510,6 +511,12 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, String> {
     Ok(text.trim_start_matches('\u{FEFF}').to_owned())
 }
 
+/// The folder the title's compiled pipelines are kept in this run (the
+/// menu's Storage tab shows it).
+pub fn pipelines_in_use(dir: PathBuf) {
+    folders::in_use_is(dir);
+}
+
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let file = file::File::parse(text);
     let mut value = None;
@@ -611,6 +618,35 @@ mod layer_tests {
         assert_eq!(beside_a_code_page_comment.as_deref(), Some(r"D:\cache"));
         assert_eq!(a_code_page_path, None);
         assert_eq!(menu.as_deref(), Some("series-s"));
+    }
+
+    #[test]
+    fn a_layer_value_set_from_the_menu_replaces_its_line_or_makes_the_section() {
+        // The default file has the key under [layer]: its line is replaced.
+        let mut file = file::File::parse(&file::default_text());
+        file.set_layer("pipeline_cache_dir", r"D:\pso");
+        let text = file.text();
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"D:\pso"));
+        assert_eq!(text.matches("pipeline_cache_dir =").count(), 1);
+        assert!(text.contains("[picture]"), "the rest of the file stays");
+        file.set_layer("pipeline_cache_dir", "default");
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // The save data folder is the file's too, and starts as `default`.
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some("default"));
+        file.set_layer("saves_dir", r"E:\my saves");
+        assert_eq!(layer_value_in(&file.text(), "saves_dir").as_deref(), Some(r"E:\my saves"));
+        assert_eq!(layer_value_in(&file.text(), "pipeline_cache_dir").as_deref(), Some("default"));
+        // A file from before the key: it goes in a [layer] section of its own.
+        let mut old = file::File::parse("[picture]\nresolution = default\n");
+        old.set_layer("pipeline_cache_dir", r"E:\x y");
+        let text = old.text();
+        assert!(text.contains("[layer]\npipeline_cache_dir = E:\\x y"), "{text}");
+        assert_eq!(layer_value_in(&text, "pipeline_cache_dir").as_deref(), Some(r"E:\x y"));
+        // An existing [layer] section without the key gets it at its end.
+        let mut layer = file::File::parse("[layer]\n; note\n\n[picture]\nresolution = default\n");
+        layer.set_layer("pipeline_cache_dir", "default");
+        let text = layer.text();
+        assert!(text.find("pipeline_cache_dir").unwrap() < text.find("[picture]").unwrap(), "{text}");
     }
 
     #[test]
