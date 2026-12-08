@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-    DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
+    DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_R10G10B10A2_UNORM,
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_OUTPUT_DESC1, IDXGIFactory1, IDXGIOutput6, IDXGISwapChain3,
@@ -43,11 +43,15 @@ mod tests {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dxgi::Common::{
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
     };
     use windows::Win32::Graphics::Dxgi::DXGI_OUTPUT_DESC1;
     use windows::Win32::Graphics::Gdi::HMONITOR;
 
-    use super::{OutputCandidate, asked_on, is_primary_rect, luminance_from_desc, pick_output};
+    use super::{
+        OutputCandidate, asked_on, is_primary_rect, luminance_from_desc, pick_output,
+        swap_chain_color_space,
+    };
 
     #[test]
     fn hdr_is_asked_for_by_1_with_spaces_around_it() {
@@ -243,6 +247,26 @@ mod tests {
     }
 
     #[test]
+    fn swap_chain_color_space_follows_submitted_plane_encoding() {
+        assert_eq!(
+            swap_chain_color_space(true, DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, true)
+        );
+        assert_eq!(
+            swap_chain_color_space(true, DXGI_FORMAT_R10G10B10A2_UNORM, false),
+            (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false)
+        );
+        assert_eq!(
+            swap_chain_color_space(true, DXGI_FORMAT_R8G8B8A8_UNORM, true),
+            (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false)
+        );
+        assert_eq!(
+            swap_chain_color_space(false, DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709, false)
+        );
+    }
+
+    #[test]
     fn primary_rect_requires_origin_and_positive_extent() {
         assert!(is_primary_rect(0, 0, 2560, 1440));
         // Zero-initialized/empty rects must not count as the primary monitor.
@@ -382,19 +406,6 @@ fn output_desc_for_monitor(target_monitor: Option<usize>) -> Option<DXGI_OUTPUT_
     pick_output(&candidates, target_monitor).map(|idx| descs[idx])
 }
 
-fn output_desc_for_swap_chain(
-    swap_chain: &IDXGISwapChain3,
-    hwnd: HWND,
-) -> Option<DXGI_OUTPUT_DESC1> {
-    // SAFETY: `GetContainingOutput` and `GetDesc1` are standard DXGI COM calls on a
-    // live swap chain; falls back to `HMONITOR` enumeration if occluded or unsupported.
-    let containing = unsafe { swap_chain.GetContainingOutput() }
-        .ok()
-        .and_then(|output| output.cast::<IDXGIOutput6>().ok())
-        .and_then(|o6| unsafe { o6.GetDesc1() }.ok());
-    containing.or_else(|| output_desc_for_monitor(presentation_monitor(Some(hwnd))))
-}
-
 fn hdr_max_nits_override() -> Option<f32> {
     static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
     *OVERRIDE.get_or_init(|| {
@@ -486,25 +497,46 @@ pub fn display_info() -> Option<[f32; 3]> {
     display_info_from_desc(output_desc_for_monitor(target))
 }
 
-/// Configures the swap chain color space for HDR10 when `LARP_HDR=1` is active,
-/// the swap chain presents on an HDR10 display, and the back buffer is 10-bit
-/// (`DXGI_FORMAT_R10G10B10A2_UNORM`).
-pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, hwnd: HWND, format: DXGI_FORMAT) {
-    let want_hdr = hdr_enabled()
-        && format == DXGI_FORMAT_R10G10B10A2_UNORM
-        && display_info_from_desc(output_desc_for_swap_chain(swap_chain, hwnd)).is_some();
+fn swap_chain_color_space(
+    hdr_enabled: bool,
+    format: DXGI_FORMAT,
+    plane_hdr10: bool,
+) -> (DXGI_COLOR_SPACE_TYPE, bool) {
+    let want_hdr = hdr_enabled && format == DXGI_FORMAT_R10G10B10A2_UNORM && plane_hdr10;
     let cs = if want_hdr {
         DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
     } else {
         DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
     };
+    (cs, want_hdr)
+}
+
+/// Configures the swap chain color space to match the encoding the title is
+/// submitting (`plane_hdr10`, from the base plane's HDR10 color-space tag)
+/// when `LARP_HDR=1` is active and the back buffer is 10-bit
+/// (`DXGI_FORMAT_R10G10B10A2_UNORM`).
+///
+/// Following the submitted plane's encoding rather than re-querying the
+/// current monitor keeps the swap chain in HDR10 (`G2084_P2020`) if the title
+/// enabled HDR on an HDR display and later presents or resizes on an SDR
+/// display while still submitting PQ frames (letting DWM tone-map instead of
+/// mislabeling PQ pixels as SDR), and likewise avoids labeling SDR 10-bit
+/// frames as PQ if moved onto an HDR display.
+pub(crate) fn apply_swap_chain(
+    swap_chain: &IDXGISwapChain3,
+    format: DXGI_FORMAT,
+    plane_hdr10: bool,
+) {
+    let (cs, want_hdr) = swap_chain_color_space(hdr_enabled(), format, plane_hdr10);
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
-    HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    let was_active = HDR_ACTIVE.swap(want_hdr && ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
             tracing::info!("swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active");
         } else {
             tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
         }
+    } else if was_active {
+        tracing::info!("swap chain: SDR (DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) active");
     }
 }

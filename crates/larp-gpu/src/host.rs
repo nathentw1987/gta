@@ -14538,6 +14538,7 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    hdr10: bool,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -16962,6 +16963,7 @@ impl Host {
         shown: &crate::resource::HostTexture,
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
+        hdr10: bool,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
@@ -17034,7 +17036,7 @@ impl Host {
             *presenter = None;
         }
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, hdr10) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
@@ -17060,7 +17062,8 @@ impl Host {
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
                     );
-                    crate::hdr::apply_swap_chain(&p.swap_chain, p.hwnd, format);
+                    crate::hdr::apply_swap_chain(&p.swap_chain, format, hdr10);
+                    p.hdr10 = hdr10;
                     tracing::info!(
                         width,
                         height,
@@ -17075,6 +17078,12 @@ impl Host {
                     return None;
                 }
             }
+        } else if p.hdr10 != hdr10 {
+            settle_now(WHY_SYNC);
+            crate::dlssfg::before_resize();
+            crate::slfg::resizing();
+            crate::hdr::apply_swap_chain(&p.swap_chain, format, hdr10);
+            p.hdr10 = hdr10;
         }
         // Frame generation shows the frame itself, behind the frames it
         // generates before it, unless the frame is read back at once.
@@ -17228,6 +17237,7 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        hdr10: bool,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -17329,7 +17339,7 @@ impl Host {
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?
                     .cast::<IDXGISwapChain3>()?,
             };
-            crate::hdr::apply_swap_chain(&swap_chain, hwnd, format);
+            crate::hdr::apply_swap_chain(&swap_chain, format, hdr10);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -17381,6 +17391,7 @@ impl Host {
                 width,
                 height,
                 format,
+                hdr10,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
