@@ -1719,8 +1719,73 @@ struct Picks {
 /// they cover is from the lowest beginning to the highest end.
 struct Span {
     shadow: std::sync::Arc<crate::shadow::Shadow>,
+    /// The addresses the slots' views begin at and end at, with counts, and
+    /// the ends kept beside them.
+    ends: Ends,
+}
+
+/// The ends of a span: its views' lowest begin and highest end, kept beside
+/// the counted addresses so a pass need not walk the maps. GPU-free, so its
+/// lifecycle is unit-tested.
+struct Ends {
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+    lowest: u64,
+    highest: u64,
+    /// `lowest`/`highest` must be worked out of the maps again: an end they
+    /// name was removed.
+    dirty: bool,
+}
+
+impl Default for Ends {
+    fn default() -> Self {
+        Self { from: Default::default(), to: Default::default(), lowest: u64::MAX, highest: 0, dirty: false }
+    }
+}
+
+impl Ends {
+    fn add(&mut self, from: u64, to: u64) {
+        *self.from.entry(from).or_default() += 1;
+        *self.to.entry(to).or_default() += 1;
+        self.lowest = self.lowest.min(from);
+        self.highest = self.highest.max(to);
+    }
+
+    /// One view of the span is gone; false once none is left.
+    fn remove(&mut self, from: u64, to: u64) -> bool {
+        let mut lost_low = false;
+        let mut lost_high = false;
+        if let Some(n) = self.from.get_mut(&from) {
+            *n -= 1;
+            if *n == 0 {
+                self.from.remove(&from);
+                lost_low = true;
+            }
+        }
+        if let Some(n) = self.to.get_mut(&to) {
+            *n -= 1;
+            if *n == 0 {
+                self.to.remove(&to);
+                lost_high = true;
+            }
+        }
+        if (lost_low && from == self.lowest) || (lost_high && to == self.highest) {
+            self.dirty = true;
+        }
+        !self.from.is_empty()
+    }
+
+    /// The span's ends, worked out again if a removal touched them.
+    fn span(&mut self) -> Option<(u64, u64)> {
+        if self.dirty {
+            let low = *self.from.keys().next()?;
+            let high = *self.to.keys().next_back()?;
+            self.lowest = low;
+            self.highest = high;
+            self.dirty = false;
+        }
+        Some((self.lowest, self.highest))
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1759,15 +1824,7 @@ impl Picks {
         if let Some((shadow, from, to)) = &was.copy {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
             if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
-                if span.from.is_empty() {
+                if !span.ends.remove(*from, *to) {
                     self.spans.remove(&key);
                 }
                 self.views -= 1;
@@ -1789,11 +1846,9 @@ impl Picks {
         if let Some((shadow, from, to)) = &picked.copy {
             let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
                 shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
+                ends: Ends::default(),
             });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            span.ends.add(*from, *to);
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
@@ -3977,11 +4032,13 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        let mut spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
+            Vec::with_capacity(picks.spans.len());
+        for span in picks.spans.values_mut() {
+            if let Some((low, high)) = span.ends.span() {
+                spans.push((span.shadow.clone(), low, high));
+            }
+        }
         drop(kept);
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
@@ -7859,6 +7916,68 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two views naming the same begin and end: removing one leaves both
+    /// cached ends where they were; removing the last takes the span away.
+    #[test]
+    fn span_ends_survive_removals_in_order() {
+        let mut ends = Ends::default();
+        ends.add(100, 200);
+        ends.add(100, 200);
+        assert_eq!(ends.span(), Some((100, 200)));
+        assert!(ends.remove(100, 200), "one view is left");
+        assert!(!ends.dirty);
+        assert_eq!(ends.span(), Some((100, 200)), "both ends are still named");
+        assert!(!ends.remove(100, 200), "no view is left");
+        assert_eq!(ends.span(), None);
+    }
+
+    /// The removal of a view at an end moves that end to the next one, and
+    /// the cached end is worked out again rather than kept stale.
+    #[test]
+    fn span_ends_move_when_the_end_goes() {
+        let mut ends = Ends::default();
+        ends.add(100, 150);
+        ends.add(300, 400);
+        assert_eq!(ends.span(), Some((100, 400)));
+        assert!(ends.remove(100, 150));
+        assert!(ends.dirty);
+        assert_eq!(ends.span(), Some((300, 400)));
+        assert!(!ends.dirty);
+        ends.add(200, 250);
+        assert_eq!(ends.span(), Some((200, 400)));
+        assert!(ends.remove(300, 400));
+        assert_eq!(ends.span(), Some((200, 250)));
+    }
+
+    /// A view inside the span leaves both ends alone (and does not mark the
+    /// cache dirty, so a pass pays nothing for it).
+    #[test]
+    fn span_ends_ignore_interior_removal() {
+        let mut ends = Ends::default();
+        ends.add(100, 150);
+        ends.add(200, 250);
+        ends.add(300, 400);
+        assert_eq!(ends.span(), Some((100, 400)));
+        assert!(ends.remove(200, 250));
+        assert!(!ends.dirty);
+        assert_eq!(ends.span(), Some((100, 400)));
+    }
+
+    /// An insert made while the cache is dirty is not lost when the next
+    /// look works the ends out again.
+    #[test]
+    fn span_ends_recompute_after_an_insert_while_dirty() {
+        let mut ends = Ends::default();
+        ends.add(100, 150);
+        ends.add(300, 400);
+        assert!(ends.remove(100, 150));
+        assert!(ends.dirty);
+        ends.add(50, 700);
+        assert_eq!(ends.span(), Some((50, 700)));
+        assert!(!ends.dirty);
+        assert_eq!(ends.span(), Some((50, 700)), "and it stays put");
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
