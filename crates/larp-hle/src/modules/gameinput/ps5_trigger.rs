@@ -212,6 +212,7 @@ pub(super) fn encode(effect: Trigger) -> [u8; 11] {
             end_strength,
         } => {
             let (start, end) = (start.min(8), end.clamp(start.min(8) + 1, 9));
+            let (start_strength, end_strength) = (start_strength.min(8), end_strength.min(8));
             let slope =
                 (f32::from(end_strength) - f32::from(start_strength)) / f32::from(end - start);
             let mut s = [0u8; 10];
@@ -333,6 +334,20 @@ mod tests {
         });
         assert_eq!(u16::from_le_bytes([s[1], s[2]]), 0x3ff);
         assert_eq!(s[3] & 7, 0);
+    }
+
+    #[test]
+    fn slope_clamps_end_strength_before_interpolating() {
+        let slope = encode(Trigger::Slope {
+            start: 2,
+            end: 8,
+            start_strength: 2,
+            end_strength: 20,
+        });
+        assert_eq!(
+            slope,
+            encode(Trigger::MultiFeedback([0, 0, 2, 3, 4, 5, 6, 7, 8, 8]))
+        );
     }
 
     #[test]
