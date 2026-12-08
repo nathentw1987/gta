@@ -315,10 +315,12 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // A user close (close button, Alt+F4, window or taskbar menu); a
-    // console title never sees one, nor a WM_CLOSE from it.
-    if message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
-        end_title("window closed", Box::new(|| {}));
+    // Both direct `WM_CLOSE` (`Process.CloseMainWindow`, `taskkill` without
+    // `/F`) and system close commands can arrive for any hooked window. Only
+    // a close addressed to the title's presentation window ends the title.
+    let close_target = is_close_request(message, wparam) && larp_gpu::is_title_window(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
+        end_title(why, Box::new(|| {}));
         return 0;
     }
     // Alt or F10 puts a window into menu mode: the system runs a modal menu
@@ -348,6 +350,10 @@ extern "system" fn window_proc(
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
+            // Retire the presentation window if this is it (a compare-exchange
+            // inside `window_destroyed`, so a newer replacement is untouched),
+            // then drop this window's saved original procedure below.
+            larp_gpu::window_destroyed(hwnd);
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
@@ -364,6 +370,24 @@ extern "system" fn window_proc(
             }
             None => wm::DefWindowProcW(hwnd, message, wparam, lparam),
         }
+    }
+}
+
+/// Whether `message` is a direct close or a masked system close command.
+fn is_close_request(message: u32, wparam: WPARAM) -> bool {
+    message == wm::WM_CLOSE
+        || (message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize)
+}
+
+/// How a close asked of the window is logged, if `message` is one and `close_target`
+/// says it was sent to the title's window: a user close (`WM_SYSCOMMAND`/`SC_CLOSE`)
+/// or a `WM_CLOSE` sent by another program (`Process.CloseMainWindow`, `taskkill`
+/// without `/F`). Helper/child windows are ignored.
+fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'static str> {
+    match message {
+        wm::WM_SYSCOMMAND if close_target && wparam & 0xFFF0 == wm::SC_CLOSE as usize => Some("window closed"),
+        wm::WM_CLOSE if close_target => Some("window closed (WM_CLOSE)"),
+        _ => None,
     }
 }
 
@@ -594,5 +618,87 @@ mod wndproc_tests {
 
         // SAFETY: unregistering our test class after its window is destroyed.
         unsafe { wm::UnregisterClassA(class_name.as_ptr().cast(), instance) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::core::w;
+
+    #[test]
+    fn direct_and_system_close_requests_are_recognized_and_target_filtered() {
+        assert!(is_close_request(wm::WM_CLOSE, 0));
+        assert!(is_close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize | 1));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize));
+        assert!(!is_close_request(wm::WM_SYSCOMMAND, wm::SC_KEYMENU as usize));
+        assert!(!is_close_request(wm::WM_NCDESTROY, wm::SC_CLOSE as usize));
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, true),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_SYSCOMMAND, (wm::SC_CLOSE as usize) | 0x4, true),
+            Some("window closed")
+        );
+        assert_eq!(
+            close_request(wm::WM_CLOSE, 0, true),
+            Some("window closed (WM_CLOSE)")
+        );
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_CLOSE as usize, false), None);
+        assert_eq!(close_request(wm::WM_CLOSE, 0, false), None);
+        assert_eq!(close_request(wm::WM_SYSCOMMAND, wm::SC_MINIMIZE as usize, true), None);
+    }
+
+    struct Window(HWND);
+
+    impl Window {
+        fn new(parent: HWND, style: u32) -> Self {
+            // SAFETY: a predefined STATIC class and NUL-terminated names; `parent`
+            // is null or a live window; no creation data is used.
+            let hwnd = unsafe {
+                wm::CreateWindowExW(
+                    0,
+                    w!("STATIC"),
+                    w!("larp lifecycle test"),
+                    style,
+                    0,
+                    0,
+                    1,
+                    1,
+                    parent,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                )
+            };
+            assert!(!hwnd.is_null());
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for Window {
+        fn drop(&mut self) {
+            // SAFETY: destroy this test's own window once, after its children drop first.
+            let _ = unsafe { wm::DestroyWindow(self.0) };
+        }
+    }
+
+    #[test]
+    fn wm_close_prefers_recorded_presentation_window() {
+        let owner = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED);
+        let presentation = Window::new(owner.0, wm::WS_POPUP); // owned top-level, not a child
+        let helper = Window::new(owner.0, wm::WS_POPUP); // owned top-level helper
+        let secondary = Window::new(std::ptr::null_mut(), wm::WS_OVERLAPPED); // unowned top-level helper
+        let child = Window::new(owner.0, wm::WS_CHILD);
+
+        // SAFETY: all windows are live; `GetParent` and `GetAncestor` only read User32 ancestry.
+        assert!(unsafe { wm::GetParent(presentation.0) } == owner.0);
+        assert!(unsafe { wm::GetAncestor(owner.0, wm::GA_ROOT) == owner.0 });
+        assert!(unsafe { wm::GetAncestor(presentation.0, wm::GA_ROOT) == presentation.0 });
+        assert!(unsafe { wm::GetAncestor(helper.0, wm::GA_ROOT) == helper.0 });
+        assert!(unsafe { wm::GetAncestor(secondary.0, wm::GA_ROOT) == secondary.0 });
+        assert!(unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == owner.0 });
+        assert!(!unsafe { wm::GetAncestor(child.0, wm::GA_ROOT) == child.0 });
     }
 }
