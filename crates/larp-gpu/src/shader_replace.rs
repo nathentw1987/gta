@@ -166,6 +166,9 @@ struct File {
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
+    /// Build without ray queries (`no-ray-queries/`, the shadow-ray programs), taken in place of
+    /// this one on a host below ray-tracing tier 1.1 ([`for_queries`]).
+    no_rq: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -217,7 +220,14 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "no-ray-queries",
+        "no-ray-queries/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -273,7 +283,7 @@ fn pick_heap_variant(file: &File) -> Option<&File> {
 
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
-    entry(hash, stage).and_then(pick_heap_variant)
+    entry(hash, stage).map(|f| for_queries(f, crate::rt::host_queries())).and_then(pick_heap_variant)
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -562,6 +572,29 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        let no_rq = dir.join("no-ray-queries");
+        if let Some(mut v) = load_variant(&no_rq.join(&fname), file, "no-ray-query", refused) {
+            v.wide = load_variant(&no_rq.join("heap-2097152").join(&fname), file, "no-ray-query wide", refused)
+                .map(|w| Box::new(without_queries(w)));
+            file.no_rq = Some(Box::new(without_queries(v)));
+        }
+    }
+}
+
+/// A build without ray queries traces no structure: none of the file's structure views is
+/// declared for it, nor heap structures.
+fn without_queries(mut v: File) -> File {
+    v.views.clear();
+    v.heap = false;
+    v
+}
+
+/// `base`, or its build without ray queries when the host has none (`queries`:
+/// `crate::rt::host_queries`) and the folder has it.
+fn for_queries(base: &File, queries: bool) -> &File {
+    match &base.no_rq {
+        Some(v) if !queries => v,
+        _ => base,
     }
 }
 
@@ -775,6 +808,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         interface: None,
         wide: None,
         od: None,
+        no_rq: None,
     };
     Ok(((hash, stage), file))
 }
@@ -990,7 +1024,7 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    let base = for_queries(entry(hash, stage)?, crate::rt::host_queries());
     let o3_variant = pick_heap_variant(base);
     let od_variant = base.od.as_deref().and_then(pick_heap_variant);
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();
@@ -1042,6 +1076,9 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
+    if left_out_without_queries(hash, stage, file) {
+        return None;
+    }
     let with = match with_views(host, &file.views) {
         Ok(with) => with,
         Err(why) => {
@@ -1115,6 +1152,41 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     Some(&file.path)
 }
 
+/// Whether a replacement's container says it needs ray-tracing tier 1.1 (its `SFI0` flag
+/// `D3D_SHADER_REQUIRES_RAYTRACING_TIER_1_1`, bit 20: it traces with ray queries); false for
+/// a container that does not parse or has no `SFI0`.
+fn needs_rt_1_1(bytes: &[u8]) -> bool {
+    const RAYTRACING_TIER_1_1: u64 = 1 << 20;
+    let Ok(c) = larp_shader::dxbc::Container::parse(bytes) else {
+        return false;
+    };
+    c.part(larp_shader::dxbc::FourCC::SFI0)
+        .and_then(|p| p.data.get(..8))
+        .is_some_and(|d| u64::from_le_bytes(d.try_into().expect("8 bytes")) & RAYTRACING_TIER_1_1 != 0)
+}
+
+/// Whether `file` is left out on this host: it traces with ray queries and the host device has
+/// none (below tier 1.1, `crate::rt::host_queries`), where its pipeline would be refused and its
+/// dispatches dropped; the translation, with its walks, is used instead. Said once a program.
+fn left_out_without_queries(hash: &str, stage: &str, file: &File) -> bool {
+    if crate::rt::host_queries() || !needs_rt_1_1(&file.bytes) {
+        return false;
+    }
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|h| h == hash) {
+        said.push(hash.to_owned());
+        tracing::info!(
+            hash,
+            stage,
+            file = %file.path.display(),
+            "shader replacement left out: it traces with ray queries, which the host device has not (below ray-tracing \
+             tier 1.1); the translation is used"
+        );
+    }
+    true
+}
+
 /// Program `hash` of `stage` does not translate: said if the folder has a
 /// replacement for it, which then is not used.
 pub fn untranslated(hash: &str, stage: &str) {
@@ -1153,6 +1225,9 @@ pub fn untranslated(hash: &str, stage: &str) {
 pub fn without_translation(hash: &str, stage: &str, native: &NativeProgram) -> Option<HostShader> {
     let file = file(hash, stage)?;
     let f = file.interface.as_ref()?;
+    if left_out_without_queries(hash, stage, file) {
+        return None;
+    }
     let refuse = |why: String| {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(hash, stage, file = %file.path.display(), "shader replacement refused: {why}");
@@ -1466,5 +1541,78 @@ mod env_tests {
         assert_eq!(named_folder(OsStr::new(r"D:\larp\shader-replace")), Some(PathBuf::from(r"D:\larp\shader-replace")));
         // Only spaces: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
+    }
+}
+
+#[cfg(test)]
+mod ray_query_tests {
+    use super::{File, View, for_queries, needs_rt_1_1, without_queries};
+    use std::path::PathBuf;
+
+    fn file(name: &str, views: Vec<View>, heap: bool) -> File {
+        File {
+            path: PathBuf::from(name),
+            bytes: Vec::new(),
+            digest_set: false,
+            bindings: Vec::new(),
+            views,
+            heap,
+            interface: None,
+            wide: None,
+            od: None,
+            no_rq: None,
+        }
+    }
+
+    fn view() -> View {
+        View { k: 0, slot: 1, dword: 32, positions: false }
+    }
+
+    #[test]
+    fn a_no_ray_query_variant_has_no_structure_views() {
+        let v = without_queries(file("variant", vec![view()], true));
+        assert!(v.views.is_empty());
+        assert!(!v.heap);
+    }
+
+    #[test]
+    fn the_no_ray_query_variant_is_taken_only_without_queries() {
+        let mut base = file("base", vec![view()], false);
+        assert_eq!(for_queries(&base, false).path, PathBuf::from("base"));
+        base.no_rq = Some(Box::new(without_queries(file("variant", vec![view()], false))));
+        assert_eq!(for_queries(&base, true).path, PathBuf::from("base"));
+        assert_eq!(for_queries(&base, false).path, PathBuf::from("variant"));
+    }
+
+    /// A container of one `SFI0` part holding `flags`.
+    fn container(fourcc: &[u8; 4], flags: u64) -> Vec<u8> {
+        let mut c = Vec::new();
+        c.extend_from_slice(b"DXBC");
+        c.extend_from_slice(&[0; 16]);
+        c.extend_from_slice(&1u16.to_le_bytes());
+        c.extend_from_slice(&0u16.to_le_bytes());
+        let total = 0x20 + 4 + 8 + 8;
+        c.extend_from_slice(&(total as u32).to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&0x24u32.to_le_bytes());
+        c.extend_from_slice(fourcc);
+        c.extend_from_slice(&8u32.to_le_bytes());
+        c.extend_from_slice(&flags.to_le_bytes());
+        assert_eq!(c.len(), total);
+        c
+    }
+
+    #[test]
+    fn needs_rt_1_1_reads_bit_20_of_sfi0() {
+        assert!(needs_rt_1_1(&container(b"SFI0", 1 << 20)));
+        assert!(needs_rt_1_1(&container(b"SFI0", (1 << 20) | (1 << 14))));
+        assert!(!needs_rt_1_1(&container(b"SFI0", 1 << 14)));
+    }
+
+    #[test]
+    fn needs_rt_1_1_is_false_for_a_container_without_sfi0() {
+        assert!(!needs_rt_1_1(&container(b"STAT", 1 << 20)));
+        assert!(!needs_rt_1_1(&container(b"SFI0", 1 << 20)[..10]));
+        assert!(!needs_rt_1_1(b"not a container"));
     }
 }

@@ -4258,6 +4258,75 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on()
+            && self.ambient(list, p, role)
+        {
+            self.set_again(list);
+        }
+    }
+
+    /// The stand-in for the indirect light after a dispatch of `p`
+    /// (`crate::ambient`): the image the program wrote and, for the
+    /// resolve, the scene's depth it read, found in its tables at the
+    /// places Victory found them, else by format and size. Whether it
+    /// recorded anything.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{DEPTH, LIGHT, LIGHT_FORMAT, RADIANCE, RADIANCE_FORMAT, Role};
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let roots = self.roots_ref(true);
+        let entry = |(slot, offset): (u8, u32)| -> Option<(ID3D12Resource, D3D12_RESOURCE_DESC)> {
+            let Some(&Root::Table(table)) = roots.get(usize::from(slot)) else {
+                return None;
+            };
+            // A view of a texture the title placed in its memory names the
+            // host texture placed_texture gives.
+            let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let host = crate::resource::host_resource(resource as This)?.clone();
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1).then_some((host, desc))
+        };
+        let find = |kind: ResourceType, at: (u8, u32), fits: &dyn Fn(&D3D12_RESOURCE_DESC) -> bool| {
+            let used = |u: &&UsedResource| u.kind == kind && u.root == RootType::Table;
+            let usual = t.used.iter().filter(used).any(|u| (u.slot, u.table_offset_dwords) == at);
+            usual
+                .then(|| entry(at))
+                .flatten()
+                .filter(|(_, d)| fits(d))
+                .or_else(|| {
+                    t.used.iter().filter(used).filter_map(|u| entry((u.slot, u.table_offset_dwords))).find(|(_, d)| fits(d))
+                })
+        };
+        let (at, format) = match role {
+            Role::Resolve => (LIGHT, LIGHT_FORMAT),
+            Role::Radiance => (RADIANCE, RADIANCE_FORMAT),
+        };
+        let Some((image, of)) = find(ResourceType::Uav, at, &|d| d.Format == format) else {
+            once!(?role, program = %p.name, "no stand-in for the indirect light: no image of its format in the program's tables");
+            return false;
+        };
+        let depth = match role {
+            Role::Radiance => None,
+            Role::Resolve => {
+                let fits = |d: &D3D12_RESOURCE_DESC| {
+                    crate::ambient::depth_read(d.Format).is_some() && (d.Width, d.Height) == (of.Width, of.Height)
+                };
+                let Some((depth, _)) = find(ResourceType::Srv, DEPTH, &fits) else {
+                    once!(?role, program = %p.name, "no stand-in for the indirect light: no depth of the light's size in the program's tables");
+                    return false;
+                };
+                Some(depth)
+            }
+        };
+        crate::ambient::after(list, role, &image, depth.as_ref())
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of

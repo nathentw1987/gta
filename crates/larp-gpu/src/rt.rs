@@ -215,6 +215,26 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether the host device runs ray queries: false only once a host device is made and its
+/// tier is read below 1.1 (where [`ready`] is never made); true before there is a device and
+/// when its tier can't be read, so that what asks keeps its behaviour on capable cards.
+pub(crate) fn host_queries() -> bool {
+    static QUERIES: OnceLock<bool> = OnceLock::new();
+    if let Some(&q) = QUERIES.get() {
+        return q;
+    }
+    let Some(host) = crate::host::host_if_initialized() else {
+        return true;
+    };
+    *QUERIES.get_or_init(|| queries_at(crate::host::raytracing_tier(&host.device)))
+}
+
+/// Whether a device of ray-tracing tier `tier` runs ray queries (tier 1.1); a tier that can't
+/// be read counts as one that does.
+pub(crate) fn queries_at(tier: Option<i32>) -> bool {
+    tier.is_none_or(|tier| tier >= D3D12_RAYTRACING_TIER_1_1.0)
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)

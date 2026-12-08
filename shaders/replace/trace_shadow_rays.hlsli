@@ -620,6 +620,12 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
     {
         return h;
     }
+#ifdef LARP_NO_RAY_QUERIES
+    // The build for a host without ray queries (below ray-tracing tier 1.1, the `no-ray-queries`
+    // variant, apps/larp/build.rs): there are no host structures to trace, so every ray finds
+    // nothing, as every walk does without structures, and the light is unoccluded.
+    return h;
+#endif
     RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES> q;
     RayDesc ray = { origin, t0, direction, tmax };
     q.TraceRayInline(scene, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xD5u, ray);
