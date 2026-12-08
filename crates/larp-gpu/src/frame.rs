@@ -8,6 +8,12 @@
 //!
 //! shortcut: event offsets are ignored (every event is at the tick); tie
 //! the clock to presentation if a title paces by them.
+//!
+//! `LARP_FRAME_RATE` (`larp_core::pacing`, the one parser the settings and
+//! the display modes read too) puts our interval in place of the title's:
+//! `0`/`uncap`/`unlimited` is a zero interval, so every wait ends at once and
+//! the run is limited by the frame's work, not by a 60 Hz tick; a number is
+//! that rate. Unset, the title's own interval paces as before.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -39,6 +45,33 @@ fn clock() -> std::sync::MutexGuard<'static, Option<Clock>> {
     CLOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `LARP_FRAME_RATE`: the interval asked for in place of the title's (zero:
+/// no wait at all). Read once; `larp_core::pacing` is the parser the title's
+/// setting and the display modes use, so all three take the same number.
+fn asked() -> Option<Duration> {
+    static ASKED: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let rate = larp_core::pacing::asked_rate()?;
+        let interval = rate.interval();
+        tracing::info!(
+            ?interval,
+            asked = ?rate,
+            "frame interval of ours in place of the title's (LARP_FRAME_RATE)"
+        );
+        Some(interval)
+    })
+}
+
+/// The interval a `SetFrameIntervalX` takes: the one asked for through
+/// `LARP_FRAME_RATE` when it is set, else the title's (`length` 0 is its
+/// 60 Hz default).
+fn interval_for(length: u32, asked: Option<Duration>) -> Duration {
+    asked.unwrap_or(match length {
+        0 => SIXTIETH,
+        us => Duration::from_micros(u64::from(us)),
+    })
+}
+
 /// Device method: a frame every `length` microseconds. The period is how
 /// many intervals a frame may take to reach the display (pipeline depth),
 /// not part of the rate.
@@ -49,11 +82,12 @@ pub(crate) extern "system" fn set_interval(
     _period: u32,
     _flags: u32,
 ) -> HRESULT {
-    let interval = match length {
+    let asked_by_title = match length {
         0 => SIXTIETH,
         us => Duration::from_micros(u64::from(us)),
     };
-    tracing::info!(?interval, "frame interval: asked by the title");
+    let interval = interval_for(length, asked());
+    tracing::info!(?interval, title = ?asked_by_title, "frame interval");
     // A new interval starts from now, after the last tick handed out.
     let first = LAST
         .iter()
@@ -99,9 +133,14 @@ fn next_tick(kind: u32) -> (u64, Duration, Duration) {
     let mut clock = clock();
     let c = clock.get_or_insert_with(|| Clock {
         start: Instant::now(),
-        interval: SIXTIETH,
+        interval: asked().unwrap_or(SIXTIETH),
         first: 0,
     });
+    if c.interval.is_zero() {
+        // No wait: every wait ends at once, on a tick of its own.
+        let tick = last(kind).load(Ordering::Relaxed) + 1;
+        return (tick, Duration::ZERO, Duration::ZERO);
+    }
     let elapsed = c.start.elapsed().as_nanos();
     let interval = c.interval;
     let interval_ns = interval.as_nanos().max(1);
@@ -202,4 +241,42 @@ pub(crate) extern "system" fn statistics(
         unsafe { count.write(0) };
     }
     S_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use larp_core::pacing::Rate;
+
+    #[test]
+    fn the_switch_sets_the_interval_and_zero_is_no_wait() {
+        // Unset: the title's, with its 0 meaning a sixtieth.
+        assert_eq!(interval_for(0, None), SIXTIETH);
+        assert_eq!(interval_for(16_667, None), Duration::from_micros(16_667));
+        // A rate: ours in place of the title's, whatever it asked for.
+        assert_eq!(
+            interval_for(0, Some(Rate::Fps(60).interval())),
+            Duration::from_nanos(16_666_666)
+        );
+        assert_eq!(
+            interval_for(33_333, Some(Rate::Fps(120).interval())),
+            Duration::from_nanos(8_333_333)
+        );
+        // No cap: no wait, even when the title asks for 33,333 us.
+        assert_eq!(interval_for(0, Some(Rate::Uncut.interval())), Duration::ZERO);
+        assert_eq!(interval_for(33_333, Some(Rate::Uncut.interval())), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_zero_interval_never_waits() {
+        *clock() = Some(Clock {
+            start: Instant::now(),
+            interval: Duration::ZERO,
+            first: 0,
+        });
+        let (tick, wait, _) = next_tick(0);
+        assert_eq!(wait, Duration::ZERO, "a zero interval slept");
+        assert!(tick >= 1);
+        *clock() = None;
+    }
 }
