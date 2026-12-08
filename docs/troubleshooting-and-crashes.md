@@ -90,6 +90,11 @@ Match the **`+0x...`** offset after `dll` to the table below:
   2. You can also keep output resolution higher and lower **`Upscaler Scale`** in the `F10` menu (`Quality` / `Balanced` / `Performance`) to reduce internal rendering load.
   3. For **21:9 / 32:9 Ultrawide**, use `resolution = 3440x1440` or `5120x1440` (or [VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)).
 
+### `+0x2279daa` — `unordered buffer view` Followed by `0x80000003` During Play
+- **Symptoms:** `play.log` contains `unordered buffer view: the host would refuse it` or `buffer view: not on an element of its host copy`, then the run ends with a title-image breakpoint at `+0x2279daa`. This can occur after the title has entered the world, especially on 6 GB laptop GPUs when the tile heap is close to its streaming budget.
+- **Workaround:** Use the by-element buffer-view path instead of byte-offset views, and leave the tile heap some headroom: set `stream_budget = 1200` to `1500` in `options.ini`, and set `LARP_BYTE_VIEWS=0` in the run environment. The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` variables (in `Larp\bin\launch.ps1`), so `LARP_BYTE_VIEWS=0` must be added after that cleanup block, set when invoking `larp.exe run` directly, or applied via the launcher below. For a device-removal report, set `LARP_D3D12_DRED=1` the same way: it is off by default, because it records device-removed data on every run and costs a little CPU.
+- **NVIDIA 6GB laptop GPUs:** The opt-in `docs/launchers/6-Play-SeriesS-NVIDIA-6GB.bat` applies these settings with a 1300 MB stream budget, borderless output, DLSS Performance, frame generation off, texture detail 2 levels down (`LARP_TEXTURE_DETAIL=2`), and the by-element buffer views (`LARP_BYTE_VIEWS=0`). It invokes `larp.exe run` directly with those variables in its own environment, so `series-s.cmd`'s cleanup does not touch them. This is a compatibility workaround for the reported descriptor path. It does not claim to replace a descriptor-level fix in the runtime.
+
 ### `+0x2219650` — Crashes During Boot Screens on Series S
 - **Registers:** `rdx = rdi = 0x882000`, `r8 = rsi = 0x10000`
 - **Exact Cause:** Series S mode does not support native `1920x1080` DLAA (`upscaler_mode = native`).

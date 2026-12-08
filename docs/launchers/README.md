@@ -19,6 +19,9 @@ Copy the `.bat` files from this folder into the root of your `Larp\` folder, the
 | `3-Play-SeriesS-KBM.bat` / `3-Play-SeriesX-KBM.bat` | Series S / X | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | Direct 1:1 mouse (`LARP_MOUSE_CAMERA=direct`), `LARP_KEYBOARD_DRIVING=1`, `LARP_VEHICLE_AUTO_CENTER=0`, uses `controls.ini` |
 | `4-Play-SeriesS-Gamepad-Xbox.bat` / `4-Play-SeriesX-Gamepad-Xbox.bat` | Series S / X | `LARP_CONTROLS=pad` | Xbox (`A/B/X/Y`, `LARP_PROMPTS=xbox`) | Pure gamepad mode, mouse cursor stays free |
 | `5-Play-SeriesS-Gamepad-PS.bat` / `5-Play-SeriesX-Gamepad-PS.bat` | Series S / X | `LARP_CONTROLS=pad` | PlayStation (`LARP_PROMPTS=playstation`) | Native DualSense / DualShock 4 over USB & Bluetooth (no DS4Windows needed) + `LARP_DS_TRIGGERS=1` adaptive triggers |
+| `6-Play-SeriesS-NVIDIA-6GB.bat` | Series S | `LARP_CONTROLS=mnk` | PC key caps (`LARP_PROMPTS=keys`) | NVIDIA 6GB laptop profile: borderless mode, DLSS Performance, frame generation off, texture detail 2 levels down, 1300 MB stream budget, compatibility buffer views |
+
+The NVIDIA 6GB launcher is an opt-in compatibility profile for RTX 3060 Laptop, RTX 2060 6GB, and similar 6GB NVIDIA laptop GPUs. It invokes `larp.exe run` directly and sets the whole profile, by-element buffer views (`LARP_BYTE_VIEWS=0`) included. The standard `series-s.cmd` (`Larp\bin\launch.ps1`) reads `stream_budget` and `frame_rate` from `options.ini`, and clears inherited `LARP_*` variables before launching — so `stream_budget = 1300` carries only that setting over, and shell-set `LARP_*` variables never reach `series-s.cmd`; to use `LARP_BYTE_VIEWS=0` with `series-s.cmd`, add it after the cleanup block in `Larp\bin\launch.ps1` (or use this launcher / invoke `larp.exe run` directly). 8GB and 12GB cards should follow the VRAM table in the setup guide instead of using this profile.
 
 ## Optional: External MFG Unlocker (RTX 20/30)
 
