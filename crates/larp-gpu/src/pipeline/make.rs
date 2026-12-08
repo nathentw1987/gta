@@ -1950,20 +1950,35 @@ fn worker_count() -> (usize, usize) {
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let asked = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
-        Some("low") => Some((logical / 4).max(1)),
-        Some("medium" | "med") => Some((logical / 2).max(2)),
-        Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
-        Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
-        None => None,
-    };
-    let (workers, while_held) = match asked {
-        Some(n) => (n, n),
-        None => (default, hold_workers_for(logical, ram_gib)),
-    };
+    let asked = env_val
+        .as_deref()
+        .and_then(|value| requested_workers(value, logical, ram_gib));
+    let (workers, while_held) =
+        asked.unwrap_or((default, hold_workers_for(logical, ram_gib)));
     tracing::info!(workers, while_held, logical, ram_gib = ?ram_gib, "host pipeline workers: started");
     (workers, while_held)
+}
+
+/// Parses an explicit preload setting. Named presets respect the installed-RAM
+/// cap; a numeric value is the deliberate escape hatch for advanced overrides.
+fn requested_workers(
+    value: &str,
+    logical: usize,
+    ram_gib: Option<u64>,
+) -> Option<(usize, usize)> {
+    let normalized = value.trim().to_ascii_lowercase();
+    let preset = match normalized.as_str() {
+        "low" => Some((logical / 4).max(1)),
+        "medium" | "med" => Some((logical / 2).max(2)),
+        "high" => Some((logical * 3 / 4).clamp(2, 24)),
+        "max" | "full" => Some(logical.clamp(2, 32)),
+        _ => None,
+    };
+    let workers = match preset {
+        Some(n) => n.min(memory_cap(ram_gib)),
+        None => normalized.parse::<usize>().ok()?.clamp(1, 32),
+    };
+    Some((workers, workers))
 }
 
 /// Installed physical RAM in GiB (rounded down), or `None` if unavailable.
@@ -2661,6 +2676,29 @@ mod tests {
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
+    }
+
+    #[test]
+    fn named_preload_modes_are_memory_capped_but_numeric_overrides_are_not() {
+        assert_eq!(requested_workers("low", 32, Some(15)), Some((4, 4)));
+        assert_eq!(requested_workers("medium", 32, Some(31)), Some((12, 12)));
+        assert_eq!(requested_workers("med", 32, Some(31)), Some((12, 12)));
+        assert_eq!(requested_workers("high", 32, Some(15)), Some((4, 4)));
+        assert_eq!(requested_workers("max", 32, Some(15)), Some((4, 4)));
+        assert_eq!(requested_workers("full", 32, Some(15)), Some((4, 4)));
+        assert_eq!(requested_workers("high", 32, Some(31)), Some((12, 12)));
+        assert_eq!(requested_workers("high", 32, None), Some((8, 8)));
+        assert_eq!(requested_workers("24", 32, Some(15)), Some((24, 24)));
+        assert_eq!(requested_workers("invalid", 32, Some(15)), None);
+
+        // Synthetic A/B: at 32 logical CPUs and 16 GiB RAM, the old high
+        // preset selected 24 workers; the capped preset selects 4. At the
+        // documented ~512 MiB per worker, that is ~12 GiB vs ~2 GiB.
+        let old_high = (32usize * 3 / 4).clamp(2, 24);
+        let new_high = requested_workers("high", 32, Some(15)).unwrap().0;
+        assert_eq!(old_high, 24);
+        assert_eq!(new_high, 4);
+        assert_eq!((old_high - new_high) * 512, 10 * 1024);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
