@@ -46,7 +46,7 @@
 //! virtual functions, whose layout is checked at start ([`Layout`]).
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
@@ -350,6 +350,15 @@ const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
 /// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
 const PRESET_M: u32 = 13;
+/// The first-generation transformer preset NVIDIA recommends away from
+/// Performance and Ultra Performance.
+const PRESET_K: u32 = 11;
+/// The DLSS 4.5 transformer preset for Ultra Performance.
+const PRESET_L: u32 = 12;
+/// "Let the quality-mode table choose" in [`PRESET`].
+const PRESET_AUTO: u8 = 255;
+/// Nothing asked yet in [`PRESET`]; 255 is taken, so use 254.
+const PRESET_UNSET: u8 = 254;
 
 /// `NVSDK_NGX_SUCCEED`.
 pub(crate) fn succeeded(result: u32) -> bool {
@@ -727,7 +736,6 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
     negate_jitter: bool,
 }
 
@@ -890,16 +898,48 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
+/// What the menu or `LARP_DLSS_PRESET` asked for, as NGX's preset number;
+/// [`PRESET_UNSET`] means neither has said and M is used.
+static PRESET: AtomicU8 = AtomicU8::new(PRESET_UNSET);
+
+/// The preset asked (`LARP_DLSS_PRESET`: a letter, a number, `default` or
+/// `auto`), else M. Read once, at NGX's start: a value it does not know is
+/// said once.
 fn preset() -> u32 {
+    let asked = PRESET.load(Relaxed);
+    if asked != PRESET_UNSET {
+        return u32::from(asked);
+    }
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
-        );
-        PRESET_M
-    })
+    let preset = value
+        .as_deref()
+        .and_then(parse_model)
+        .unwrap_or_else(|| {
+            if let Some(v) = value.as_deref().filter(|v| !v.trim().is_empty()) {
+                tracing::warn!(
+                    "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, a number 0 to 15, \
+                     `default` or `auto`): preset M is asked"
+                );
+            }
+            PRESET_M
+        });
+    PRESET.store(preset as u8, Relaxed);
+    preset
+}
+
+/// `LARP_DLSS_PRESET`'s value as NGX's preset number, with `auto` kept as
+/// [`PRESET_AUTO`] so the quality mode can choose. `default` is NGX's own
+/// default; letters and numbers are as [`parse_preset`] takes them.
+pub fn parse_model(value: &str) -> Option<u32> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    match v.to_ascii_lowercase().as_str() {
+        "default" => Some(0),
+        "auto" => Some(u32::from(PRESET_AUTO)),
+        _ => parse_preset(Some(v)).ok(),
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
@@ -923,7 +963,50 @@ fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
 fn preset_name(preset: u32) -> String {
     match preset {
         1..=15 => char::from(b'A' + (preset - 1) as u8).to_string(),
+        0 => "default".to_owned(),
+        255 => "auto".to_owned(),
         n => n.to_string(),
+    }
+}
+
+/// The preset a feature at `quality` asks for: an explicit preset as it is,
+/// `auto` per NVIDIA's recommendation (M at Performance, L at Ultra
+/// Performance, K at the other modes). `quality` is [`perf_quality`]'s.
+fn preset_for(quality: i32) -> u32 {
+    let asked = preset();
+    if asked != u32::from(PRESET_AUTO) {
+        return asked;
+    }
+    auto_preset(quality)
+}
+
+/// NVIDIA's recommended model for an [`perf_quality`] value when `auto` is
+/// asked.
+fn auto_preset(quality: i32) -> u32 {
+    match quality {
+        0 => PRESET_M,
+        3 => PRESET_L,
+        _ => PRESET_K,
+    }
+}
+
+/// The menu's DLSS model entry (`Target::DlssPreset`): for the next start,
+/// the NGX feature is created once with it. `None` puts the default (M)
+/// back.
+pub fn ask_model(preset: Option<u32>) {
+    let preset = preset.unwrap_or(PRESET_M);
+    if preset <= 255 {
+        PRESET.store(preset as u8, Relaxed);
+    }
+}
+
+/// What the menu or the environment asks for, for the menu's status line.
+pub fn preset_status() -> String {
+    let asked = preset();
+    if asked == u32::from(PRESET_AUTO) {
+        "auto (K at DLAA/Quality/Balanced, M at Performance, L at Ultra Performance)".to_owned()
+    } else {
+        format!("preset {}", preset_name(asked))
     }
 }
 
@@ -1037,7 +1120,6 @@ pub fn prepare() -> Result<String, String> {
         evaluate,
         release,
         layout,
-        preset,
         negate_jitter,
     });
     Ok(format!(
@@ -1467,6 +1549,7 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
+    let preset_val = preset_for(quality);
     for hint in [
         c"DLSS.Hint.Render.Preset.DLAA",
         c"DLSS.Hint.Render.Preset.Quality",
@@ -1475,7 +1558,7 @@ fn make_feature(
         c"DLSS.Hint.Render.Preset.UltraPerformance",
         c"DLSS.Hint.Render.Preset.UltraQuality",
     ] {
-        map.set_u32(hint, ngx.preset);
+        map.set_u32(hint, preset_val);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1500,7 +1583,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset_val),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1801,7 +1884,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, auto_preset, parse_model, parse_negate_jitter, parse_preset, preset_name};
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1879,6 +1962,30 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn dlss_models_accept_auto_default_and_the_useful_presets() {
+        assert_eq!(parse_model("auto"), Some(255));
+        assert_eq!(parse_model(" DEFAULT "), Some(0));
+        assert_eq!(parse_model("K"), Some(11));
+        assert_eq!(parse_model(" j "), Some(10));
+        assert_eq!(parse_model("M"), Some(13));
+        assert_eq!(parse_model("L"), Some(12));
+        assert_eq!(parse_model(""), None);
+        assert_eq!(parse_model("Z"), None);
+        assert_eq!(preset_name(255), "auto");
+        assert_eq!(preset_name(0), "default");
+        assert_eq!(preset_name(11), "K");
+    }
+
+    #[test]
+    fn auto_preset_follows_the_quality_mode() {
+        for quality in [5, 2, 1, 4] {
+            assert_eq!(preset_name(auto_preset(quality)), "K", "{quality}");
+        }
+        assert_eq!(preset_name(auto_preset(0)), "M");
+        assert_eq!(preset_name(auto_preset(3)), "L");
     }
 }
 

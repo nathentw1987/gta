@@ -114,6 +114,7 @@ impl Opt {
                     Target::Upscaler | Target::FrameGenerator => {
                         larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
                     }
+                    Target::DlssPreset => larp_core::i18n::text("menu.default.dlss_model").to_owned(),
                     _ => display_choice(self.def.target, ours),
                 };
                 format!("{default_word} ({ours_label})")
@@ -273,6 +274,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" if s.target == Target::FrameGenerator => Some(4.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
+        Target::DlssPreset => larp_gpu::dlss::parse_model(text.trim()).map(f64::from),
         // A strength from 0 to 1, or off.
         Target::Sharpening => match text.trim() {
             t if t.eq_ignore_ascii_case("off") => Some(0.0),
@@ -353,6 +355,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
+        Target::DlssPreset => larp_gpu::dlss::ask_model(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
@@ -391,6 +394,10 @@ fn display_choice(target: Target, text: &str) -> String {
         "1 level down" => Some("menu.choice.1_level_down"),
         "2 levels down" => Some("menu.choice.2_levels_down"),
         "auto" => Some("menu.choice.auto"),
+        "K" => Some("menu.choice.dlss_model.k"),
+        "J" => Some("menu.choice.dlss_model.j"),
+        "M" => Some("menu.choice.dlss_model.m"),
+        "L" => Some("menu.choice.dlss_model.l"),
         _ => None,
     };
     key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
@@ -407,6 +414,7 @@ fn ours_status(target: Target) -> String {
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
+        Target::DlssPreset => larp_gpu::dlss::preset_status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::Language | Target::FirstPerson | Target::Field { .. } | Target::OutputSize { .. } => String::new(),
@@ -979,6 +987,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -1025,6 +1034,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson

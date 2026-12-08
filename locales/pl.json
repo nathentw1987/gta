@@ -492,6 +492,13 @@
         "status.taken_next_start": "Zadziała od następnego uruchomienia.",
         "status.texture_drop_inactive": "nieaktywne: w tej wersji gry wybór pasma tekstur nie jest przejmowany przez warstwę",
         "status.upscaler_missing": "{0} niedostępny: {1}.",
-        "status.waits_frame_reset": "Oczekuje na reset klatki gry."
+        "status.waits_frame_reset": "Oczekuje na reset klatki gry.",
+        "setting.dlss_preset.label": "DLSS model preset",
+        "setting.dlss_preset.about": "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation for the mode in use (K at DLAA, Quality and Balanced, M at Performance and L at Ultra Performance). K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models, with M tuned for Performance and L for Ultra Performance. The default asks M. Takes effect at the next start.",
+        "menu.choice.dlss_model.k": "K (Transformer)",
+        "menu.choice.dlss_model.j": "J (Transformer early)",
+        "menu.choice.dlss_model.m": "M (4.5 Performance)",
+        "menu.choice.dlss_model.l": "L (4.5 Ultra Performance)",
+        "menu.default.dlss_model": "Default (M)"
     }
 }

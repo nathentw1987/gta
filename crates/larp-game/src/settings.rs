@@ -48,6 +48,10 @@ pub enum Target {
     FrameGeneration,
     /// What generates them (`larp_gpu::dlssfg`): 1 DLSS, 2 FSR.
     FrameGenerator,
+    /// Which NGX render preset DLSS Super Resolution runs
+    /// (`larp_gpu::dlss`): 0 default, 1..=15 A..O, 255 automatic per
+    /// quality mode.
+    DlssPreset,
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
@@ -82,6 +86,7 @@ impl Target {
             Target::Reflex => Some("on"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
+            Target::DlssPreset => Some("M"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
@@ -103,6 +108,7 @@ impl Target {
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
+            | Target::DlssPreset
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
@@ -419,6 +425,22 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
+    },
+    Setting {
+        key: "dlss_preset",
+        page: Page::Picture,
+        label: "DLSS model preset",
+        about: "Which NGX model DLSS Super Resolution runs. Auto follows NVIDIA's recommendation for the mode in use (K at DLAA, Quality and Balanced, M at Performance and L at Ultra Performance). K and J are first-generation transformer models; M and L are DLSS 4.5 second-generation transformer models, with M tuned for Performance and L for Ultra Performance. The default asks M, the same model as LARP_DLSS_PRESET when it is unset. Takes effect at the next start.",
+        target: Target::DlssPreset,
+        choices: &[
+            c("auto", 255.0),
+            c("K", 11.0),
+            c("J", 10.0),
+            c("M", 13.0),
+            c("L", 12.0),
+        ],
+        when: When::Start("the NGX feature is created once with its preset"),
+        env: Some("LARP_DLSS_PRESET"),
     },
     Setting {
         key: "reflex",

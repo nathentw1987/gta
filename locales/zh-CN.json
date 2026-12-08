@@ -496,6 +496,13 @@
         "status.taken_next_start": "将在下次启动时生效。",
         "status.texture_drop_inactive": "未生效：当前版本未接管游戏的纹理分级选择",
         "status.upscaler_missing": "{0} 不可用：{1}。",
-        "status.waits_frame_reset": "等待游戏帧重置。"
+        "status.waits_frame_reset": "等待游戏帧重置。",
+        "setting.dlss_preset.label": "DLSS 模型预设",
+        "setting.dlss_preset.about": "选择 DLSS 超分辨率使用的 NGX 模型。自动会按当前档位采用 NVIDIA 推荐：DLAA、质量、平衡用 K，性能用 M，超级性能用 L。K、J 是第一代 Transformer 模型；M、L 是 DLSS 4.5 第二代 Transformer，M 针对性能档、L 针对超级性能档优化。默认使用 M。下次启动生效。",
+        "menu.choice.dlss_model.k": "K（Transformer）",
+        "menu.choice.dlss_model.j": "J（Transformer 初版）",
+        "menu.choice.dlss_model.m": "M（4.5 性能）",
+        "menu.choice.dlss_model.l": "L（4.5 超级性能）",
+        "menu.default.dlss_model": "默认（M）"
     }
 }
