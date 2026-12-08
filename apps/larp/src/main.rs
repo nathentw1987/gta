@@ -7,6 +7,7 @@ mod advisor;
 mod agility;
 mod census;
 mod copyback;
+mod diagnose;
 mod heap_events;
 mod hooks;
 mod host_name;
@@ -168,6 +169,19 @@ enum Command {
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
+    /// Read a `zip-logs` archive, a log file, or a folder of logs and print
+    /// a short Markdown crash report (JSON with `--json`).
+    Diagnose {
+        /// A `larp-logs-*.zip`, a `.log`/`crashes.log`/`system.log`, or a
+        /// folder containing them.
+        input: PathBuf,
+        /// Print stable JSON instead of Markdown.
+        #[arg(long)]
+        json: bool,
+        /// Print only the short crash fingerprint.
+        #[arg(long)]
+        fingerprint: bool,
+    },
     /// Inspect or set NVIDIA's shader heap (driver setting `0x001ABC0F`) to
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
@@ -293,6 +307,11 @@ fn main() -> Result<()> {
         }
         Command::Config => show_config(),
         Command::ZipLogs => ziplogs::run(),
+        Command::Diagnose {
+            input,
+            json,
+            fingerprint,
+        } => diagnose::run(&input, json, fingerprint),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
             let names = nvprofile::exe_names(Some(&nvprofile::own_name()), &exes);
@@ -363,6 +382,34 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(describe_game_dir(Some(dir)), dir.display().to_string());
         assert!(describe_game_dir(Some(&dir.join("Cargo.toml"))).contains("expected a directory"));
+    }
+
+    #[test]
+    fn diagnose_takes_a_path_and_its_two_output_switches() {
+        let parsed = Cli::try_parse_from(["larp", "diagnose", "larp-logs-1.zip"]).unwrap();
+        match parsed.command {
+            super::Command::Diagnose {
+                input,
+                json,
+                fingerprint,
+            } => {
+                assert_eq!(input, std::path::Path::new("larp-logs-1.zip"));
+                assert!(!json);
+                assert!(!fingerprint);
+            }
+            _ => panic!("diagnose was not parsed"),
+        }
+        let parsed =
+            Cli::try_parse_from(["larp", "diagnose", "crashes.log", "--json", "--fingerprint"])
+                .unwrap();
+        assert!(matches!(
+            parsed.command,
+            super::Command::Diagnose {
+                json: true,
+                fingerprint: true,
+                ..
+            }
+        ));
     }
 }
 

@@ -8,7 +8,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 | Exit Code (Decimal) | Hex Code | Meaning | Primary Fix |
 |---|---|---|---|
-| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (GPU hung / driver reset) | **NVIDIA:** Run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin.<br>**AMD / Low VRAM:** Use `series-s.cmd`, lower `stream_budget`, delete `Larp\cache`. |
+| **`-2005270523`** | `0x887A0005` | `DXGI_ERROR_DEVICE_REMOVED` (generic device-removed status; the reason is not established by the code alone) | **First collect evidence:** run once with `set LARP_D3D12_DRED=1`, reproduce, and attach `zip-logs` plus the driver removal reason. **Only if** the log shows shader-heap/allocation evidence (see §2A), run `larp.exe nv-profile --mb 2048` (or `1024`) as Admin. AMD / low VRAM: see §2A. |
 | **`-2005270522`** | `0x887A0006` | `DXGI_ERROR_DEVICE_HUNG` | See section 2A. Include the removal reason and DRED output from `play.log` when reporting the hang. |
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
@@ -20,17 +20,19 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 ## 2. Detailed Fixes for Common Errors
 
 ### A. Device removed (`0x887A0005`) or device hung (`0x887A0006`)
-- **On NVIDIA GPUs:** Almost always caused by NVIDIA's default **512 MiB shader heap** filling up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
+- **Start with evidence, not a driver-budget change.** `0x887A0005` is `DXGI_ERROR_DEVICE_REMOVED`, a generic status: Windows or the driver reset the device. On its own it does **not** prove NVIDIA's shader heap filled. Run once with `set LARP_D3D12_DRED=1`, reproduce, and attach `zip-logs` with the removal reason and the `TdrLevel` / `TdrDelay` / `TdrDdiDelay` lines.
+- **Confirmed shader-heap/allocation pressure:** only when the log has DRED/allocation evidence (for example `no list was in flight and no page fault` with the shader-heap note, an explicit heap-budget diagnostic, or an allocation failure), NVIDIA's default **512 MiB shader heap** can fill up once ~2,200+ ray-tracing/compute pipelines are loaded right after the loading screen.
   - **Fix:** Open **PowerShell as Administrator** and run one command:
     ```powershell
     & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
     ```
     *(Use `--mb 1024` on 8 GB cards.)* Verify it applied by running `& "C:\path\to\Larp\bin\larp.exe" nv-profile`.
   - Make sure **Resizable BAR** is enabled in BIOS and Windows **Hardware-Accelerated GPU Scheduling (HAGS)** is on.
+- **Generic device removal:** if the log has no shader-heap or allocation evidence, do not raise the shader heap by default. Attach the DRED report and driver logs first; the removal may be a hung command, a driver reset, or hardware.
 - **NVIDIA, removal minutes into play with the shader heap already set:** the log line `no breadcrumbs (... 0x887A0004)` in older builds is *not* the reason (it only means device-removed data was off); the reason is the `0x887A0005` after it. To find which part of the layer goes with the removal, run one change at a time from a `cmd` window in the `Larp` folder, each until it crashes or clearly outlasts the usual time:
-  1. `set LARP_D3D12_DRED=1` — no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside larp's command lists: check the shader heap above first.
-  2. `set LARP_BYTE_VIEWS=0` — buffer views by element instead of the 1.620 byte-offset views.
-  3. `set LARP_SHADER_REPLACE=0` — no replacement shaders (first start rebuilds the affected pipelines).
+  1. `set LARP_D3D12_DRED=1` - no change in behaviour; the log then names the command and faulting address. Attach that `play.log` to the issue. If it says no list was in flight and no page fault, the device was removed outside larp's command lists: check for shader-heap/allocation evidence before raising the heap.
+  2. `set LARP_BYTE_VIEWS=0` - buffer views by element instead of the 1.620 byte-offset views.
+  3. `set LARP_SHADER_REPLACE=0` - no replacement shaders (first start rebuilds the affected pipelines).
   Then `series-s.cmd`. The first switch that makes the removal go away names the suspect. The log also names Windows' TDR settings (`TdrLevel`, `TdrDelay`, `TdrDdiDelay`), and warns when a GPU hang would freeze the PC or blue-screen it instead of ending the run with a device removal.
 - **On AMD GPUs (e.g., RX 6700 XT / 6900 XT / 7000 / 9000):**
   - Launch with **`series-s.cmd`** first (Series X mode allocates significantly larger heaps and ray-tracing pools).
@@ -39,6 +41,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 - **Which D3D12 runtime runs:** larp.exe asks Windows for the Agility SDK runtime in `bin\D3D12\` (1.620). If that `D3D12Core.dll` is missing, or is another version, larp uses Windows' own runtime or the file's version, and says so in the log (`D3D12 runtime: asking Windows for SDK version ...`). To bisect a device removal, `set LARP_AGILITY=0` runs on Windows' own D3D12 runtime instead (it also turns byte-offset buffer views off).
 
 ### B. `exit -1073741819` (`0xC0000005`) on AMD RX 9060 XT / RX 9070 / RX 9070 XT
+- **Confirm the module first:** this section applies only when `crashes.log`'s `#0` line names `amdxc64.dll`. Without that module in the crash record, treat `0xC0000005` as a generic access violation and attach the `zip-logs`/module and offset; do not attribute it to AMD's compiler on the GPU model alone.
 - **Cause:** AMD's `amdxc64.dll` shader compiler had two null-pointer crashes on RDNA 3/4 drivers:
   1. When a buffer's `getDimensions` size query shared a uniform heap handle with the buffer's loads.
   2. When compiling pixel shader `cad3ecfdcdcf2a7d` (breakable-glass alpha prepass).
@@ -177,3 +180,9 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+To turn the bundle into a report first, run `diagnose` on it:
+```powershell
+& "C:\path\to\Larp\bin\larp.exe" diagnose "C:\path\to\Larp\logs\larp-logs-<timestamp>.zip"
+```
+Paste the Markdown output into the issue. The `fingerprint <hex>` line groups identical crashes; `--json` gives the same report for tooling and `--fingerprint` prints only the hash. The report reads a `zip-logs` ZIP, a single `play.log`/`system.log`/`crashes.log`, or a folder of logs, and redacts `C:\Users\<name>` and `/home/<name>` paths.
