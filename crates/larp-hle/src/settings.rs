@@ -369,31 +369,39 @@ fn ours(target: Target, value: Option<f64>) {
     }
 }
 
+/// The catalog key of a choice's text, where it has one. Numbers, ratios,
+/// resolutions, the upscalers' and generators' names and language tags have
+/// none: they are shown as they are.
+fn choice_key(text: &str) -> Option<&'static str> {
+    Some(match text {
+        "off" => "menu.choice.off",
+        "on" => "menu.choice.on",
+        "low" => "menu.choice.low",
+        "medium" => "menu.choice.medium",
+        "high" => "menu.choice.high",
+        "ultra" => "menu.choice.ultra",
+        "native" => "menu.choice.native",
+        "ultra quality" => "menu.choice.ultra_quality",
+        "quality" => "menu.choice.quality",
+        "balanced" => "menu.choice.balanced",
+        "performance" => "menu.choice.performance",
+        "ultra performance" => "menu.choice.ultra_performance",
+        "boost" => "menu.choice.boost",
+        "full" => "menu.choice.full",
+        "1 level down" => "menu.choice.1_level_down",
+        "2 levels down" => "menu.choice.2_levels_down",
+        "auto" => "menu.choice.auto",
+        "centered" => "menu.choice.centered",
+        "screen edges" => "menu.choice.screen_edges",
+        _ => return None,
+    })
+}
+
 fn display_choice(target: Target, text: &str) -> String {
     if target == Target::Language {
         return larp_core::i18n::language_name(text).unwrap_or(text).to_owned();
     }
-    let key = match text {
-        "off" => Some("menu.choice.off"),
-        "on" => Some("menu.choice.on"),
-        "low" => Some("menu.choice.low"),
-        "medium" => Some("menu.choice.medium"),
-        "high" => Some("menu.choice.high"),
-        "ultra" => Some("menu.choice.ultra"),
-        "native" => Some("menu.choice.native"),
-        "ultra quality" => Some("menu.choice.ultra_quality"),
-        "quality" => Some("menu.choice.quality"),
-        "balanced" => Some("menu.choice.balanced"),
-        "performance" => Some("menu.choice.performance"),
-        "ultra performance" => Some("menu.choice.ultra_performance"),
-        "boost" => Some("menu.choice.boost"),
-        "full" => Some("menu.choice.full"),
-        "1 level down" => Some("menu.choice.1_level_down"),
-        "2 levels down" => Some("menu.choice.2_levels_down"),
-        "auto" => Some("menu.choice.auto"),
-        _ => None,
-    };
-    key.map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
+    choice_key(text).map_or_else(|| text.to_owned(), |k| larp_core::i18n::text(k).to_owned())
 }
 
 /// How one of the layer's own options stands, where it can say: a line
@@ -1366,5 +1374,29 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    #[test]
+    fn every_worded_choice_has_a_menu_choice_key() {
+        // Shown as they are: numbers, ratios, resolutions, multipliers, the
+        // upscalers' and generators' names, and language tags.
+        let shown_as_is = [
+            "dlss", "fsr", "dittosr", "ditto", "mvfg", "de", "en", "es", "fr", "it", "pl", "pt-BR", "ru",
+            "tr", "zh-CN", "zh-TW",
+        ];
+        for setting in larp_game::settings::SETTINGS {
+            for choice in setting.choices {
+                let text = choice.text;
+                let number = text.chars().all(|c| c.is_ascii_digit() || "x/%.+ -".contains(c));
+                if number || shown_as_is.contains(&text) {
+                    continue;
+                }
+                assert!(
+                    choice_key(text).is_some(),
+                    "{}: choice {text:?} has no menu.choice key",
+                    setting.key
+                );
+            }
+        }
     }
 }
