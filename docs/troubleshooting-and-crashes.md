@@ -1,6 +1,6 @@
 # Troubleshooting, Exit Codes & Crash Address Self-Diagnosis
 
-Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Larp\logs\play.log` and `Larp\data\7952987A\crashes.log`.
+Use this guide to diagnose any startup error, exit code, or mid-game crash in seconds using `Larp\logs\play.log` and `Larp\logs\crashes.log`. Older versions kept `crashes.log` in `Larp\data\7952987A\`; larp moves it to `Larp\logs\` at the next start. Crash dumps (`.dmp`) the game writes are moved to `Larp\logs\dumps\`, and the newest 3 are kept.
 
 ---
 
@@ -13,7 +13,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 | **`-1073741819`** | `0xC0000005` | Access violation | If `crashes.log` names `amdxc64.dll` during shader compilation on Windows Radeon, see section 2B for the AMD build. |
 | **`-1073740791`** | `0xC0000409` | Intentional abort (`WaterTarget: no host copy of the texture; stopping`) | **Laptops/Dual-GPU:** Force `Larp\bin\larp.exe` to **High Performance GPU** in Windows Graphics Settings.<br>**8 GB GPUs:** Use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
 | **`78`** | `0x4E` | larp's own stop: the GPU has no DirectX ray tracing (`host device: unsupported GPU` in `play.log`) | Not supported (see the GTX 10-Series entry in section 4). `LARP_ALLOW_NO_RT=1` runs anyway, expect a crash in 3D scenes. Under Wine/Proton, check `VKD3D_CONFIG` for `nodxr`. |
-| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\data\7952987A\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
+| **`-2147483645`** | `0x80000003` | Engine breakpoint / assertion (`int3`) | Check the `+0x...` offset in `Larp\logs\crashes.log` against **Section 3** below! (Usually missing `ttdb_graphics.ttpf` or custom `resolution` in `settings.ini`). |
 
 ---
 
@@ -72,7 +72,7 @@ Use this guide to diagnose any startup error, exit code, or mid-game crash in se
 
 ## 3. Diagnosing `exit -2147483645` (`0x80000003`) by Exact Crash Offset
 
-Whenever the game exits with **`-2147483645`**, open **`Larp\data\7952987A\crashes.log`** in Notepad and look at `#0` at the end of the file:
+Whenever the game exits with **`-2147483645`**, open **`Larp\logs\crashes.log`** in Notepad and look at `#0` at the end of the file:
 ```text
 larp: unhandled exception 0x80000003 at larp-image-b99f876b74d4a77f.dll+0x3e42541
 ```

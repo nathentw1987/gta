@@ -550,12 +550,22 @@ fn data_dirs(configured: Option<PathBuf>, env_set: bool, root: &Path) -> Vec<(&'
     }
 }
 
-fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
-    for (dir, prefix) in [
-        (root.join("logs"), "logs"),
-        (bin_dir.join("logs"), "bin/logs"),
-    ] {
-        if let Ok(rd) = fs::read_dir(&dir) {
+/// The folders whose `*.log` files go into the zip, with their name in it:
+/// `logs` beside larp (`play.log`; with the launcher also `crashes.log` and
+/// `stalls.log`), `bin\logs`, and the logs folder larp uses (`configured`,
+/// `larp_core::Config::logs_dir`, beside its data folder) as `larp-logs`
+/// when that is another. Only files at the top: never `logs\dumps`.
+fn log_dirs(configured: Option<PathBuf>, root: &Path, bin_dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut dirs = vec![("logs", root.join("logs")), ("bin/logs", bin_dir.join("logs"))];
+    if let Some(dir) = configured.filter(|d| *d != root.join("logs") && *d != bin_dir.join("logs")) {
+        dirs.push(("larp-logs", dir));
+    }
+    dirs
+}
+
+fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[(&str, PathBuf)]) {
+    for (prefix, dir) in dirs {
+        if let Ok(rd) = fs::read_dir(dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("log")) {
@@ -568,13 +578,40 @@ fn add_logs(entries: &mut Vec<(String, Vec<u8>)>, root: &Path, bin_dir: &Path) {
     }
 }
 
+/// Each title's `settings.ini` from the data folders, and what an older larp
+/// kept there before it moved them to `logs\` (`crate::scratch`): each
+/// title's `crashes.log` and `stalls.log`.
+fn add_data_files(entries: &mut Vec<(String, Vec<u8>)>, dirs: &[(&str, PathBuf)]) {
+    for (prefix, data_dir) in dirs {
+        let stalls = data_dir.join("stalls.log");
+        if stalls.is_file() {
+            add_text_file(entries, format!("{prefix}/stalls.log"), &stalls);
+        }
+        if let Ok(rd) = fs::read_dir(data_dir) {
+            for ent in rd.flatten() {
+                let sub = ent.path();
+                if sub.is_dir() {
+                    let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
+                    for fname in ["crashes.log", "settings.ini"] {
+                        let p = sub.join(fname);
+                        if p.is_file() {
+                            add_text_file(entries, format!("{prefix}/{title_id}/{fname}"), &p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let exe = std::env::current_exe().context("locating larp.exe")?;
     let bin_dir = exe.parent().unwrap_or_else(|| Path::new("."));
     let root = bin_dir.parent().unwrap_or(bin_dir);
 
+    let config = larp_core::Config::load().ok();
     let mut entries = Vec::new();
-    add_logs(&mut entries, root, bin_dir);
+    add_logs(&mut entries, &log_dirs(config.as_ref().map(larp_core::Config::logs_dir), root, bin_dir));
     let mut add_file = |zip_name: String, path: &Path| add_text_file(&mut entries, zip_name, path);
 
     // 2. options.ini & controls.ini
@@ -587,25 +624,9 @@ pub fn run() -> Result<()> {
         add_file("controls.ini".to_owned(), &controls);
     }
 
-    // 3. data\*\crashes.log & settings.ini
-    let configured = larp_core::Config::load().ok().map(|c| c.data_dir);
+    // 3. data\*\settings.ini, and the crash logs older larp kept there
     let env_set = std::env::var_os("LARP_DATA_DIR").is_some_and(|v| !v.is_empty());
-    for (prefix, data_dir) in data_dirs(configured, env_set, root) {
-        if let Ok(rd) = fs::read_dir(&data_dir) {
-            for ent in rd.flatten() {
-                let sub = ent.path();
-                if sub.is_dir() {
-                    let title_id = sub.file_name().unwrap_or_default().to_string_lossy();
-                    for fname in ["crashes.log", "settings.ini"] {
-                        let p = sub.join(fname);
-                        if p.is_file() {
-                            add_file(format!("{prefix}/{title_id}/{fname}"), &p);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    add_data_files(&mut entries, &data_dirs(config.map(|c| c.data_dir), env_set, root));
 
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -876,7 +897,7 @@ mod encoding_tests {
             std::fs::write(dir.join("logs/play.log"), data).unwrap();
         }
         let mut entries = Vec::new();
-        super::add_logs(&mut entries, &root, &bin);
+        super::add_logs(&mut entries, &super::log_dirs(None, &root, &bin));
         std::fs::remove_dir_all(root).unwrap();
         assert_eq!(
             entries,
@@ -941,7 +962,7 @@ mod encoding_tests {
 
 #[cfg(test)]
 mod place_tests {
-    use super::{controls_file, data_dirs};
+    use super::{add_data_files, add_logs, controls_file, data_dirs, log_dirs};
     use std::path::{Path, PathBuf};
 
     fn scratch(name: &str) -> PathBuf {
@@ -999,5 +1020,60 @@ mod place_tests {
         // The launchers point the variable beside larp: one folder, once.
         assert_eq!(data_dirs(Some(root.join("data")), false, root), vec![("data", root.join("data"))]);
         assert_eq!(data_dirs(None, false, root), vec![("data", root.join("data"))]);
+    }
+
+    /// The logs folder larp uses is taken once: with the launcher it is the
+    /// one beside larp, without it the user's.
+    #[test]
+    fn the_logs_folders_are_the_ones_larp_writes() {
+        let root = Path::new("L:/Larp");
+        let bin = root.join("bin");
+        let beside = vec![("logs", root.join("logs")), ("bin/logs", bin.join("logs"))];
+        assert_eq!(log_dirs(Some(root.join("logs")), root, &bin), beside);
+        assert_eq!(log_dirs(None, root, &bin), beside);
+        let user = PathBuf::from("U:/AppData/Local/larp/logs");
+        let mut with_user = beside.clone();
+        with_user.push(("larp-logs", user.clone()));
+        assert_eq!(log_dirs(Some(user), root, &bin), with_user);
+    }
+
+    /// The crash logs are found where this larp writes them (`logs\`) and
+    /// where an older one did (`data\`); crash dumps never go in.
+    #[test]
+    fn the_crash_logs_are_found_in_both_places() {
+        let root = scratch("crashlogs");
+        let bin = root.join("bin");
+        let user_logs = root.join("user").join("logs");
+        let data = root.join("data");
+        for (path, text) in [
+            (root.join("logs").join("play.log"), "play"),
+            (root.join("logs").join("crashes.log"), "new crash"),
+            (root.join("logs").join("dumps").join("a.log"), "not this"),
+            (root.join("logs").join("dumps").join("a.dmp"), "dump"),
+            (user_logs.join("stalls.log"), "new stall"),
+            (data.join("stalls.log"), "old stall"),
+            (data.join("7952987A").join("crashes.log"), "old crash"),
+            (data.join("7952987A").join("settings.ini"), "x = 1"),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        }
+        let mut entries = Vec::new();
+        add_logs(&mut entries, &log_dirs(Some(user_logs), &root, &bin));
+        add_data_files(&mut entries, &data_dirs(Some(data.clone()), true, &root));
+        let mut names: Vec<&str> = entries.iter().map(|(n, _)| n.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "data/7952987A/crashes.log",
+                "data/7952987A/settings.ini",
+                "data/stalls.log",
+                "larp-logs/stalls.log",
+                "logs/crashes.log",
+                "logs/play.log",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

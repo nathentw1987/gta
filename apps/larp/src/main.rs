@@ -18,6 +18,7 @@ mod mods;
 mod nvprofile;
 mod pieces;
 mod run;
+mod scratch;
 mod shader;
 mod subrender;
 mod translate;

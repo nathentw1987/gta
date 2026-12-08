@@ -83,9 +83,21 @@ pub fn run(
         storage.display(),
         title.storage_bytes >> 20
     );
-    // The console's fixed drives: the package as `G:`, temporary files `T:`.
+    // The console's fixed drives: the package as `G:`, temporary files `T:`
+    // (scratch, in the cache). Crash dumps the title wrote there, and what
+    // an older larp kept in `data\`, go to `logs\` first (`crate::scratch`).
     larp_hle::modules::files::mount_at('G', title_dir);
-    let temp = cfg.data_subdir(&format!("{:08X}/temp", title.id))?;
+    let temp = crate::scratch::scratch_dir(&cfg, title.id)?;
+    let (logs, fallback) = crate::scratch::logs_dir(&cfg)?;
+    if let Some(why) = fallback {
+        println!("logs           {why}");
+    } else {
+        let title_data = cfg.data_dir.join(format!("{:08X}", title.id));
+        for line in crate::scratch::tidy(&cfg.data_dir, &title_data, &temp, &logs) {
+            println!("logs           {line}");
+        }
+    }
+    larp_hle::modules::d3d12x::stalls_log_to(logs.join("stalls.log"));
     larp_hle::modules::files::mount_at('T', &temp);
     larp_hle::runtime::set_title(larp_hle::runtime::Title { storage, ..title });
     // The command line's console, else the one chosen in the settings menu
@@ -218,7 +230,7 @@ pub fn run(
     }
     drop(original);
     larp_loader::report_crashes();
-    larp_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    larp_loader::log_crashes_to(logs.join("crashes.log"));
     larp_hle::modules::kernel::report_host_aborts();
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).

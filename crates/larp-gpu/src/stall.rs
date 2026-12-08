@@ -311,6 +311,15 @@ pub(crate) fn stacks_with(dump: fn()) {
     let _ = STACKS.set(dump);
 }
 
+/// The file each stall report is also appended to (`logs\stalls.log`,
+/// [`log_to`]); none until it is set.
+static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Appends each stall report to `file` as well, set once at start.
+pub(crate) fn log_to(file: std::path::PathBuf) {
+    let _ = LOG.set(file);
+}
+
 /// Every thread's stack, once per run: where each thread waits during a
 /// stall (at a lock of ours, the title's, or in the system). At the second
 /// report of a stall, three times `LARP_STALL_S` without a frame: a
@@ -398,14 +407,12 @@ pub(crate) fn say(why: &str) {
         taker(1),
         locks.2
     );
-    // Into a file of its own first (`stalls.log` in `LARP_DATA_DIR`):
+    // Into a file of its own first (`logs\stalls.log`, [`log_to`]):
     // if what stopped the title is the log itself (a writer that no
     // longer reads the output), the lines below never come out.
-    if let Some(dir) = std::env::var_os("LARP_DATA_DIR") {
+    if let Some(path) = LOG.get() {
         use std::io::Write;
-        if let Ok(mut file) =
-            std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("stalls.log"))
-        {
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{head}");
             for line in lines.iter().chain(&queues) {
                 let _ = writeln!(file, "  {line}");

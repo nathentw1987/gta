@@ -39,6 +39,31 @@ impl Config {
     pub fn data_subdir(&self, sub: &str) -> Result<PathBuf> {
         subdir(&self.data_dir, sub)
     }
+
+    /// Where larp's own logs go (`crashes.log`, `stalls.log`, `dumps`): `logs`
+    /// beside the data folder, `Larp\logs` with the launcher (where it puts
+    /// `play.log`), else `%LOCALAPPDATA%\larp\logs`. Not created.
+    pub fn logs_dir(&self) -> PathBuf {
+        beside_data(&self.data_dir, "logs")
+    }
+
+    /// Returns the logs folder, creating it, after checking that it is
+    /// outside the source tree.
+    pub fn logs_dir_made(&self) -> Result<PathBuf> {
+        let dir = self.logs_dir();
+        ensure_outside_repo(&dir)?;
+        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+        Ok(dir)
+    }
+}
+
+/// `name` beside the data folder, in its parent; the data folder itself when
+/// it has no parent (a bare drive or a one-part relative path).
+fn beside_data(data_dir: &Path, name: &str) -> PathBuf {
+    match data_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => data_dir.to_path_buf(),
+    }
 }
 
 fn subdir(root: &Path, sub: &str) -> Result<PathBuf> {
@@ -234,5 +259,31 @@ mod tests {
         let inside = Path::new(env!("CARGO_MANIFEST_DIR")).join("pipelines-never-made");
         assert!(cache_dir_at(&inside).is_err());
         assert!(!inside.exists());
+    }
+
+    fn with_data(data_dir: &str) -> Config {
+        Config { data_dir: PathBuf::from(data_dir), ..Config::default() }
+    }
+
+    /// The launcher's `Larp\data` gives `Larp\logs`, where it writes `play.log`.
+    #[test]
+    fn the_logs_folder_is_beside_the_data_folder() {
+        assert_eq!(with_data(r"D:\Games\Larp\data").logs_dir(), PathBuf::from(r"D:\Games\Larp\logs"));
+        assert_eq!(
+            with_data(r"C:\Users\u\AppData\Local\larp\data").logs_dir(),
+            PathBuf::from(r"C:\Users\u\AppData\Local\larp\logs")
+        );
+        assert_eq!(with_data("Larp/data").logs_dir(), PathBuf::from("Larp/logs"));
+    }
+
+    /// A data folder without a parent keeps the logs in itself.
+    #[test]
+    fn a_data_folder_without_a_parent_holds_the_logs_itself() {
+        assert_eq!(with_data("data").logs_dir(), PathBuf::from("data"));
+        assert_eq!(with_data("").logs_dir(), PathBuf::from(""));
+        #[cfg(windows)]
+        assert_eq!(with_data(r"D:\").logs_dir(), PathBuf::from(r"D:\"));
+        #[cfg(not(windows))]
+        assert_eq!(with_data("/").logs_dir(), PathBuf::from("/"));
     }
 }
