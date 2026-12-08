@@ -60,12 +60,27 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+/// Parse the raw filter value. Returns the filter to install (the default
+/// when `raw` is absent or fails to parse) and the raw value when it failed
+/// to parse, so the caller can warn about it.
+fn filter_from(raw: Option<&str>) -> (EnvFilter, Option<&str>) {
+    match raw {
+        None => (EnvFilter::new(DEFAULT), None),
+        Some(v) => match EnvFilter::try_new(v) {
+            Ok(filter) => (filter, None),
+            Err(_) => (EnvFilter::new(DEFAULT), Some(v)),
+        },
+    }
+}
+
 pub fn init() {
-    let filter = std::env::var("LARP_LOG")
+    let raw = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
-        .ok()
-        .and_then(|v| EnvFilter::try_new(v).ok())
-        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+        .ok();
+    let (filter, failed) = filter_from(raw.as_deref());
+    if let Some(v) = failed {
+        eprintln!("larp: LARP_LOG/RUST_LOG value {v:?} could not be parsed; using the default filter");
+    }
     let _ = tracing_subscriber::registry()
         .with(CAP)
         .with(filter)
@@ -75,4 +90,40 @@ pub fn init() {
                 .with_writer(std::io::stderr),
         )
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absent_filter_installs_default_without_warning() {
+        let (filter, warned) = filter_from(None);
+        assert!(warned.is_none(), "absent input must not warn");
+        // The installed filter still matches the default's directives.
+        for directive in DEFAULT.split(',') {
+            assert!(filter.to_string().contains(directive));
+        }
+    }
+
+    #[test]
+    fn valid_filter_installs_without_warning() {
+        let (filter, warned) = filter_from(Some("info"));
+        assert!(warned.is_none(), "a valid filter must not warn");
+        assert_eq!(filter.to_string(), "info");
+    }
+
+    #[test]
+    fn invalid_filter_warns_and_falls_back_to_default() {
+        let raw = "larp_gpu=trac";
+        let (filter, warned) = filter_from(Some(raw));
+        assert_eq!(
+            warned,
+            Some(raw),
+            "an unparseable filter must be reported so init() can warn"
+        );
+        // Fallback keeps the default's directives, not the bad value.
+        assert!(filter.to_string().contains("info"));
+        assert!(!filter.to_string().contains("trac"));
+    }
 }
