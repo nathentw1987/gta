@@ -24,6 +24,19 @@ pub enum Kind {
 
 /// What an option sets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PerfOpt {
+    FastHeapTables,
+    CopyBatch,
+    ViewMirror,
+    ListReuse,
+    ReleaseHeld,
+    TextureAtCache,
+    CopyMemo,
+    ReflexSleep,
+    HighPriority,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     /// A field of the title's settings block, at this offset.
     Field { at: usize, kind: Kind },
@@ -64,6 +77,8 @@ pub enum Target {
     /// `width_at`, the height at `height_at`. Its choices' values are
     /// [`size`]'s.
     OutputSize { width_at: usize, height_at: usize },
+    /// Live-toggleable CPU/GPU host overhead optimization (`larp_hle::perf_flags` / process priority).
+    PerfFlag(PerfOpt),
 }
 
 impl Target {
@@ -86,6 +101,8 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::PerfFlag(PerfOpt::TextureAtCache | PerfOpt::CopyMemo | PerfOpt::HighPriority) => Some("off"),
+            Target::PerfFlag(_) => Some("on"),
         }
     }
 
@@ -106,7 +123,8 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
-            | Target::Language => false,
+            | Target::Language
+            | Target::PerfFlag(_) => false,
         }
     }
 }
@@ -459,6 +477,96 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: Some("LARP_FIRST_PERSON"),
+    },
+    Setting {
+        key: "fast_heap_tables",
+        page: Page::Picture,
+        label: "Fast descriptor table cache",
+        about: "Caches recent SRV/CBV/UAV and sampler heap descriptor table handles across consecutive draws. Applied live.",
+        target: Target::PerfFlag(PerfOpt::FastHeapTables),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_FAST_HEAP_TABLES"),
+    },
+    Setting {
+        key: "opt_copy_batch",
+        page: Page::Picture,
+        label: "Copy-upload batching",
+        about: "Coalesces and batches host texture and buffer upload copies before submission to reduce driver overhead. Applied live.",
+        target: Target::PerfFlag(PerfOpt::CopyBatch),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_OPT_COPY_BATCH"),
+    },
+    Setting {
+        key: "opt_view_mirror",
+        page: Page::Picture,
+        label: "Lock-free descriptor mirror",
+        about: "Reads descriptor records from the lock-free mirror table before falling back to mutex-protected maps. Applied live.",
+        target: Target::PerfFlag(PerfOpt::ViewMirror),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_OPT_VIEW_MIRROR"),
+    },
+    Setting {
+        key: "opt_list_reuse",
+        page: Page::Picture,
+        label: "Command list & scratch reuse",
+        about: "Reuses command allocators and scratch vectors instead of reallocating per frame or command list. Applied live.",
+        target: Target::PerfFlag(PerfOpt::ListReuse),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_OPT_LIST_REUSE"),
+    },
+    Setting {
+        key: "opt_release_held",
+        page: Page::Picture,
+        label: "Deferred COM cleanup",
+        about: "Releases deferred COM keepalive references off the critical wait path on a bounded background reaper. Applied live.",
+        target: Target::PerfFlag(PerfOpt::ReleaseHeld),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_OPT_RELEASE_HELD"),
+    },
+    Setting {
+        key: "texture_at_cache",
+        page: Page::Picture,
+        label: "Per-thread texture address cache",
+        about: "Caches placed texture resource lookups in thread-local storage. Experimental (off by default); applied live.",
+        target: Target::PerfFlag(PerfOpt::TextureAtCache),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_TEXTURE_AT_CACHE"),
+    },
+    Setting {
+        key: "copy_memo",
+        page: Page::Picture,
+        label: "Command-list shadow copy memo",
+        about: "Caches weak references to buffer shadows per command list during upload tracking. Experimental (off by default); applied live.",
+        target: Target::PerfFlag(PerfOpt::CopyMemo),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_COPY_MEMO"),
+    },
+    Setting {
+        key: "reflex_sleep",
+        page: Page::Picture,
+        label: "Reflex pre-tick CPU sleep",
+        about: "Allows Reflex's pre-frame low-latency sleep call. Disable for minimum wait latency at slightly higher CPU/power use. Applied live.",
+        target: Target::PerfFlag(PerfOpt::ReflexSleep),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_REFLEX_SLEEP"),
+    },
+    Setting {
+        key: "high_priority",
+        page: Page::Picture,
+        label: "High CPU process priority",
+        about: "Requests Windows HIGH_PRIORITY_CLASS so background tasks steal fewer frame-pacing cycles. Applied live.",
+        target: Target::PerfFlag(PerfOpt::HighPriority),
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_HIGH_PRIORITY"),
     },
     Setting {
         key: "scaling_mode",

@@ -192,6 +192,41 @@ pub(super) const STARTS: &[Start] = &[
         ],
         first: None,
     },
+    Start {
+        key: "subrender_workers",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.value.default"),
+            ("5", "5"),
+            ("6", "6"),
+            ("7", "7"),
+            ("8", "8"),
+        ],
+        first: Some("LARP_SUBRENDER_WORKERS"),
+    },
+    Start {
+        key: "cpu_cores",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.value.default"),
+            ("fast", "look.cores.fast"),
+            ("title", "look.cores.title"),
+            ("free", "look.cores.free"),
+        ],
+        first: Some("LARP_CORES"),
+    },
+    Start {
+        key: "wait_spin",
+        store: Store::Menu,
+        values: &[
+            ("", "menu.choice.off"),
+            ("25", "25 us"),
+            ("50", "50 us"),
+            ("100", "100 us"),
+            ("200", "200 us"),
+        ],
+        first: Some("LARP_WAIT_SPIN_US"),
+    },
 ];
 
 pub(super) fn start(key: &str) -> Option<usize> {

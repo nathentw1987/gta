@@ -124,6 +124,26 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
+    (
+        "look.tab.performance",
+        &[
+            (
+                "look.section.cpu_live",
+                &[
+                    "fast_heap_tables",
+                    "opt_copy_batch",
+                    "opt_view_mirror",
+                    "opt_list_reuse",
+                    "opt_release_held",
+                    "texture_at_cache",
+                    "copy_memo",
+                    "reflex_sleep",
+                    "high_priority",
+                ],
+            ),
+            ("look.section.cpu_start", &["+subrender_workers", "+cpu_cores", "+wait_spin"]),
+        ],
+    ),
 ];
 
 /// The untested options' tabs, by their keys.
@@ -1762,6 +1782,18 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn performance_tab_includes_cpu_live_and_start_options() {
+        let perf = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.performance")
+            .expect("performance tab");
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"fast_heap_tables")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"high_priority")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"+subrender_workers")));
+        assert!(perf.1.iter().any(|(_, items)| items.contains(&"+wait_spin")));
     }
 
     fn sample(ask_reset: bool) -> View {

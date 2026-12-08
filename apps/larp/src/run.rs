@@ -847,7 +847,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 21] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -941,6 +941,26 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "violet" => Some("violet"),
             "brown" => Some("brown"),
             "midnight" => Some("midnight"),
+            _ => None,
+        }),
+        ("subrender_workers", "LARP_SUBRENDER_WORKERS", |v| match v {
+            "5" => Some("5"),
+            "6" => Some("6"),
+            "7" => Some("7"),
+            "8" => Some("8"),
+            _ => None,
+        }),
+        ("cpu_cores", "LARP_CORES", |v| match v {
+            "fast" => Some("fast"),
+            "title" => Some("title"),
+            "free" => Some("free"),
+            _ => None,
+        }),
+        ("wait_spin", "LARP_WAIT_SPIN_US", |v| match v {
+            "25" => Some("25"),
+            "50" => Some("50"),
+            "100" => Some("100"),
+            "200" => Some("200"),
             _ => None,
         }),
     ];

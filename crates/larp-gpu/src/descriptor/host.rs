@@ -2640,6 +2640,7 @@ fn typeless_as_float(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
+#[cfg(test)]
 fn parse_copy_memo(raw: Option<&str>) -> bool {
     raw.map(str::trim).is_some_and(|v| {
         v.eq_ignore_ascii_case("1")
@@ -2652,14 +2653,7 @@ fn parse_copy_memo(raw: Option<&str>) -> bool {
 /// Whether opt-in per-list thread-local buffer copy memoization (`find_in_list`)
 /// is enabled (`LARP_COPY_MEMO`, default off / `0`; `1`/`on`/`true`/`yes` enables).
 pub(crate) fn copy_memo() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_copy_memo(std::env::var("LARP_COPY_MEMO").ok().as_deref());
-        if on {
-            tracing::info!("descriptor: LARP_COPY_MEMO=1, per-list weak shadow copy memo enabled");
-        }
-        on
-    })
+    crate::perf_flags::copy_memo()
 }
 
 /// Slots in a thread's per-list shadow lookup memo ([`CopyMemo`]).

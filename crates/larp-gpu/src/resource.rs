@@ -3290,6 +3290,7 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
     }
 }
 
+#[cfg(test)]
 fn parse_texture_at_cache(raw: Option<&str>) -> bool {
     raw.map(str::trim).is_some_and(|v| {
         v.eq_ignore_ascii_case("1")
@@ -3302,14 +3303,7 @@ fn parse_texture_at_cache(raw: Option<&str>) -> bool {
 /// Opt-in per-thread cache for [`texture_at`] (`LARP_TEXTURE_AT_CACHE`, default
 /// off / `0`; `1`/`on`/`true`/`yes` enables).
 fn texture_at_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = parse_texture_at_cache(std::env::var("LARP_TEXTURE_AT_CACHE").ok().as_deref());
-        if on {
-            tracing::info!("resource: LARP_TEXTURE_AT_CACHE=1, per-thread texture_at cache enabled");
-        }
-        on
-    })
+    crate::perf_flags::texture_at_cache()
 }
 
 /// Maximum entries kept per thread in [`TextureAtCache`] before clearing.
