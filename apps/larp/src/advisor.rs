@@ -89,8 +89,20 @@ fn parse_smbios_ram_below_rated(data: &[u8]) -> Option<(u16, u16)> {
                 });
             }
         }
-        // Advance past formatted area + double-NUL string section.
-        let mut j = i + len;
+        // Advance past formatted area + string section. Per the SMBIOS spec,
+        // byte 0x12 is the string count and the strings follow the formatted
+        // area. Some non-standard firmware tables instead carry a value there
+        // that behaves as a string-section offset (strings past the formatted
+        // area); scanning from `i + len` on such tables lands inside the next
+        // structure. Treat the byte as an offset only when it is >= the
+        // formatted-area length, so spec-conformant tables (count < len) keep
+        // the old behavior byte-for-byte.
+        let embedded = if len > 0x12 { data[i + 0x12] as usize } else { 0 };
+        let mut j = if embedded != 0 && embedded >= len {
+            i + embedded
+        } else {
+            i + len
+        };
         let mut terminated = false;
         while j + 1 < data.len() {
             if data[j] == 0 && data[j + 1] == 0 {
@@ -158,6 +170,26 @@ mod tests {
             let table = type17(16384, 3200, configured, &[]);
             assert_eq!(parse_smbios_ram_below_rated(&table), None);
         }
+    }
+
+    #[test]
+    fn honors_embedded_string_offset() {
+        // Type 17 with a 0x22-byte formatted area but byte 0x12 (embedded
+        // string offset) = 0x28: strings live after the formatted area,
+        // with padding in between (realistic UEFI layout).
+        let mut first = vec![0u8; 0x22];
+        first[0] = 17;
+        first[1] = 0x22; // formatted-area length
+        first[0x0C..0x0E].copy_from_slice(&16384u16.to_le_bytes());
+        first[0x12] = 0x28; // embedded string offset
+        first[0x15..0x17].copy_from_slice(&3200u16.to_le_bytes());
+        first[0x20..0x22].copy_from_slice(&3200u16.to_le_bytes()); // at rated speed
+        let mut table = first;
+        table.extend_from_slice(&[0u8; 6]); // padding up to the embedded offset
+        table.extend_from_slice(b"DIMM_A1\0\0"); // strings + terminator
+        // Second populated DIMM running below rated speed.
+        table.extend_from_slice(&type17(16384, 3200, 2133, b"DIMM_B2\0"));
+        assert_eq!(parse_smbios_ram_below_rated(&table), Some((2133, 3200)));
     }
 
     #[test]
