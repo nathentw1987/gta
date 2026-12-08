@@ -46,7 +46,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
 
 ## 5-Step Quick Start
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/larpcity/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and keeps saves, settings, and shader cache intact).
+> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/larpcity/larp/releases/latest) (e.g. `larp-v1.1.11-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD Radeon users use the latest **`-amd`** pre-release such as `v1.1.11-amd`) — it is the complete ready-to-run `Larp\` folder (`LarpLauncher.exe`, `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then launch with `LarpLauncher.exe` (or `series-x.cmd` / `series-s.cmd`). The smaller **UPDATE** zip (`~15.7 MB`) is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and `LarpLauncher.exe` while keeping saves, settings, and shader cache intact).
 
 1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
 2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
@@ -56,7 +56,7 @@ Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our
    ```
    Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+5. **Launch via `LarpLauncher.exe`** (native windowless GUI launcher sitting alongside `series-s.cmd` and `series-x.cmd`, which remain untouched as fallbacks) — pick the **Series S** (recommended for 8–12 GB VRAM) or **Series X** (16 GB+ VRAM) profile, toggle Skip Intro, edit `options.ini` and `data/*/settings.ini` (F10) settings before launch, manage shader/pipeline caches, and inspect error diagnostics. You can also launch directly via **`series-s.cmd`** or **`series-x.cmd`**. **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
 ---
 
@@ -128,8 +128,9 @@ Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build T
 ```powershell
 $env:RUSTUP_TOOLCHAIN = 'stable'
 cargo test --workspace
-cargo build --release -p larp
-# Then copy target\release\larp.exe into your Larp\bin\ folder!
+cargo build --release -p larp -p larp-launcher
+# Then copy target\release\larp.exe into Larp\bin\ and target\release\LarpLauncher.exe into Larp\
+# (or stage a full/update folder with .\tools\package-windows.ps1 -OutDir <dir> [-BasePackageDir <Larp-dir>]).
 ```
 
 ### Running a source build in place
