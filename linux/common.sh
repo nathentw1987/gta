@@ -145,7 +145,7 @@ larp_load_launch_ini() {
       [[ -n "${chosen[$key]:-}" ]] && continue
       chosen["$key"]=1
       # An explicit value from the environment or linux.env wins over the file.
-      [[ -v "$key" ]] && continue
+      [[ -n "${!key+x}" ]] && continue
       export "$key=${vals[$key]}"
     done
   done

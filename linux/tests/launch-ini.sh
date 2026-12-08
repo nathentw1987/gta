@@ -42,7 +42,7 @@ value_of() {
   (
     unset "$key"
     larp_load_launch_ini "$@" 2>/dev/null
-    if [[ -v "$key" ]]; then
+    if [[ -n "${!key+x}" ]]; then
       printf '%s' "${!key}"
     else
       printf '<unset>'
