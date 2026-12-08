@@ -28,6 +28,7 @@ macro_rules! assert_layout {
     }};
 }
 
+pub mod exitgame;
 pub mod firstperson;
 mod host;
 pub mod mousehook;
@@ -37,6 +38,7 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod scriptevents;
 pub mod settings;
 pub mod spatial_fallback;
 pub mod vehicle;
