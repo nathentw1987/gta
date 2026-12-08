@@ -31,7 +31,7 @@ pub fn run(
         None => println!("build          unknown ({hash})"),
     }
 
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     // A missing manifest leaves id 0 and no storage quota.
     let manifest =
         std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
@@ -841,7 +841,7 @@ mod prompt_style_tests {
 /// does not give is taken from it. Run before the advisor, mods and title.
 pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Option<u64>, Option<u64>) {
     let Ok(cfg) = larp_core::Config::load() else { return (stream, card) };
-    let title_dir = exe.parent().unwrap_or(Path::new("."));
+    let title_dir = title_dir(exe);
     let manifest = std::fs::read_to_string(title_dir.join("MicrosoftGame.config")).unwrap_or_default();
     let title = larp_hle::runtime::Title::from_manifest(&manifest);
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
@@ -1019,6 +1019,40 @@ fn quiet_title_watchdog(base: usize, hash: &blake3::Hash) -> Option<QuietTitleWa
             );
             None
         }
+    }
+}
+
+/// Directory containing `exe`. `Path::parent` returns `Some("")` for a bare
+/// filename like `game.exe`; map that to `"."` so `std::path::absolute` and
+/// `G:` virtual-drive mounting resolve against the current working directory
+/// instead of an empty root path.
+fn title_dir(exe: &Path) -> &Path {
+    exe.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(test)]
+mod title_dir_tests {
+    use super::title_dir;
+    use std::path::Path;
+
+    #[test]
+    fn bare_filename_resolves_to_current_directory() {
+        let dir = title_dir(Path::new("game.exe"));
+        assert_eq!(dir, Path::new("."));
+        assert!(
+            std::path::absolute(dir).is_ok(),
+            "title_dir must be accepted by std::path::absolute for G: mounting"
+        );
+    }
+
+    #[test]
+    fn explicit_directories_are_preserved() {
+        assert_eq!(title_dir(Path::new(r".\game.exe")), Path::new("."));
+        assert_eq!(title_dir(Path::new(r"sub\game.exe")), Path::new("sub"));
+        assert_eq!(title_dir(Path::new(r"D:\titles\game.exe")), Path::new(r"D:\titles"));
+        assert_eq!(title_dir(Path::new(r"D:\game.exe")), Path::new(r"D:\"));
     }
 }
 
