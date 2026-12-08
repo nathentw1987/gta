@@ -203,7 +203,8 @@ pub fn display_width(text: &str) -> usize {
 
 /// Whether `c` needs whole-string shaping (a joining script, or a
 /// right-to-left one): drawing it one character at a time can only ever
-/// give its isolated form, in left-to-right order.
+/// give its isolated form, in left-to-right order. Only the order within a
+/// span is handled; the panel's own direction is not.
 pub fn needs_shaping(c: char) -> bool {
     let cp = c as u32;
     matches!(

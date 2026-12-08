@@ -202,7 +202,7 @@ pub(super) fn rasterize_span(
     text: &str,
     height_px: u32,
     traditional_cjk: bool,
-) -> Option<(Vec<u8>, u32)> {
+) -> Option<(std::sync::Arc<[u8]>, u32)> {
     #[cfg(windows)]
     {
         windows_gdi::rasterize_span(text, height_px, traditional_cjk)
@@ -237,7 +237,7 @@ pub(super) fn measure_span(
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -375,6 +375,21 @@ mod windows_gdi {
 
     type CacheKey = (char, u32, u32, bool);
     type SpanCacheKey = (String, u32, bool);
+
+    /// Span cache entries kept at most. Shaped spans include live counters
+    /// (the compile panel's "N now, M queued"), so otherwise a cold compile
+    /// adds a measured width and a full coverage mask for every new pair.
+    const SPAN_CACHE_MOST: usize = 512;
+
+    /// Inserts into a span cache, clearing it first once it holds
+    /// [`SPAN_CACHE_MOST`] entries: a few hundred entries is enough, and an
+    /// LRU would cost more than rebuilding the occasional shaped span.
+    fn insert_capped<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, V>, key: K, value: V) {
+        if cache.len() >= SPAN_CACHE_MOST {
+            cache.clear();
+        }
+        cache.insert(key, value);
+    }
 
     pub(super) fn rasterize(
         c: char,
@@ -517,19 +532,23 @@ mod windows_gdi {
         };
 
         let width = width?;
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, width);
+        insert_capped(
+            &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            width,
+        );
         Some(width)
     }
 
-    pub(super) fn rasterize_span(text: &str, height_px: u32, traditional_cjk: bool) -> Option<(Vec<u8>, u32)> {
+    pub(super) fn rasterize_span(text: &str, height_px: u32, traditional_cjk: bool) -> Option<(Arc<[u8]>, u32)> {
         if height_px == 0 || text.is_empty() {
             return None;
         }
-        static CACHE: OnceLock<Mutex<HashMap<SpanCacheKey, (Vec<u8>, u32)>>> = OnceLock::new();
+        static CACHE: OnceLock<Mutex<HashMap<SpanCacheKey, (Arc<[u8]>, u32)>>> = OnceLock::new();
         let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
         let key = (text.to_owned(), height_px, traditional_cjk);
         if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-            return Some(hit.clone());
+            return Some((hit.0.clone(), hit.1));
         }
 
         let width_px = measure_span(text, height_px, traditional_cjk)?;
@@ -621,7 +640,34 @@ mod windows_gdi {
         if !ok {
             return None;
         }
-        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (alpha.clone(), mask_w));
-        Some((alpha, mask_w))
+        let mask: Arc<[u8]> = alpha.into();
+        insert_capped(
+            &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            (mask.clone(), mask_w),
+        );
+        Some((mask, mask_w))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn span_caches_stop_growing_at_the_cap() {
+            let mut widths: HashMap<SpanCacheKey, u32> = HashMap::new();
+            let mut masks: HashMap<SpanCacheKey, (Arc<[u8]>, u32)> = HashMap::new();
+            let mut peak = 0;
+            for n in 0..(SPAN_CACHE_MOST + 100) {
+                let text = format!("{n} الآن، {} في الانتظار", n + 1);
+                let key = (text.clone(), 18, false);
+                insert_capped(&mut widths, key.clone(), n as u32);
+                insert_capped(&mut masks, key, (Arc::from(vec![0u8; 8]), 8));
+                peak = peak.max(widths.len()).max(masks.len());
+            }
+            assert_eq!(peak, SPAN_CACHE_MOST);
+            assert!(widths.len() <= SPAN_CACHE_MOST);
+            assert!(masks.len() <= SPAN_CACHE_MOST);
+        }
     }
 }
