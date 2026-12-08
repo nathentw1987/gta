@@ -82,6 +82,13 @@ unsafe impl Sync for Slot {}
 /// registry grows with the number of distinct stream addresses used, not with the
 /// number of live streams. The heavy contents (impulse response and FFT working
 /// set) are released on deactivation; only the shell is held.
+///
+/// The bound is not enforced by a cap: `max_streams` limits concurrent live
+/// streams, not the shells accumulated over a connection's lifetime. It is
+/// pinned by `churn_keeps_the_active_limit_and_bounded_retention`, which runs
+/// thousands of activate/deactivate cycles and requires exactly one reserved
+/// slot per distinct address used and a live count back at zero, with the
+/// `max_streams` limit still exact afterwards.
 #[derive(Default)]
 struct Registry {
     slots: HashMap<usize, Slot>,
