@@ -1642,6 +1642,33 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
 /// uploads/shadows) is handed to the bounded `larp-reaper` worker when enabled
 /// and within `REAPER_BYTE_BUDGET`, falling back to inline drop otherwise.
 fn bury(finished: u64) {
+    if crate::nsight::capturing() {
+        // Drop finished pooled short-lived command lists before dropping retired COM objects
+        // so Nsight Graphics never serializes an un-reset closed command list referencing an
+        // already-destroyed resource UID (`failed to lookup object from uid`).
+        let dead_small: Vec<SmallList> = {
+            let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                Vec::new()
+            } else {
+                let (done, keep) = std::mem::take(&mut *pool).into_iter().partition(|(n, ..)| *n <= finished);
+                *pool = keep;
+                done
+            }
+        };
+        drop(dead_small);
+        let dead_copy: Vec<CopyList> = {
+            let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.is_empty() {
+                Vec::new()
+            } else {
+                let (done, keep) = std::mem::take(&mut *pool).into_iter().partition(|(n, ..)| *n <= finished);
+                *pool = keep;
+                done
+            }
+        };
+        drop(dead_copy);
+    }
     let done: Vec<(u64, Retired)> = {
         let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
         if retired.is_empty() {
@@ -1678,7 +1705,8 @@ fn bury(finished: u64) {
     let batch_bytes = release_done
         .iter()
         .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
-    if crate::perf_flags::opt_release_held()
+    if !crate::nsight::capturing()
+        && crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -1704,7 +1732,8 @@ fn bury(finished: u64) {
 /// Immediately offloads an already-settled release-only object to `larp-reaper`
 /// when `LARP_OPT_RELEASE_HELD` is active and within budget; else drops inline.
 pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
-    if crate::perf_flags::opt_release_held()
+    if !crate::nsight::capturing()
+        && crate::perf_flags::opt_release_held()
         && bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
     {
@@ -11910,6 +11939,28 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        if crate::nsight::capturing() {
+            // Reset this command list and any auxiliary lists to an empty closed state before
+            // dropping held COM objects so Nsight Graphics never serializes an un-reset list
+            // referencing already-destroyed object UIDs.
+            let reset_empty = |list: &ID3D12GraphicsCommandList| {
+                if let Ok(lease) = crate::allocators::open(crate::allocators::DIRECT, list) {
+                    // SAFETY: `list` was just opened by `allocators::open`.
+                    let _ = unsafe { list.Close() };
+                    lease.closed();
+                }
+            };
+            *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+            reset_empty(&self.list);
+            if let Some(Some(p)) = self.prelude.get() {
+                reset_empty(p);
+            }
+            if let Some(Some(b)) = self.behind.get() {
+                reset_empty(b);
+            }
+            self.clear();
+            return;
+        }
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
