@@ -380,6 +380,9 @@ static OVER: AtomicBool = AtomicBool::new(false);
 /// Once a second (the frame line's): writes the account's line every
 /// [`EVERY`], and at once when the card's use first passes its budget.
 pub(crate) fn second() {
+    // Graphics pipelines no draw asked for in minutes are released, whatever
+    // the log level (its thread starts on the first call).
+    crate::pipeline::release_idle();
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let start = *START.get_or_init(Instant::now);
     let now = start.elapsed().as_millis() as u64;
