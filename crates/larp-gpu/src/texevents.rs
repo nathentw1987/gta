@@ -672,8 +672,8 @@ impl Drop for Hosted {
         by[0].fetch_sub(1, Relaxed);
         by[1].fetch_sub(bytes, Relaxed);
         RETIRED[self.kind].fetch_add(1, Relaxed);
-        // A running submission may still read it.
-        crate::host::retire(texture);
+        // A running submission may still read it; COM Release only.
+        crate::host::retire_release(usize::try_from(bytes).unwrap_or(usize::MAX), texture);
     }
 }
 
@@ -3578,10 +3578,15 @@ pub(crate) struct Upload {
 unsafe impl Send for Upload {}
 
 impl Upload {
-    /// The upload memory it copies from, to hold until its submission
-    /// finished.
-    pub(crate) fn buffer(&self) -> Option<ID3D12Resource> {
-        self.from.as_ref().map(|(buffer, _, _)| buffer.clone())
+    /// Takes the upload buffer and its shape size when present.
+    pub(crate) fn into_buffer(self) -> Option<(ID3D12Resource, usize)> {
+        let (buffer, _, shape) = self.from?;
+        let bytes = shape
+            .footprints
+            .get()
+            .and_then(|f| f.as_ref())
+            .map_or(shape.size, |f| usize::try_from(f.total).unwrap_or(usize::MAX));
+        Some((buffer, bytes))
     }
 
     /// The upload buffer, and per subresource of the host texture the
