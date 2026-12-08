@@ -124,6 +124,10 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Test NVIDIA shader heap launcher
+        shell: pwsh
+        run: ./docs/launchers/tests/test-nvidia-shader-heap-launcher.ps1
+
       - name: Detect docs/locales-only PR (fast path)
         id: filter
         shell: bash
