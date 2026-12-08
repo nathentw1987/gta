@@ -1450,6 +1450,9 @@ impl Presenting {
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
+            if !ran {
+                crate::overlay::resend();
+            }
         }
         if ran {
             self.present();
@@ -1459,7 +1462,12 @@ impl Presenting {
     fn present(&self) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
+        // (Timed only while a panel shows it.)
+        let called = crate::overlay::perf::on().then(std::time::Instant::now);
         crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        if let Some(called) = called {
+            crate::host::present_took(called.elapsed());
+        }
         PRESENTED.fetch_add(1, Relaxed);
     }
 

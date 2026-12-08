@@ -847,7 +847,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 18] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 26] = [
         ("controls", "LARP_CONTROLS", |v| match v {
             "mnk" => Some("mnk"),
             "pad" => Some("pad"),
@@ -917,7 +917,15 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "100" => Some("100"),
             _ => None,
         }),
+        ("panel_system", "LARP_PANEL_SYSTEM", |v| (v == "0").then_some("0")),
+        ("panel_pools", "LARP_PANEL_POOLS", |v| (v == "1").then_some("1")),
+        ("panel_pipelines", "LARP_PANEL_PIPELINES", |v| (v == "1").then_some("1")),
         ("panel_small_detail", "LARP_PANEL_SMALL_DETAIL", |v| (v == "0").then_some("0")),
+        ("panel_hardware", "LARP_PANEL_HARDWARE", |v| (v == "0").then_some("0")),
+        ("panel_picture", "LARP_PANEL_PICTURE", |v| (v == "1").then_some("1")),
+        ("panel_mini_graphs", "LARP_PANEL_MINI_GRAPHS", |v| (v == "1").then_some("1")),
+        ("panel_cost", "LARP_PANEL_COST", |v| (v == "1").then_some("1")),
+        ("panel_submit", "LARP_PANEL_SUBMIT", |v| (v == "1").then_some("1")),
         ("panel_scale", "LARP_PANEL_SCALE", |v| match v {
             "50" => Some("50"),
             "60" => Some("60"),

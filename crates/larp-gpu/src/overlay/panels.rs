@@ -10,10 +10,44 @@ use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 pub enum Part {
     /// The frame time and the 1 % low after the rate (small).
     SmallDetail = 0,
+    /// The card, the processor and their memory (medium).
+    System = 1,
+    /// The card's memory by the layer's pools (medium).
+    Pools = 2,
+    /// The host pipelines made and being made (medium).
+    Pipelines = 3,
+    /// The console the title sees and the PC's parts by name (medium).
+    Hardware = 4,
+    /// The picture: output and scene, upscaler, frame generation, Reflex, HDR (medium).
+    Picture = 5,
+    /// The small graphs of the card's memory, the processor and the PC's memory (medium).
+    MiniGraphs = 6,
+    /// How long the panel takes to paint (medium).
+    Cost = 7,
+    /// The frame's time by what the submitting thread did (medium).
+    Submit = 8,
 }
 
 /// Each part's start variable and key in the menu's file.
-pub const PARTS: [(Part, &str); 1] = [(Part::SmallDetail, "panel_small_detail")];
+pub const PARTS: [(Part, &str); 9] = [
+    (Part::SmallDetail, "panel_small_detail"),
+    (Part::System, "panel_system"),
+    (Part::Pools, "panel_pools"),
+    (Part::Pipelines, "panel_pipelines"),
+    (Part::Hardware, "panel_hardware"),
+    (Part::Picture, "panel_picture"),
+    (Part::MiniGraphs, "panel_mini_graphs"),
+    (Part::Cost, "panel_cost"),
+    (Part::Submit, "panel_submit"),
+];
+
+/// The parts hidden until the menu or the environment shows them.
+const ADVANCED: u32 = 1 << Part::Pools as u32
+    | 1 << Part::Pipelines as u32
+    | 1 << Part::Picture as u32
+    | 1 << Part::MiniGraphs as u32
+    | 1 << Part::Cost as u32
+    | 1 << Part::Submit as u32;
 
 const UNREAD: u32 = u32::MAX;
 /// The hidden parts, a bit each ([`UNREAD`] until the start was read).
@@ -51,6 +85,8 @@ pub fn background() -> [[f32; 3]; 4] {
     COLOURS[usize::from(i).min(COLOURS.len() - 1)].1
 }
 
+/// Bumped at each change, so that the panels are painted again.
+static CHANGES: AtomicU32 = AtomicU32::new(0);
 
 fn var(key: &str) -> Option<String> {
     std::env::var(format!("LARP_{}", key.to_ascii_uppercase())).ok().filter(|v| !v.trim().is_empty())
@@ -73,22 +109,38 @@ fn off(value: &str) -> bool {
     matches!(value.trim(), "0" | "off" | "false")
 }
 
-fn hidden() -> u32 {
+pub(crate) fn hidden() -> u32 {
     let h = HIDDEN.load(Ordering::Acquire);
     if h != UNREAD {
         return h;
     }
-    let read = PARTS.iter().fold(0, |acc, (part, key)| match var(key) {
+    // (All show at first but the advanced ones: the card's pools, the pipelines, the picture's
+    // details, the small graphs, what the submitting thread did and the panel's own cost.)
+    let read = PARTS.iter().fold(ADVANCED, |acc, (part, key)| match var(key) {
         Some(v) if off(&v) => acc | 1 << *part as u32,
-        _ => acc,
+        Some(_) => acc & !(1 << *part as u32),
+        None => acc,
     });
     let _ = HIDDEN.compare_exchange(UNREAD, read, Ordering::AcqRel, Ordering::Acquire);
     HIDDEN.load(Ordering::Acquire)
 }
 
+thread_local! {
+    /// While set, every part shows (the medium panel's size is found with all of them).
+    static ALL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether `part` shows.
 pub fn shows(part: Part) -> bool {
-    hidden() & 1 << part as u32 == 0
+    ALL.with(|a| a.get()) || hidden() & 1 << part as u32 == 0
+}
+
+/// `f` run as if every part showed.
+pub(crate) fn with_all<T>(f: impl FnOnce() -> T) -> T {
+    ALL.with(|a| a.set(true));
+    let out = f();
+    ALL.with(|a| a.set(false));
+    out
 }
 
 /// The corner: whether it is on the right, and whether at the bottom.
@@ -143,6 +195,7 @@ pub fn set(key: &str, value: &str) -> bool {
             let _ = HIDDEN.compare_exchange(now, if off(value) { now | bit } else { now & !bit }, Ordering::AcqRel, Ordering::Acquire);
         }
     }
+    CHANGES.fetch_add(1, Ordering::Relaxed);
     true
 }
 

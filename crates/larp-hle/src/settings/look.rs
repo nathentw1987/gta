@@ -102,6 +102,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
                 &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
             ),
             ("look.section.panel_small", &["+panel_small_detail"]),
+            (
+                "look.section.panel_medium",
+                &[
+                    "+panel_picture",
+                    "+panel_hardware",
+                    "+panel_system",
+                    "+panel_pools",
+                    "+panel_mini_graphs",
+                    "+panel_pipelines",
+                    "+panel_submit",
+                    "+panel_cost",
+                ],
+            ),
         ],
     ),
     (
@@ -971,7 +984,7 @@ pub(super) fn show(s: &State) -> bool {
     if paint(&v, 320, 180).is_none() {
         return false;
     }
-    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h)));
+    larp_gpu::overlay::show_painted(Arc::new(move |w, h| paint(&v, w, h).map(|(w, h, px)| (w, h, Arc::new(px)))));
     true
 }
 

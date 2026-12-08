@@ -1,23 +1,76 @@
-// Ported from the author's own panels for VIctory and Darner (their `hud.rs`): the palette.
-//! What a painted panel is drawn from: the figures of the moment ([`Snapshot`]) and the palette.
+// Ported from the author's own panel (crates/darner-gpu/src/host/hud.rs, their Darner branch).
 
-/// The figures a painted panel is drawn from, taken every half second.
-#[derive(Clone)]
+use super::sensors;
+
+#[derive(Clone, Default)]
 pub(super) struct Snapshot {
-    /// The title's frame rate, its frame time and the 1 % low's rate.
     pub(super) fps: f64,
     pub(super) frame_ms: f64,
+    pub(super) gpu_ms: f64,
+    pub(super) gpu_pct: u32,
+    /// Whether the card's busy share is known (it is not, at times: the panels show a dash).
+    pub(super) gpu_known: bool,
+    pub(super) submit_ms: f64,
+    /// Of a frame, the ms the title slept for Reflex and the ms of the present.
+    pub(super) sleep_ms: f64,
+    pub(super) present_ms: f64,
     pub(super) low1_fps: f64,
-    /// Frame generation: frames shown for each of the title's (0: off), and whether it is AMD's.
-    pub(super) generation: (u32, bool),
+    pub(super) draws: u64,
+    /// Draws a frame recorded but not run (no host pipeline for their shaders yet).
+    pub(super) skipped: u64,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) gpu_name: String,
+    pub(super) vram_dedicated: Option<u64>,    // adapter capacity
+    /// Frames shown for each rendered frame (0: off).
+    pub(super) generation: u32,
     /// The frames a second the screen shows (generated ones included).
     pub(super) screen_fps: f64,
-    /// Whether any frame counts yet (until then the figures show "--").
+    pub(super) cpu_name: String,
+    pub(super) cpu_pct: f32,
+    pub(super) threads: usize,
+    pub(super) sys_ram_used_gb: f64,
+    pub(super) sys_ram_total_gb: f64,
+    /// What upscales the picture, with its mode where known.
+    pub(super) upscaler: String,
+    /// The card's and the processor's sensors.
+    pub(super) hw: sensors::Reading,
     pub(super) counted: bool,
-    pub(super) height: u32,
 }
 
-// Palette (sRGB 0..255), the settings menu's.
+impl Snapshot {
+    /// The milliseconds of a frame the card was busy (the share of its clock), not the time the
+    /// submitting thread waited for it.
+    pub(super) fn gpu_busy_ms(&self) -> f64 {
+        self.frame_ms * f64::from(self.gpu_pct.min(100)) / 100.0
+    }
+
+    /// The milliseconds of a frame the processor side worked: the frame less what it spent asleep
+    /// for Reflex, waiting for the card and in the present (never under the submitting thread's own
+    /// work).
+    pub(super) fn cpu_busy_ms(&self) -> f64 {
+        (self.frame_ms - self.sleep_ms - self.gpu_ms - self.present_ms).max(self.submit_ms)
+    }
+
+    /// The response estimated from those two figures, one after the other (the panels' one
+    /// estimate: the stages overlap, and the real input-to-screen time also depends on the frame
+    /// queue, which is not measured).
+    pub(super) fn latency_ms(&self) -> f64 {
+        self.cpu_busy_ms() + self.gpu_busy_ms()
+    }
+}
+
+pub(super) fn gib(bytes: u64) -> f64 {
+    bytes as f64 / (1u64 << 30) as f64
+}
+
+// The bars' palette.
+
 pub(super) const O_WHITE: [u8; 3] = [255, 255, 255];
+/// Labels, beside their white figures.
 pub(super) const O_LABEL: [u8; 3] = [213, 162, 212];
+/// Something switched off.
+pub(super) const O_OFF: [u8; 3] = [184, 156, 192];
 pub(super) const O_CYAN: [u8; 3] = [253, 116, 175];
+pub(super) const O_AMBER: [u8; 3] = [242, 181, 64];
+pub(super) const O_RED: [u8; 3] = [232, 70, 58];
