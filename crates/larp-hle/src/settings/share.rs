@@ -504,14 +504,25 @@ fn strip_verbatim(text: &str) -> String {
     }
 }
 
-/// `text` in at most `width` columns, its end kept (`...` before it).
+/// `text` in at most `width` columns, its end kept (`...` before it). The
+/// budget is display columns (`larp_core::i18n::display_width`), not
+/// characters: a wide character (CJK) takes two columns, so counting
+/// characters would let a wide path overflow the panel's one line.
 fn shorten_tail(text: &str, width: usize) -> String {
-    let n = text.chars().count();
-    if n <= width {
+    if larp_core::i18n::display_width(text) <= width {
         return text.to_owned();
     }
-    let keep = width.saturating_sub(3);
-    let tail: String = text.chars().skip(n - keep).collect();
+    let keep = width.saturating_sub(larp_core::i18n::display_width("..."));
+    let mut tail = String::new();
+    let mut used = 0usize;
+    for c in text.chars().rev() {
+        let w = larp_core::i18n::char_width(c);
+        if used + w > keep {
+            break;
+        }
+        used += w;
+        tail.insert(0, c);
+    }
     format!("...{tail}")
 }
 
@@ -984,5 +995,11 @@ mod tests {
         let s = shorten_tail(r"C:\Users\someone\AppData\Local\Game\larp-settings-export.ini", 30);
         assert_eq!(s.chars().count(), 30);
         assert!(s.starts_with("...") && s.ends_with("larp-settings-export.ini"), "{s}");
+        // A wide (CJK) path: the budget is columns, not characters, so the
+        // note still fits the panel's one line.
+        let t = "C:\\Users\\\u{5f20}\\\u{4e09}\\larp-settings-export.ini";
+        let s = shorten_tail(t, 30);
+        assert!(larp_core::i18n::display_width(&s) <= 30, "{} is {} columns", s, larp_core::i18n::display_width(&s));
+        assert!(s.ends_with("larp-settings-export.ini"), "{s}");
     }
 }
