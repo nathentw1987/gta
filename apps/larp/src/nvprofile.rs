@@ -2,8 +2,8 @@
 //!
 //! Ported from Darner (`nvprofile.rs`, GPL-3.0-or-later).
 //! The driver keeps the compiled code of every pipeline in a heap of 512 MiB by default.
-//! Setting `0x001ABC0F` to 1024 or 2048 MiB prevents `0x887A0005` (`-2005270523`) Device Lost
-//! crashes without needing NVIDIA Profile Inspector manually.
+//! Setting `0x001ABC0F` to 1024 or 2048 MiB can mitigate Device Lost crashes associated
+//! with the default heap size.
 
 use std::ffi::c_void;
 
@@ -245,13 +245,17 @@ impl Drs {
     }
 
     fn profile_name(&self, handle: Handle) -> Result<String> {
+        Ok(from_unicode(&self.profile_info(handle)?.name))
+    }
+
+    fn profile_info(&self, handle: Handle) -> Result<Box<Profile>> {
         let mut info = zeroed::<Profile>();
         info.version = version::<Profile>(1);
         let status = unsafe { (self.api.get_profile_info)(self.session, handle, &mut *info) };
         if status != OK {
             bail!("NvAPI_DRS_GetProfileInfo failed ({status})");
         }
-        Ok(from_unicode(&info.name))
+        Ok(info)
     }
 
     fn heap(&self, profile: Handle) -> Result<Option<u32>> {
@@ -363,6 +367,41 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
+fn refuse_existing_profile(exe: &str, info: &Profile) -> Result<()> {
+    let name = from_unicode(&info.name);
+    let kind = if info.is_predefined != 0 {
+        "predefined"
+    } else if info.num_apps > 1 {
+        "shared"
+    } else {
+        "existing"
+    };
+    bail!("{exe} belongs to the {kind} profile \"{name}\". Change its shader heap in that profile.");
+}
+
+/// Accept an already configured runner or install the workaround in a new
+/// profile for an unassociated executable. Even a matching profile name
+/// cannot establish ownership of settings created outside this session.
+pub fn install_for_current_exe(mb: u32) -> Result<()> {
+    anyhow::ensure!(SIZES_MB.contains(&mb), "--mb {mb}: use 1024 or 2048");
+    let path = std::env::current_exe()?;
+    let exe = path.file_name().and_then(|name| name.to_str()).context("cannot determine the executable name")?;
+    let bytes = bytes_of(mb);
+    let name = format!("Larp shader heap ({exe})");
+    let drs = Drs::open()?;
+    if let Some((profile, _)) = drs.profile_of(exe)? {
+        if drs.heap(profile)? == Some(bytes) {
+            return Ok(());
+        }
+        let info = drs.profile_info(profile)?;
+        return refuse_existing_profile(exe, &info);
+    }
+    let profile = drs.create_profile(&name)?;
+    drs.add_app(profile, exe)?;
+    drs.set_heap(profile, bytes)?;
+    drs.save()
+}
+
 pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     if !SIZES_MB.contains(&mb) {
         bail!("--mb {mb}: use 1024 or 2048");
@@ -414,6 +453,25 @@ pub fn remove() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_same_name_shared_or_predefined_profile_is_refused() {
+        let exe = "runner.exe";
+        let mut info = zeroed::<Profile>();
+        info.name = *unicode("Larp shader heap (runner.exe)");
+        info.num_apps = 2;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("shared profile \"Larp shader heap (runner.exe)\""), "{refusal}");
+
+        info.num_apps = 1;
+        info.is_predefined = 1;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("predefined profile"), "{refusal}");
+
+        info.is_predefined = 0;
+        let refusal = refuse_existing_profile(exe, &info).unwrap_err().to_string();
+        assert!(refusal.contains("existing profile"), "{refusal}");
+    }
 
     #[test]
     fn a_refused_write_asks_for_an_administrator_prompt() {
