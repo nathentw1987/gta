@@ -106,7 +106,7 @@ impl Panel {
         let edge = self.columns;
         let width = |row: &Row, i: usize| {
             let big = if row.band == Band::Head && i == 0 { 2 } else { 1 };
-            larp_core::i18n::display_width(&row.spans[i].text) as u16 * big
+            span_columns(&row.spans[i].text, big) as u16
         };
         let mut wanted = edge.max(least);
         for row in &self.rows {
@@ -140,6 +140,25 @@ impl Panel {
         self.columns = wanted;
         self
     }
+}
+
+/// Grid columns a span occupies when drawn. ASCII and CJK keep their
+/// character-count widths; a shaping span is measured with GDI at its drawn
+/// height (the ratio of shaped width to cell width does not depend on scale)
+/// and rounded UP, so the columns allotted are never fewer than the ink
+/// needs. Falls back to the character count where there is no GDI to measure
+/// with (non-Windows) or measuring fails.
+pub fn span_columns(text: &str, big: u32) -> u32 {
+    let cell_w = CELL_W * big;
+    if larp_core::i18n::needs_shaping_str(text) {
+        let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+        // Shaped spans are measured at the 1.5x height, so their advance is
+        // ~1.5x the grid width: the layout must make room for the bigger text.
+        if let Some(px) = font::measure_span(text, shaped_glyph_h(big), is_zh_tw) {
+            return ((px + cell_w - 1) / cell_w).max(1);
+        }
+    }
+    larp_core::i18n::display_width(text) as u32 * big
 }
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
@@ -258,6 +277,18 @@ const ROW_H: u32 = 26;
 const TITLE_H: u32 = 34;
 const RULE_H: u32 = 12;
 const MARGIN: u32 = 20;
+
+/// Shaped (joining/RTL) text is drawn 1.5x the grid's glyph height, so Arabic
+/// reads bigger while the grid, the ASCII glyphs and the CJK glyphs stay 1x.
+/// The grid itself never changes: only the shaped mask and its measured
+/// advance are 1.5x.
+const SHAPED_SCALE: f32 = 1.5;
+
+/// The glyph height a shaped span is drawn at: the grid's glyph height times
+/// [`SHAPED_SCALE`]. 27 px at big = 1, 54 px at big = 2 (Head rows).
+fn shaped_glyph_h(big: u32) -> u32 {
+    ((GLYPH_H * big) as f32 * SHAPED_SCALE).round() as u32
+}
 
 /// How a panel is drawn: the scale of its pixels, and its spacing before
 /// scaling.
@@ -447,8 +478,48 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
+    let draw_shaped =
+        |pixels: &mut Vec<[u8; 3]>, text: &str, top: u32, big: u32, col: u32, colour: [u8; 3]| -> bool {
+            // Whole-span path: one shaped mask for the entire span.
+            let cell_h_px = px(GLYPH_H * big).max(1);
+            let shaped_h_px = px(shaped_glyph_h(big)).max(1);
+            let Some((mask, mask_w)) = font::rasterize_span(text, shaped_h_px, is_zh_tw) else {
+                return false;
+            };
+            let x0 = px(look.margin + col * CELL_W);
+            // Centre the taller mask on the cell: half the height difference
+            // above the cell's top. `saturating_sub` guards the picture's top.
+            let y0 = px(top).saturating_sub((shaped_h_px - cell_h_px) / 2);
+            let x1 = (x0 + mask_w).min(width);
+            let y1 = (y0 + shaped_h_px).min(height);
+            for y in y0..y1 {
+                let my = (y - y0) as usize;
+                for x in x0..x1 {
+                    let mx = (x - x0) as usize;
+                    let alpha = mask[my * mask_w as usize + mx];
+                    if alpha > 0 {
+                        // Identical coverage blend to the per-char branch.
+                        let cover = f32::from(alpha) / 255.0;
+                        let at = (y * width + x) as usize;
+                        let under = pixels[at];
+                        pixels[at] = std::array::from_fn(|n| {
+                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round()
+                                as u8
+                        });
+                    }
+                }
+            }
+            true
+        };
     for (column, top, big, text, colour) in texts {
         let mut col = column;
+        if larp_core::i18n::needs_shaping_str(text)
+            && col < u32::from(panel.columns)
+            && draw_shaped(&mut pixels, text, top, big, col, colour)
+        {
+            col += span_columns(text, big);
+            continue;
+        }
         for c in text.chars() {
             let cw = larp_core::i18n::char_width(c) as u32 * big;
             if col + cw > u32::from(panel.columns) {
@@ -1119,7 +1190,10 @@ mod copy {
 
 #[cfg(test)]
 mod tests {
-    use super::{Band, Panel, Row, Span, Tone};
+    use super::{
+        BACKGROUND, Band, CELL_W, GLYPH_H, Look, MARGIN, Panel, Row, Span, Tone, font, raster, shaped_glyph_h,
+        span_columns,
+    };
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {
@@ -1180,5 +1254,87 @@ mod tests {
         };
         let panel = Panel { columns: 29, rows: vec![head] }.fit(0);
         assert_eq!(panel.columns, 29);
+    }
+
+    #[test]
+    fn ascii_and_cjk_span_columns_are_unchanged() {
+        assert_eq!(span_columns("Settings", 1), 8);
+        assert_eq!(span_columns("设置", 1), 4);
+        assert_eq!(span_columns("144", 2), 6); // head-row doubling still applies
+    }
+
+    #[test]
+    fn a_panel_with_an_arabic_label_widens_by_measured_width() {
+        // Mirror the existing "a_long_label_widens_the_panel…" test, but with
+        // an Arabic label: the value must end up clear of the label.
+        let panel = Panel {
+            columns: 30,
+            rows: vec![row(&[(0, "تجميع خطوط الأنابيب"), (24, "46016 / 84251")])],
+        }
+        .fit(0);
+        let label_cols = span_columns("تجميع خطوط الأنابيب", 1);
+        assert!(u32::from(panel.columns) >= label_cols + 2 + 13); // label + FIT_GAP + value
+        assert_eq!(columns(&panel.rows[0])[1], panel.columns - 13);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_shaped_arabic_word_is_narrower_than_its_isolated_letters() {
+        // The direct shaping assertion: eight joined letters advance less
+        // than eight full cells. If the fallback font on the test machine
+        // differs, widen the bound — the property is "measured, not counted".
+        let (_mask, width) = font::rasterize_span("العربية", 18, false).expect("GDI span");
+        assert!(width > 0 && width < 8 * 12);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn an_arabic_panel_rasterizes_with_ink() {
+        let panel = Panel {
+            columns: 30,
+            rows: vec![row(&[(0, "العربية")])],
+        };
+        let picture = raster(&panel, Look::menu(1));
+        assert!(picture.pixels.iter().any(|&p| p != BACKGROUND));
+    }
+
+    /// A shaped span measured at the 1.5x height takes ~1.5x the columns it
+    /// took at 1x: the grid is 1x, the Arabic is 1.5x.
+    #[test]
+    #[cfg(windows)]
+    fn shaped_span_columns_grow_with_the_shaped_height() {
+        let zh = larp_core::i18n::language() == "zh-TW";
+        let plain = font::measure_span("العربية", GLYPH_H, zh).expect("GDI plain");
+        let shaped = font::measure_span("العربية", shaped_glyph_h(1), zh).expect("GDI shaped");
+        assert!(shaped > plain, "1.5x advance ({shaped}px) must exceed the 1x advance ({plain}px)");
+        let cols = span_columns("العربية", 1);
+        assert_eq!(cols, (shaped + CELL_W - 1) / CELL_W, "span_columns must measure at the shaped height");
+        assert!(cols > 0);
+    }
+
+    /// ASCII and CJK are exactly as before (the 1.5x applies to shaping spans only).
+    #[test]
+    fn ascii_span_columns_are_unchanged_by_shaped_scale() {
+        assert_eq!(span_columns("Language", 1), 8);
+        assert_eq!(span_columns("hello", 1), 5);
+    }
+
+    /// The shaped mask is taller than the grid cell: ink must reach below the
+    /// old cell bottom. Panel: 1 plain row, Look::menu(1). Row top y = 20
+    /// (top margin), cell top first = 20 + (26-18)/2 = 24, old cell bottom = 42.
+    /// The 27 px mask spans y = 20..47, so ink must exist below y = 42.
+    #[test]
+    #[cfg(windows)]
+    fn a_shaped_arabic_span_is_taller_than_the_grid_cell() {
+        let panel = Panel { columns: 30, rows: vec![row(&[(0, "العربية")])] };
+        let picture = raster(&panel, Look::menu(1));
+        let width = 2 * MARGIN as usize + 30 * CELL_W as usize;
+        let mut lowest_ink = 0usize;
+        for (i, px) in picture.pixels.iter().enumerate() {
+            if *px != BACKGROUND {
+                lowest_ink = lowest_ink.max(i / width);
+            }
+        }
+        assert!(lowest_ink > 42, "lowest ink at y={lowest_ink}, expected below 42");
     }
 }

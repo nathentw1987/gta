@@ -921,7 +921,7 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     let mut col = 0usize;
     let mut is_first_word = true;
     for word in text.split_whitespace() {
-        let word_w = larp_core::i18n::display_width(word);
+        let word_w = overlay::span_columns(word, 1) as usize;
         let need_space = usize::from(!is_first_word && col > 0);
         if col > 0 && col + need_space + word_w <= width {
             let line = lines.last_mut().expect("one line at least");
@@ -937,6 +937,15 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
             }
             let line = lines.last_mut().expect("one line at least");
             line.push_str(word);
+            col = word_w;
+        } else if larp_core::i18n::needs_shaping_str(word) {
+            // A shaping word must never be broken character by character:
+            // that would re-create isolated forms. Put the whole word on its
+            // own line even if it overflows.
+            if col > 0 {
+                lines.push(String::new());
+            }
+            lines.last_mut().expect("one line at least").push_str(word);
             col = word_w;
         } else {
             // Long CJK run or unspaced token: break on char boundaries by display width.
@@ -981,6 +990,16 @@ fn rule() -> Row {
     row(Band::Rule, Vec::new())
 }
 
+/// The column an option row's value starts at: VALUE_AT, unless the label
+/// runs past it, in which case the value stands one column clear of the
+/// label's end. A 1.5x Arabic label can be wider than the 32 columns between
+/// LABEL_AT and VALUE_AT. The when-column is dropped when the value then has
+/// no room (see `show_classic`).
+fn value_column(label: &str) -> u16 {
+    let label_cols = overlay::span_columns(label, 1) as u16;
+    u16::max(VALUE_AT, LABEL_AT + label_cols + 1)
+}
+
 fn when_text(when: When) -> (&'static str, Tone) {
     match when {
         When::Now => (larp_core::i18n::text("menu.when.now"), Tone::Now),
@@ -1008,7 +1027,7 @@ fn title_row(page: usize) -> Row {
     ];
     let tabs_width: u16 = page_names
         .iter()
-        .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
+        .map(|name| overlay::span_columns(name, 1) as u16 + 4)
         .sum();
     let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
     for (i, name) in page_names.iter().enumerate() {
@@ -1018,7 +1037,7 @@ fn title_row(page: usize) -> Row {
         } else {
             format!(" {name} ")
         };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
+        let width = overlay::span_columns(&text, 1) as u16 + 2;
         title.push(span(column, text, tone));
         column += width;
     }
@@ -1222,7 +1241,9 @@ fn show_controls(s: &State) {
     } else {
         "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    for line in wrap(hints, (COLUMNS - 2) as usize).into_iter().take(2) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
+    }
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
@@ -1287,10 +1308,12 @@ fn show_classic(s: &State) {
         }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
-        let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
+        let label = setting_label(opt.def);
+        let value_at = value_column(label);
+        let mut spans = vec![span(LABEL_AT, label, label_tone)];
         match (&opt.env, s.menu.edit.filter(|_| selected)) {
             (Some((text, _)), _) => {
-                spans.push(span(VALUE_AT, text.clone(), Tone::Fixed));
+                spans.push(span(value_at, text.clone(), Tone::Fixed));
                 spans.push(span(
                     WHEN_AT,
                     larp_core::i18n::text("menu.when.env"),
@@ -1299,7 +1322,7 @@ fn show_classic(s: &State) {
             }
             (None, Some(e)) => {
                 spans.push(span(
-                    VALUE_AT,
+                    value_at,
                     format!("< {} >", opt.display_text(pick(e))),
                     Tone::Value,
                 ));
@@ -1307,13 +1330,15 @@ fn show_classic(s: &State) {
                 spans.push(span(WHEN_AT, w, t));
             }
             (None, None) => {
-                spans.push(span(VALUE_AT, opt.display_text(opt.wanted), Tone::Value));
+                spans.push(span(value_at, opt.display_text(opt.wanted), Tone::Value));
                 let (w, t) = when_text(opt.when(s.live));
                 spans.push(span(WHEN_AT, w, t));
             }
         }
         // A value longer than its column: the when-column gives way to it.
-        if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
+        if spans.iter().any(|sp| {
+            sp.column == value_at && overlay::span_columns(&sp.text, 1) as u16 >= WHEN_AT.saturating_sub(value_at)
+        }) {
             spans.retain(|sp| sp.column != WHEN_AT);
         }
         rows.push(row(
@@ -1387,7 +1412,9 @@ fn show_classic(s: &State) {
     } else {
         larp_core::i18n::text("menu.hints.browse")
     };
-    rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+    for line in wrap(hints, (COLUMNS - 2) as usize).into_iter().take(2) {
+        rows.push(row(Band::Plain, vec![span(1, line, Tone::Dim)]));
+    }
     overlay::show(Panel {
         columns: COLUMNS,
         rows,
@@ -1540,5 +1567,57 @@ mod dialog_cap_tests {
             assert!(!s.menu.open, "a held key opened the menu: {action:#x}");
             assert!(s.menu.dialog_release.is_none());
         }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    // These mirror the Arabic values in `locales/ar.json`; `i18n::text` reads
+    // the active (English) catalog in unit tests, so measure the Arabic text
+    // directly instead.
+    const AR_RESET: &str = "فورًا، مع إعادة ضبط";
+    const AR_HINTS_BROWSE: &str =
+        "أعلى/أسفل للتحرك   يمين/يسار للصفحة   A/Enter للتغيير   B/Esc للإغلاق   F10 للإخفاء";
+
+    #[test]
+    fn short_labels_keep_the_fixed_value_column() {
+        assert_eq!(value_column("Language"), VALUE_AT);
+        assert_eq!(value_column("Resolution"), VALUE_AT);
+    }
+
+    #[test]
+    fn a_long_arabic_label_moves_its_value_out() {
+        let label = "مسافة الخامات، مواد عالية التفاصيل";
+        let moved = value_column(label);
+        let expected = u16::max(VALUE_AT, LABEL_AT + larp_gpu::overlay::span_columns(label, 1) as u16 + 1);
+        assert_eq!(moved, expected, "value column must be max(VALUE_AT, label end + 1)");
+        // A label wider than the gap pushes the value out.
+        let long = "مسافة الخامات، مواد عالية التفاصيل مسافة الخامات، مواد عالية التفاصيل";
+        assert!(value_column(long) > VALUE_AT, "a label wider than the gap did not move the value");
+    }
+
+    #[test]
+    fn wrapped_arabic_lines_fit_the_panel() {
+        // Every wrapped line, measured at its drawn (1.5x) width, fits in
+        // COLUMNS - 2. On non-Windows span_columns falls back to
+        // display_width, so the test holds on both platforms.
+        for line in wrap(AR_HINTS_BROWSE, (COLUMNS - 2) as usize) {
+            assert!(larp_gpu::overlay::span_columns(&line, 1) <= (COLUMNS - 2) as u32);
+        }
+    }
+
+    #[test]
+    fn the_reset_when_text_fits_its_column() {
+        // WHEN_AT = 60, panel edge 76: 16 columns of room. If this fails,
+        // the ar.json translation of menu.when.reset is too long and must be
+        // shortened (it clips at the panel edge in-game).
+        let width = larp_gpu::overlay::span_columns(AR_RESET, 1);
+        assert!(
+            width <= (COLUMNS - WHEN_AT) as u32,
+            "menu.when.reset is {width} columns, room is {}",
+            COLUMNS - WHEN_AT
+        );
     }
 }
