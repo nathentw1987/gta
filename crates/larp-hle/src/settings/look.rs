@@ -106,7 +106,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.memory",
-        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv"])],
+        &[("look.section.memory", &["+stream_budget", "+card_budget", "*heap", "nvapi_cvv", "+heap_scatter"])],
     ),
     (
         "look.tab.upscaling",
@@ -1762,6 +1762,21 @@ mod tests {
                 .iter()
                 .any(|(_, items)| items.contains(&"*keyboard_driving"))
         );
+    }
+
+    #[test]
+    fn memory_tab_includes_heap_scatter_toggle() {
+        let memory = LAYOUT
+            .iter()
+            .find(|(tab, _)| *tab == "look.tab.memory")
+            .expect("memory tab");
+        assert!(
+            memory
+                .1
+                .iter()
+                .any(|(_, items)| items.contains(&"+heap_scatter"))
+        );
+        assert!(super::super::extra::start("heap_scatter").is_some());
     }
 
     fn sample(ask_reset: bool) -> View {
