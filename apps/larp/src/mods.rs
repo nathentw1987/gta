@@ -178,6 +178,19 @@ fn should_use_builtin_unlocker(has_dll: bool, explicit_dll: bool, arch: larp_hle
     !has_dll && !explicit_dll && arch != larp_hle::mfg::Arch::AmpereTuring
 }
 
+/// Whether the DLSSG-SM86 proxy (`version.dll` with its `dlssg_sm86.ini`) is
+/// in `dir` and not switched off by `Enabled=0`.
+fn sm86_proxy_in(dir: &Path) -> bool {
+    dir.join("version.dll").is_file()
+        && std::fs::read_to_string(dir.join("dlssg_sm86.ini")).is_ok_and(|ini| {
+            !ini.lines().any(|line| {
+                line.replace(' ', "")
+                    .trim_end()
+                    .eq_ignore_ascii_case("Enabled=0")
+            })
+        })
+}
+
 /// Loads MFG Unlocker before D3D12 / Streamline initialization when
 /// requested, and picks the frame generation backend it works with
 /// ([`fg_choice`]).
@@ -199,6 +212,21 @@ pub fn load_mfg() {
     }
     let backend_named = std::env::var_os("LARP_FG_BACKEND").is_some_and(|v| !v.to_string_lossy().trim().is_empty());
     let streamline = larp_hle::slfg::find_runtime();
+    // Two NGX hooks in one process: NGX then does not initialise (0xBAD00007),
+    // and DLSS upscaling is lost along with frame generation.
+    if !explicit_dll
+        && arch == larp_hle::mfg::Arch::AmpereTuring
+        && std::env::current_exe().is_ok_and(|exe| exe.parent().is_some_and(sm86_proxy_in))
+    {
+        if !backend_named && streamline.is_ok() {
+            larp_hle::slfg::prefer();
+        }
+        tracing::warn!(
+            "MFG Unlocker (external) not loaded: the DLSSG-SM86 version.dll beside larp.exe already \
+             provides DLSS frame generation, and with both loaded NGX fails to initialise (0xBAD00007)"
+        );
+        return;
+    }
     let has_proxy = dll.is_some() || beside_proxy.is_some();
     let choice = fg_choice(true, backend_named, streamline.is_ok(), has_proxy);
     if let Some(missing) = choice.warn {
@@ -768,6 +796,20 @@ mod fg_choice_tests {
         assert!(!should_use_builtin_unlocker(false, true, Arch::Ada));
         assert!(!should_use_builtin_unlocker(false, true, Arch::Blackwell));
         assert!(!should_use_builtin_unlocker(true, false, Arch::Ada));
+    }
+
+    #[test]
+    fn sm86_proxy_is_seen_only_when_complete_and_enabled() {
+        let dir = std::env::temp_dir().join(format!("larp-sm86-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!sm86_proxy_in(&dir));
+        std::fs::write(dir.join("version.dll"), b"").unwrap();
+        assert!(!sm86_proxy_in(&dir), "another version.dll proxy, no ini");
+        std::fs::write(dir.join("dlssg_sm86.ini"), "[General]\r\nEnabled=1\r\n").unwrap();
+        assert!(sm86_proxy_in(&dir));
+        std::fs::write(dir.join("dlssg_sm86.ini"), "[General]\r\nEnabled = 0\r\n").unwrap();
+        assert!(!sm86_proxy_in(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
