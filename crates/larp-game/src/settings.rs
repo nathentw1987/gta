@@ -666,4 +666,22 @@ mod renamed_tests {
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
         }
     }
+
+    /// `settings::menu::setting_label` and `setting_about` read
+    /// `setting.<key>.label` / `setting.<key>.about` and fall back to the
+    /// hard-coded English in `SETTINGS` when the catalog has no such key. A
+    /// missing key is therefore invisible on `en`, but leaves that row in
+    /// English in every other language, so both have to be in the catalogs.
+    #[test]
+    fn every_option_has_a_catalogued_label_and_about() {
+        for s in SETTINGS.iter() {
+            for (suffix, english) in [("label", s.label), ("about", s.about)] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(
+                    larp_core::i18n::lookup(&key).is_some(),
+                    "no locale carries {key:?}; the row falls back to English {english:?}"
+                );
+            }
+        }
+    }
 }
