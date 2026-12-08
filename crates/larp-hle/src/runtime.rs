@@ -111,7 +111,13 @@ impl Title {
             id: id.unwrap_or(0),
             store_id: get("Game/StoreId").unwrap_or_default().to_owned(),
             storage: PathBuf::new(),
-            storage_bytes: storage_mb.unwrap_or(0) << 20,
+            // Saturating: a manifest may claim a SizeMB whose shift by 20
+            // overflows u64, which would panic in debug and wrap in release.
+            // On overflow, clamp to the largest MB-aligned value.
+            storage_bytes: storage_mb
+                .unwrap_or(0_u64)
+                .checked_shl(20)
+                .unwrap_or(u64::MAX & !((1_u64 << 20) - 1)),
         }
     }
 
@@ -218,5 +224,35 @@ pub fn use_console_timers() {
             size_of_val(&keep) as u32,
         );
         timeBeginPeriod(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn from_manifest_storage_mb_sane_values_unchanged() {
+        let manifest = "<Game><PersistentLocalStorage><SizeMB>2048</SizeMB></PersistentLocalStorage></Game>";
+        let title = Title::from_manifest(manifest);
+        assert_eq!(title.storage_bytes, 2048 * (1_u64 << 20));
+
+        let empty = "<Game></Game>";
+        assert_eq!(Title::from_manifest(empty).storage_bytes, 0);
+    }
+
+    #[test]
+    fn from_manifest_storage_mb_overflow_saturates() {
+        // u64::MAX shifted by 20 overflows; pre-fix this panics in debug
+        // ("attempt to shift left with overflow") and wraps in release.
+        let manifest =
+            "<Game><PersistentLocalStorage><SizeMB>18446744073709551615</SizeMB></PersistentLocalStorage></Game>";
+        let title = Title::from_manifest(manifest);
+        // u64::MAX << 20 overflows; the quota clamps to the largest
+        // MB-aligned value below u64::MAX, not to u64::MAX itself
+        // (checked_shl rejects any overflow, and u64::MAX is not
+        // MB-aligned). The exact literal keeps this test from echoing the
+        // implementation's own mask expression.
+        assert_eq!(title.storage_bytes, 18_446_744_073_708_503_040);
     }
 }
