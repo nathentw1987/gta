@@ -2956,15 +2956,17 @@ fn eval_buttons(
     let in_vehicle = driving;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    // back in Cinematic / non-gameplay vehicle cameras (Auto Drive, bodyshop
+    // upgrade menus). Keep Xbox B (Classic PC's default `reload = CTRL`, Back /
+    // Exit) unsuppressed so Ctrl still closes the phone and exits vehicle menus.
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let lean_active = driving && !cinematic;
+    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
-        .filter(|&&(vk, _)| {
-            !(driving && lean_key(vk))
+        .filter(|&&(vk, bit)| {
+            !(lean_active && lean_key(vk) && bit != B)
                 && !(handbrake_active && vk == cfg.handbrake_vk)
                 // Horn / radio keys do that, not their on-foot action, at the wheel.
                 && !(in_vehicle
@@ -3059,8 +3061,8 @@ fn apply_driving_overrides(
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
+        *left_y = on(0x10) - on(0x11);
     }
-    *left_y = on(0x10) - on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -4068,6 +4070,66 @@ mod tests {
         mb_cfg.handbrake_vk = 0x05;
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+    }
+
+    #[test]
+    fn classic_ctrl_sends_b_while_driving_and_in_cinematic_vehicle_menus() {
+        let cfg = build_bindings(&preset_entries(Profile::Classic));
+        for vk in [0xA2u8, 0xA3u8] {
+            let ctrl = [ks(vk)];
+            // Driving normally (e.g. phone open): Classic PC Ctrl (`reload` -> B) stays active.
+            assert_ne!(
+                eval_buttons(&cfg, &ctrl, 0, true, false, false) & B,
+                0,
+                "Classic PC Ctrl (0x{vk:02X}) must still emit Xbox B while driving"
+            );
+            // Non-gameplay / cinematic vehicle camera (e.g. bodyshop upgrade menu): Ctrl emits B
+            // and does not hijack left_y with lean.
+            let mut buttons = eval_buttons(&cfg, &ctrl, 0, true, true, false);
+            assert_ne!(
+                buttons & B,
+                0,
+                "Classic PC Ctrl (0x{vk:02X}) must emit Xbox B in non-gameplay vehicle cameras"
+            );
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
+            apply_driving_overrides(&cfg, &ctrl, 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, 0.25, "cinematic/bodyshop mode must not overwrite left_y with Shift/Ctrl lean");
+        }
+        // Classic PC Shift (`crouch` -> LS) still suppresses horn during normal driving lean,
+        // and yields back in non-gameplay cameras.
+        let shift = [ks(0xA0)];
+        assert_eq!(
+            eval_buttons(&cfg, &shift, 0, true, false, false) & LEFT_STICK,
+            0,
+            "Classic PC Shift lean should keep suppressing on-foot LS binding while driving"
+        );
+        assert_ne!(
+            eval_buttons(&cfg, &shift, 0, true, true, false) & LEFT_STICK,
+            0,
+            "Shift should yield back to its normal binding in non-gameplay vehicle cameras"
+        );
+    }
+
+    #[test]
+    fn modern_ctrl_still_suppresses_horn_while_leaning() {
+        let cfg = default_bindings();
+        for vk in [0xA2u8, 0xA3u8] {
+            let ctrl = [ks(vk)];
+            let mut buttons = eval_buttons(&cfg, &ctrl, 0, true, false, false);
+            assert_eq!(
+                buttons & LEFT_STICK,
+                0,
+                "Modern PC Ctrl (0x{vk:02X}) lean must keep suppressing on-foot LS binding"
+            );
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&cfg, &ctrl, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            assert_eq!(ly, -1.0, "Modern PC Ctrl must still lean back while driving");
+            assert_ne!(
+                eval_buttons(&cfg, &ctrl, 0, true, true, false) & LEFT_STICK,
+                0,
+                "Modern PC Ctrl should yield back in non-gameplay vehicle cameras"
+            );
+        }
     }
 
     #[test]
