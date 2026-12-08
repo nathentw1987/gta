@@ -97,6 +97,7 @@
 //!   It binds nothing.
 
 mod alike;
+mod barrier_loops;
 mod bitcode;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
@@ -518,14 +519,39 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: emit");
     ir::with_gone(by_hash::stripped_gone(c), || {
-        match emit_forms(c, native, p, st, io, res) {
+        let forms = || match emit_forms(c, native, p, st, io, res) {
             // A descriptor only measured: once more with eight-dword loads taken for 2D
             // images ([`lower::with_measured_descriptors`]).
             Err(ShaderError::Unsupported { what, .. }) if what == lower::ONLY_DATA => {
                 lower::with_measured_descriptors(|| emit_forms(c, native, p, st, io, res))
             }
             r => r,
-        }
+        };
+        let outer = barrier_loops::begin();
+        let r = forms();
+        // (`LARP_SHADER_BARRIER_LOOPS=1`) a split form had a group barrier in a loop the halves
+        // may leave apart: every split form was refused from then on. A form that took the
+        // program is exact (lane pairs, 64-lane host waves); else the lane-pairs form, group
+        // memory allowed; else the forms as before.
+        let r = match (barrier_loops::found(), r) {
+            (Some(_), Err(_)) => {
+                let paired = barrier_loops::exact(|| {
+                    let _rules = by_hash::enter(by_hash::rules(c));
+                    let _hash = by_hash::enter_hash(by_hash::hash(c));
+                    let _lowering = by_hash::enter_lowering(by_hash::lowering(c));
+                    lane_pairs(c, native, p)
+                });
+                match paired {
+                    Ok((shader, wave)) if wave != Some(64) => {
+                        Ok(shader)
+                    }
+                    _ => barrier_loops::unchecked(forms),
+                }
+            }
+            (_, r) => r,
+        };
+        barrier_loops::end(outer);
+        r
     })
 }
 
@@ -1051,6 +1077,16 @@ fn emit_program(
         mesh_stride,
     };
     let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    // (`LARP_SHADER_BARRIER_LOOPS=1`) a form whose host waves each carry half a console wave,
+    // with a group barrier in a loop they may leave at different rounds: refused
+    let split = native.stage == HwStage::Cs
+        && native.wave64
+        && host_uses_wave32()
+        && !lower::in_lane_pairs()
+        && l.wave_size != Some(64);
+    if barrier_loops::applies(split) && barrier_loops::check(p, st, &l.meets, l.local_waves).is_err() {
+        return Err(ShaderError::Unsupported { offset: 0, what: barrier_loops::REFUSED });
+    }
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
