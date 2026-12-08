@@ -934,6 +934,27 @@ pub(super) fn rumble_report(
     rumble_report_with_lightbar(pad, bluetooth, length, low, high, triggers, None)
 }
 
+/// Extra PlayStation output-report options beyond motors, triggers, and light bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OutputOptions {
+    /// Whether this pad holds a console pad slot (its rumble motors are ours).
+    /// When `false` (output-only mode alongside an XInput remapper such as
+    /// Steam Input or DS4Windows), rumble flags are omitted so the remapper
+    /// keeps motor control while triggers and light bar still reach the pad.
+    pub motors: bool,
+    /// Rolling 4-bit sequence number for DualSense Bluetooth `0x31` reports.
+    pub seq: u8,
+}
+
+impl Default for OutputOptions {
+    fn default() -> Self {
+        Self {
+            motors: true,
+            seq: 0,
+        }
+    }
+}
+
 pub(super) fn rumble_report_with_lightbar(
     pad: Sony,
     bluetooth: bool,
@@ -942,6 +963,29 @@ pub(super) fn rumble_report_with_lightbar(
     high: u16,
     triggers: Triggers,
     lightbar: Option<[u8; 3]>,
+) -> Vec<u8> {
+    output_report(
+        pad,
+        bluetooth,
+        length,
+        low,
+        high,
+        triggers,
+        lightbar,
+        OutputOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn output_report(
+    pad: Sony,
+    bluetooth: bool,
+    length: usize,
+    low: u16,
+    high: u16,
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+    options: OutputOptions,
 ) -> Vec<u8> {
     let (low, high) = ((low >> 8) as u8, (high >> 8) as u8);
     let min_usb = if pad == Sony::DualSense && lightbar.is_some() {
@@ -958,7 +1002,7 @@ pub(super) fn rumble_report_with_lightbar(
         }
         (Sony::DualSense, true) => {
             r[0] = 0x31;
-            r[1] = 0x00; // sequence 0
+            r[1] = (options.seq & 0xF) << 4;
             r[2] = 0x10; // the tag Sony's driver sends
             3
         }
@@ -972,18 +1016,21 @@ pub(super) fn rumble_report_with_lightbar(
             3
         }
     };
-    // DualSense: compatible vibration and haptics select, plus the triggers
-    // that carry an effect. DualShock 4: motors, plus RGB light bar when set.
-    r[common] = match pad {
-        Sony::DualSense => 0x03,
-        Sony::DualShock4 => 0x01,
-    };
-    let motors = match pad {
-        Sony::DualSense => common + 2,
-        Sony::DualShock4 => common + 3,
-    };
-    r[motors] = high;
-    r[motors + 1] = low;
+    // DualSense: compatible vibration and haptics select (omitted when a
+    // remapper owns the pad's motors), plus triggers and light bar.
+    // DualShock 4: motors (when owned), plus RGB light bar when set.
+    if options.motors {
+        r[common] = match pad {
+            Sony::DualSense => 0x03,
+            Sony::DualShock4 => 0x01,
+        };
+        let motors = match pad {
+            Sony::DualSense => common + 2,
+            Sony::DualShock4 => common + 3,
+        };
+        r[motors] = high;
+        r[motors + 1] = low;
+    }
     match pad {
         Sony::DualSense => {
             if triggers.right[0] != 0 {
@@ -1051,7 +1098,9 @@ pub(super) fn release_report(
 }
 
 #[cfg(windows)]
-pub(super) use host::{hid_paths, pads_into, rumble, stop_rumble};
+pub(super) use host::{hid_paths, owners, pads_into, rumble, stop_rumble};
+#[cfg(all(windows, test))]
+pub(super) use host::{insert_unowned_test_pad, pad_owned_for_test, remove_test_pad};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -1191,10 +1240,10 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
-        clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
-        release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
-        sync_active_hooks, triggers,
+        CONNECTED_NOW, DONGLE, OutputOptions, PadState, RELEASING, SONY, Sony, Triggers,
+        apply_split_click, clear_effects, dongle_empty, effect_off, enabled, lightbar, mac,
+        output_report, parse, raw_clicks, release_report, resolve_trigger_transition,
+        rumble_report_with_lightbar, serial_mac, sync_active_hooks, triggers,
     };
 
     /// How often to look for newly connected pads.
@@ -1209,6 +1258,9 @@ mod host {
     /// The longest a reader waits for a rumble report to go out before it
     /// gives up on it and reads on.
     const WRITE_MS: u32 = 100;
+
+    /// Backoff before retrying an output report the pad did not take.
+    const WRITE_RETRY: Duration = Duration::from_millis(250);
 
     struct Pad {
         /// This connection's: a pad that reconnects gets a new one.
@@ -1227,6 +1279,10 @@ mod host {
         /// The motor speeds (low, high) the title asked for last; the
         /// reader sends them when they change.
         rumble: (u16, u16),
+        /// Whether this pad currently owns a console pad slot (its input comes
+        /// from HID here). When `false`, the pad is open for output only (an
+        /// XInput remapper such as Steam Input or DS4Windows owns its motors).
+        owned: bool,
         /// Set by the reader once it leaves the read loop to send its final
         /// exit release report, so a retry cancel cannot abort that write.
         releasing: bool,
@@ -1278,6 +1334,29 @@ mod host {
         LazyLock::force(&STARTED);
         let pads = lock();
         fill_states(&pads, out)
+    }
+
+    /// Marks which open PlayStation pads hold console pad slots (`slots` holds
+    /// connection IDs, or `u64::MAX` for empty/XInput slots). Unowned pads stay
+    /// open for output (adaptive triggers, light bar) while leaving rumble
+    /// motors to the XInput remapper.
+    pub(in super::super) fn owners(slots: &[u64]) {
+        let mut pads = lock();
+        for pad in pads.iter_mut() {
+            pad.owned = slots.contains(&pad.id);
+        }
+        if pads.iter().any(|pad| !pad.owned && pad.state.is_some()) {
+            static TOLD: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !TOLD.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    "PlayStation pad open for output only: XInput supplies the input (a remapper \
+                     such as Steam Input or DS4Windows?), so its motors stay the remapper's while \
+                     triggers and light bar still reach the pad. LARP_DUALSENSE=1 reads it over \
+                     HID too; 0 leaves it alone"
+                );
+            }
+        }
     }
 
     /// Asks pad `id` (a connection id from [`pads_into`]) to run its motors at
@@ -1362,10 +1441,36 @@ mod host {
             state: None,
             touch_pulse: None,
             rumble: (0x8000, 0x4000),
+            owned: true,
             releasing,
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn insert_unowned_test_pad(id: u64) {
+        lock().push(Pad {
+            id,
+            handle: 0,
+            path: Vec::new(),
+            mac: None,
+            state: Some(PadState::default()),
+            touch_pulse: None,
+            rumble: (0, 0),
+            owned: false,
+            releasing: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn pad_owned_for_test(id: u64) -> Option<bool> {
+        lock().iter().find(|pad| pad.id == id).map(|pad| pad.owned)
+    }
+
+    #[cfg(test)]
+    pub(in super::super) fn remove_test_pad(id: u64) {
+        lock().retain(|pad| pad.id != id);
     }
 
     #[cfg(test)]
@@ -1383,6 +1488,7 @@ mod host {
             state,
             touch_pulse,
             rumble: (0, 0),
+            owned: true,
             releasing: false,
         };
         let t0 = Instant::now();
@@ -1621,6 +1727,7 @@ mod host {
                             state: None,
                             touch_pulse: None,
                             rumble: (0, 0),
+                            owned: false,
                             releasing: false,
                         });
                         id
@@ -1689,14 +1796,14 @@ mod host {
             bluetooth,
         } = link;
         // Sets the state (and optional touchpad pulse update), returning the
-        // motor speeds the title wants.
+        // motor speeds and slot ownership for this pad.
         let set = |state: Option<PadState>, pulse: Option<Option<(u32, Instant)>>| {
             lock().iter_mut().find(|pad| pad.id == id).map(|pad| {
                 pad.state = state;
                 if let Some(pulse) = pulse {
                     pad.touch_pulse = pulse;
                 }
-                pad.rumble
+                (pad.rumble, pad.owned)
             })
         };
         let touchpad_mode = super::super::touchpad::mode();
@@ -1708,9 +1815,11 @@ mod host {
                 CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()),
             )
         };
-        // The speeds and effects the pad was sent last (a new connection's
-        // motors are still) and the ones the title wants.
+        // The speeds, flags, and effects the pad was sent last (a new
+        // connection's motors are still) and the ones the title wants.
         let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        let mut owned = false;
+        let mut sent_motors = true;
         // A pad keeps the last trigger effect it was sent (a run that ended,
         // or crashed, with one set leaves it stiff); as if one were set, so
         // the first report releases both triggers.
@@ -1719,6 +1828,8 @@ mod host {
             right: [0xFF; 11],
         };
         let mut sent_lightbar: Option<[u8; 3]> = None;
+        let mut seq = 0u8;
+        let mut retry_at: Option<Instant> = None;
         let mut write_failed = false;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
@@ -1733,15 +1844,17 @@ mod host {
             let wanted_triggers = triggers();
             let lightbar = lightbar();
             let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let state_changed = (owned && wanted != sent)
+                || owned != sent_motors
+                || wanted_triggers != sent_triggers
+                || need_lightbar;
+            if state_changed
                 && reports.output > 0
                 && !wrote.is_null()
+                && retry_at.is_none_or(|at| Instant::now() >= at)
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
-                let report = rumble_report_with_lightbar(
+                let report = output_report(
                     kind,
                     bluetooth,
                     reports.output,
@@ -1749,15 +1862,28 @@ mod host {
                     wanted.1,
                     outgoing_triggers,
                     lightbar,
+                    OutputOptions {
+                        motors: owned,
+                        seq,
+                    },
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
-                    write_failed = true;
-                    tracing::info!(
-                        pad = kind.name(),
-                        bluetooth,
-                        "a PlayStation pad rumble report did not go out"
-                    );
+                seq = seq.wrapping_add(1);
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_motors = owned;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = lightbar;
+                    retry_at = None;
+                } else {
+                    retry_at = Some(Instant::now() + WRITE_RETRY);
+                    if !write_failed && !RELEASING.load(Ordering::Acquire) {
+                        write_failed = true;
+                        tracing::info!(
+                            pad = kind.name(),
+                            bluetooth,
+                            "a PlayStation pad output report did not go out; retrying"
+                        );
+                    }
                 }
             }
             if RELEASING.load(Ordering::Acquire) {
@@ -1871,9 +1997,10 @@ mod host {
                 })
             };
             if let Some(state) = state
-                && let Some(asked) = set(state, pulse_update)
+                && let Some((asked, is_owned)) = set(state, pulse_update)
             {
                 wanted = asked;
+                owned = is_owned;
             }
         };
         if RELEASING.load(Ordering::Acquire) {
@@ -2475,6 +2602,49 @@ mod tests {
         let no_led = rumble_report(Sony::DualShock4, false, 32, 0x8000, 0, Triggers::default());
         assert_eq!(no_led[1], 0x01);
         assert_eq!(&no_led[6..9], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn dualsense_output_only_omits_rumble_flags_and_bt_sets_seq() {
+        let triggers = Triggers {
+            left: effect_off(),
+            right: effect_off(),
+        };
+        // Output-only (unowned / remapper owns motors): omit 0x01 | 0x02, keep triggers & light bar.
+        let unowned = output_report(
+            Sony::DualSense,
+            false,
+            48,
+            0xC800,
+            0x6400,
+            triggers,
+            Some([9, 8, 7]),
+            OutputOptions {
+                motors: false,
+                seq: 0,
+            },
+        );
+        assert_eq!(&unowned[..5], &[0x02, 0x04 | 0x08, 0x04, 0, 0]);
+        assert_eq!(&unowned[11..22], &effect_off());
+        assert_eq!(&unowned[45..48], &[9, 8, 7]);
+
+        // Bluetooth sequence number is encoded in the high nibble of byte 1.
+        let bt = output_report(
+            Sony::DualSense,
+            true,
+            547,
+            0xC800,
+            0x6400,
+            triggers,
+            None,
+            OutputOptions {
+                motors: true,
+                seq: 3,
+            },
+        );
+        assert_eq!(&bt[..3], &[0x31, 0x30, 0x10]);
+        let crc = crc32(&[&[0xA2], &bt[..74]]);
+        assert_eq!(&bt[74..78], &crc.to_le_bytes());
     }
 
     #[test]
