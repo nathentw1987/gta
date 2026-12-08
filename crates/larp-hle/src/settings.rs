@@ -473,6 +473,39 @@ pub fn layer_value(settings: &Path, key: &str) -> Option<String> {
     Some(value)
 }
 
+/// The value of one of the layer's own keys, or why the settings file
+/// cannot be read. A missing file is `Ok(None)`: nothing was asked. A file
+/// that is there but cannot be opened (locked) is an error, so a saves
+/// folder written in it is not silently ignored. Decoding is [`read_text`]:
+/// UTF-16 by its byte order mark, else UTF-8 with a code-page byte replaced.
+/// If the requested value itself contains a replaced byte, that is an error:
+/// the path written there cannot be known.
+pub fn layer_value_checked(settings: &Path, key: &str) -> Result<Option<String>, String> {
+    let Some(text) = read_settings_text(settings)? else {
+        return Ok(None);
+    };
+    let Some(value) = layer_value_in(&text, key) else {
+        return Ok(None);
+    };
+    if value.contains('\u{FFFD}') {
+        return Err(format!(
+            "{} `{key}` has a byte that is not text in UTF-8 or UTF-16",
+            settings.display()
+        ));
+    }
+    Ok(Some(value))
+}
+
+/// The settings file's text. `Ok(None)` if there is no file. A file that is
+/// there but cannot be opened (locked) is an error.
+fn read_settings_text(settings: &Path) -> Result<Option<String>, String> {
+    match read_text(settings) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{} cannot be read ({e})", settings.display())),
+    }
+}
+
 fn layer_value_in(text: &str, key: &str) -> Option<String> {
     let file = file::File::parse(text);
     let mut value = None;
@@ -487,6 +520,59 @@ fn layer_value_in(text: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod layer_tests {
     use super::{LAYER_KEYS, SETTINGS, file, layer_value, layer_value_in, menu_value};
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("larp-layer-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_missing_settings_file_is_no_override_and_an_unreadable_one_is_an_error() {
+        let root = scratch("missing");
+        let missing = root.join("settings.ini");
+        assert_eq!(super::layer_value_checked(&missing, "saves_dir").unwrap(), None);
+        // A folder where the file should be cannot be read as a file.
+        let as_dir = root.join("as-dir");
+        std::fs::create_dir_all(&as_dir).unwrap();
+        let err = super::layer_value_checked(&as_dir, "saves_dir").unwrap_err();
+        assert!(err.contains("cannot be read"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn utf16_crlf_and_a_bom_round_trip_through_the_layer_key() {
+        let root = scratch("utf16");
+        let path = root.join("settings.ini");
+        let text = "\u{FEFF}[layer]\r\nsaves_dir = E:\\kayıtlar\r\n";
+        let mut bytes = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            super::layer_value_checked(&path, "saves_dir").unwrap().as_deref(),
+            Some(r"E:\kayıtlar")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_code_page_byte_in_the_saves_value_stops_the_checked_read() {
+        let root = scratch("codepage-saves");
+        let path = root.join("settings.ini");
+        std::fs::write(&path, b"; r\xE9glages\nsaves_dir = E:\\saves\n").unwrap();
+        assert_eq!(
+            super::layer_value_checked(&path, "saves_dir").unwrap().as_deref(),
+            Some(r"E:\saves")
+        );
+        std::fs::write(&path, b"saves_dir = E:\\kay\xFDtlar\n").unwrap();
+        let err = super::layer_value_checked(&path, "saves_dir").unwrap_err();
+        assert!(err.contains("not text"), "{err}");
+        assert_eq!(layer_value(&path, "saves_dir"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_layer_key_is_read_as_written_whatever_its_section() {
