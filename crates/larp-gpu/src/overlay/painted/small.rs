@@ -17,7 +17,6 @@ pub(super) fn scale(height: u32) -> f32 {
 /// The small panel: one line in the medium panel's style, the frame rate (and with frame
 /// generation the rate shown), then unless hidden the frame time and the 1 % low.
 pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
-    let k = scale(height) * panels::scale();
     let mut parts: Vec<(String, i32, [u8; 3])> = vec![
         (format!("{:.0}", s.fps), 600, O_WHITE),
         ("FPS".into(), 400, O_LABEL),
@@ -34,6 +33,15 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
             parts.push((format!("{:.0}", s.low1_fps), 600, O_WHITE));
         }
     }
+    strip(&parts, height, 1400.0)
+}
+
+pub(super) fn throttle(label: &str, percent: u8, height: u32) -> Canvas {
+    strip(&[(label.into(), 400, O_LABEL), (format!("{percent}%"), 600, O_CYAN)], height, 200.0)
+}
+
+fn strip(parts: &[(String, i32, [u8; 3])], height: u32, max_width: f32) -> Canvas {
+    let k = scale(height) * panels::scale();
     let size = 18.0;
     let pad = 14.0;
     let gaps: Vec<f32> = parts
@@ -55,7 +63,7 @@ pub(super) fn paint(s: &Snapshot, height: u32) -> Canvas {
         .collect();
     // Drawn on a wide picture first, then cut to what it took: the same room at both ends.
     let h = ((16.0 + 18.0) * k).ceil() as u32;
-    let mut c = Canvas::new((1400.0 * k).ceil() as u32, h);
+    let mut c = Canvas::new((max_width * k).ceil() as u32, h);
     c.k = k;
     let mut x = pad;
     for (i, (t, weight, colour)) in parts.iter().enumerate() {

@@ -11,13 +11,16 @@
 //! present while it shows copies that buffer into the back buffer
 //! (`CopyTextureRegion`), on either path a picture reaches the swap chain
 //! by (`Host::present`, and frame generation's own presents). With none
-//! shown, the present reads one flag and nothing else is done; nothing runs
+//! shown, the present checks visibility and skips drawing; nothing runs
 //! on the recording threads.
 
 mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+mod throttle;
+
+pub use throttle::show as show_throttle;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -150,6 +153,7 @@ enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Throttle = 3,
 }
 
 const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
@@ -174,7 +178,7 @@ enum Content {
 }
 
 static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
-/// Whether any panel shows: the one thing the present reads while none does.
+/// Whether any of the persistent panels shows.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
 /// place hiding does not clear [`SHOWN`] while the other is being shown.
@@ -246,7 +250,12 @@ pub(crate) fn hide_top() {
 
 /// Whether a panel is to be drawn.
 pub(crate) fn shown() -> bool {
-    SHOWN.load(Ordering::Acquire)
+    SHOWN.load(Ordering::Acquire) || throttle::current().is_some()
+}
+
+/// Horizontally centred, with the top edge one tenth of the way down.
+fn throttle_position(width: u32, height: u32, panel_width: u32, panel_height: u32) -> (u32, u32) {
+    ((width - panel_width) / 2, (height / 10).min(height - panel_height))
 }
 
 /// A cell of the grid before scaling: the smoothed glyph (10 x 18) and a
@@ -628,15 +637,22 @@ fn picture(
             Some((number, picture, inset))
         }
         Content::Painted(paint) => {
-            let (width, height, pixels) = paint(output.0, output.1)?;
-            if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
-                return None;
-            }
-            let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let picture = painted_picture(paint(output.0, output.1)?, squeeze_by)?;
+            Some((number, picture, 0))
         }
     }
+}
+
+fn painted_picture(
+    (width, height, pixels): (u32, u32, Vec<[u8; 4]>),
+    (fx, fy): (f32, f32),
+) -> Option<Picture> {
+    if width == 0 || height == 0 || pixels.len() != (width * height) as usize {
+        return None;
+    }
+    let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+    Some(squeeze(picture, fx, fy))
 }
 
 /// `picture` made `fx` as wide and `fy` as high, each pixel the mean of what it covers:
@@ -945,7 +961,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 4] = [const { Mutex::new(None) }; 4];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -974,7 +990,9 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
-            .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
+            .map(|&place| (place, None))
+            .chain(super::throttle::current().map(|percent| (Place::Throttle, Some(percent))))
+            .filter_map(|(place, throttle)| record_one(host, list, back, format, texel, width, height, place, throttle))
             .collect();
         (!buffers.is_empty()).then_some(buffers)
     }
@@ -990,6 +1008,7 @@ mod copy {
         width: u32,
         height: u32,
         place: Place,
+        throttle: Option<u8>,
     ) -> Option<ID3D12Resource> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
@@ -1012,10 +1031,22 @@ mod copy {
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
+                Place::Throttle => return None,
             };
             Some((squeeze(picture, fx, fy), inset))
         };
-        if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+        let new_picture = if let Some(percent) = throttle {
+            let number = u64::from(percent) + 1;
+            if number == d.number {
+                None
+            } else {
+                let picture = super::painted_picture(super::painted::throttle(percent, height), (fx, fy))?;
+                Some((number, picture, 0))
+            }
+        } else {
+            picture(place, d.number, (width, height), (fx, fy), draw)
+        };
+        if let Some((number, picture, inset)) = new_picture {
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1071,6 +1102,7 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Throttle => super::throttle_position(width, height, f.Width, f.Height),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1109,6 +1141,7 @@ mod copy {
         }
         let at = match place {
             Place::Corner => super::panels::place((f.Width, f.Height), (width, height), (14 * height).div_ceil(941)),
+            Place::Throttle => super::throttle_position(width, height, f.Width, f.Height),
             _ => ((width - f.Width) / 2, (height - f.Height) / 2),
         };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
@@ -1120,6 +1153,13 @@ mod copy {
 #[cfg(test)]
 mod tests {
     use super::{Band, Panel, Row, Span, Tone};
+
+    #[test]
+    fn throttle_is_centred_below_the_top_hud() {
+        assert_eq!(super::throttle_position(2560, 1440, 160, 52), (1200, 144));
+        assert_eq!(super::throttle_position(1920, 1080, 120, 40), (900, 108));
+        assert_eq!(super::throttle_position(1920, 1080, 120, 1050), (900, 30));
+    }
 
     fn row(spans: &[(u16, &str)]) -> Row {
         Row {

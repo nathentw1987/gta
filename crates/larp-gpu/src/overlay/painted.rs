@@ -155,7 +155,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
             continue;
         }
         let mut canvas = small::paint(&s, s.height);
-        shade(&mut canvas.px, canvas.w, |_| 0.9 * super::panels::opacity());
+        shade(&mut canvas.px, canvas.w, super::panels::background(), |_| 0.9 * super::panels::opacity());
         let strip = Arc::new((canvas.w, canvas.h, straight(&canvas.px)));
         // Under the record's lock, which a change of size takes: a picture made as the panel is
         // hidden is not shown after.
@@ -168,10 +168,7 @@ fn paint_loop(from: Receiver<Snapshot>) {
 
 /// The background's colour gradient under a premultiplied picture `w` wide, `strength(row)` (0 to
 /// 1) at each row.
-fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
-    // The colour chosen in the menu, at the picture's corners (top left, top right, bottom left,
-    // bottom right).
-    let colour = super::panels::background();
+fn shade(px: &mut [u8], w: u32, colour: [[f32; 3]; 4], strength: impl Fn(usize) -> f32) {
     let rows = px.len() / (w as usize * 4).max(1);
     for (y, row) in px.chunks_exact_mut((w * 4) as usize).enumerate() {
         let s = strength(y).clamp(0.0, 1.0);
@@ -192,6 +189,17 @@ fn shade(px: &mut [u8], w: u32, strength: impl Fn(usize) -> f32) {
             p[3] = ((a + under) * 255.0).round() as u8;
         }
     }
+}
+
+pub(super) fn throttle(percent: u8, height: u32) -> (u32, u32, Vec<[u8; 4]>) {
+    let label = larp_core::i18n::text("overlay.throttle");
+    throttle_strip(label, percent, height)
+}
+
+fn throttle_strip(label: &str, percent: u8, height: u32) -> (u32, u32, Vec<[u8; 4]>) {
+    let mut canvas = small::throttle(label, percent, height);
+    shade(&mut canvas.px, canvas.w, super::panels::PLUM, |_| 0.9 * super::panels::opacity());
+    (canvas.w, canvas.h, straight(&canvas.px))
 }
 
 /// Premultiplied RGBA bytes as straight-alpha pixels.
@@ -223,6 +231,24 @@ fn shows(strip: Strip) -> super::Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn throttle_strip_fits_and_renders_the_f9_accent_at_1440p() {
+        let started = Instant::now();
+        let (w, h, pixels) = throttle_strip("Газ", 100, 1440);
+        assert!(w < 260 && h < 80);
+        assert_eq!(pixels.len(), (w * h) as usize);
+        assert!(pixels.iter().any(|&[r, g, b, a]| a > 200 && r > 230 && g < 150 && b > 155));
+        if let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") {
+            println!("throttle strip CPU raster, first draw: {:?}", started.elapsed());
+            let mut out = format!("P6 {w} {h} 255\n").into_bytes();
+            out.extend(pixels.into_iter().flat_map(|[r, g, b, a]| {
+                let mix = |c: u8| ((u32::from(c) * u32::from(a) + 32 * (255 - u32::from(a))) / 255) as u8;
+                [mix(r), mix(g), mix(b)]
+            }));
+            std::fs::write(std::path::Path::new(&dir).join("throttle-1440p.ppm"), out).expect("written");
+        }
+    }
 
     /// A recorder with `frames` counted frames in its last minute, as 10 ms ones.
     fn recorder_with(frames: usize) -> Recorder {
@@ -273,7 +299,7 @@ mod tests {
                 height: h,
             };
             let mut canvas = small::paint(&s, h);
-            shade(&mut canvas.px, canvas.w, |_| {
+            shade(&mut canvas.px, canvas.w, crate::overlay::panels::background(), |_| {
                 0.9 * super::super::panels::opacity()
             });
             let shown = straight(&canvas.px);

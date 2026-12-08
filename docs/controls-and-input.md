@@ -49,6 +49,7 @@ Use `profile = classic`, `profile = modern` or `profile = custom` in `controls.i
 
 ### Vehicle Controls
 - **Keyboard driving** (on by default in Classic PC, configurable with `keyboard_driving` in `controls.ini`). At the wheel, `W` / `S` are gas / brake, `A` / `D` steer, `Space` is the handbrake, and `Shift` / `Ctrl` lean.
+- **Mouse-wheel throttle** (build 1.0.2.1, off by default). Set `wheel_throttle = 1` in `controls.ini` and restart. In the driver's seat with Keyboard driving on, or in the pilot's seat, scroll to select a level from 0 to 100%, in 10-point steps per standard notch. A short indicator shows the selected amount. The normal accelerator or aircraft throttle-up input applies that amount while held. Hold `Shift` with the accelerator key to get full gas temporarily when driving. Releasing `Shift` restores the selection. Arrows still send D-pad inputs. The map and recognized menus retain their normal scroll action. Set `wheel_throttle = 2` for the same controls without the indicator, or `0` for stock scroll.
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 - **Horn / radio / headlights** (Classic PC binds `G`, `Q` and `H`). With keyboard driving enabled, these keys sound the horn, open the radio / vehicle menu, and toggle headlights.

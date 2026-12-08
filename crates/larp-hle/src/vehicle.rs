@@ -201,7 +201,7 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
-    if !driving && !hook_auto_center && !weapon_read && !flight_keys {
+    if !driving && !hook_auto_center && !weapon_read && !flight_keys && !mouse::wheel_throttle_wanted() {
         return;
     }
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
@@ -222,6 +222,13 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         // SAFETY: the caller's promise.
         unsafe { install_auto_center(base, ac_mode) };
     }
+}
+
+/// Keeps the wheel's stock input while a supported in-world menu is visible.
+pub(crate) fn menu_uses_wheel() -> bool {
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: BASE is published only for the matching title build.
+    base != 0 && unsafe { crate::mousehook::vehicle_menu_uses_wheel(base) }
 }
 
 /// # Safety

@@ -229,6 +229,7 @@
         "menu.when.start": "下次啟動",
         "overlay.compiling_pipelines": "正在編譯管線",
         "overlay.loading_pipelines": "正在載入管線快取",
+        "overlay.throttle": "油門",
         "perf.01pct_low": "0.1% 低幀",
         "perf.1pct_low": "1% 低幀",
         "perf.compiling": "編譯中",

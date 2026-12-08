@@ -43,6 +43,7 @@ const HUD_STD_STATE_VFN: usize = 0x04df_8430;
 const HUD_QUICK_SELECT: u32 = 0x2c79_0e9c; // joaat("hud_quick_select"): weapon / equipment / radio wheel
 const HUD_PAUSE_MENU: u32 = 0x01c4_6ad2; // joaat("pause_menu")
 const HUD_SHOP_MENU: u32 = 0x4ce0_2008; // joaat("shop_menu")
+const HUD_CELLPHONE: u32 = 0xc44a_10d7; // joaat("cellphone"), checked beside shop_menu at RVA 0x3d3c471
 
 /// Radians per mouse count at `sensitivity = 1.0` (Darner's default).
 const DEFAULT_CAMERA_SENS: f32 = 0.0015;
@@ -330,6 +331,22 @@ pub fn is_radial_wheel_active() -> bool {
         }
     }
     false
+}
+
+/// Menus that need the stock scroll mapping, even with direct mouse look off.
+///
+/// # Safety
+/// `base` is the mapped title image of build 1.0.2.1.
+pub(crate) unsafe fn vehicle_menu_uses_wheel(base: usize) -> bool {
+    // SAFETY: the caller checked the build; the table and HUD entries are checked before use.
+    unsafe {
+        hud_table(base).is_some_and(|(entries, count)| {
+            hud_comp_visible(base, entries, count, HUD_QUICK_SELECT)
+                || hud_comp_visible(base, entries, count, HUD_SHOP_MENU)
+                || hud_comp_visible(base, entries, count, HUD_PAUSE_MENU)
+                || hud_comp_visible(base, entries, count, HUD_CELLPHONE)
+        })
+    }
 }
 
 /// Places the look hook when `LARP_MOUSE_CAMERA=direct` and the image is

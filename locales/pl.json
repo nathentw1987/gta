@@ -226,6 +226,7 @@
         "menu.when.start": "nast. start",
         "overlay.compiling_pipelines": "Kompilacja shaderów",
         "overlay.loading_pipelines": "Wczytywanie shaderów z pamięci podręcznej",
+        "overlay.throttle": "Gaz",
         "perf.01pct_low": "0,1% low",
         "perf.1pct_low": "1% low",
         "perf.compiling": "kompilacja",

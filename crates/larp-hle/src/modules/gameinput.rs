@@ -389,7 +389,7 @@ trait Source: Send {
 
 type Rumbler = Box<dyn FnMut(usize, u16, u16) + Send>;
 
-fn fallback(keys: &[KeyState]) -> PadState {
+fn fallback(keys: &[KeyState]) -> (PadState, bool) {
     if mouse::mnk_enabled() {
         return mouse::mnk_pad(keys);
     }
@@ -400,7 +400,7 @@ fn fallback(keys: &[KeyState]) -> PadState {
             0.0
         }
     };
-    PadState {
+    let pad = PadState {
         buttons: FALLBACK_BUTTONS
             .iter()
             .filter(|(vk, _)| on(*vk) != 0.0)
@@ -411,7 +411,8 @@ fn fallback(keys: &[KeyState]) -> PadState {
         left_y: on(b'W') - on(b'S'),
         right_x: on(b'L') - on(b'J'),
         right_y: on(b'I') - on(b'K'),
-    }
+    };
+    (pad, false)
 }
 
 /// A pad with the keyboard's stand-in state on top: its buttons added, and
@@ -1013,7 +1014,11 @@ impl State {
             // must not all become one turn of the camera on hand-off.
             mouse::discard_motion();
         }
-        let typed = if mapped { fallback(&keys) } else { PadState::default() };
+        let (typed, live_right_trigger) = if mapped {
+            fallback(&keys)
+        } else {
+            (PadState::default(), false)
+        };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
@@ -1022,7 +1027,7 @@ impl State {
             // interface, a virtual copy of a pad), and with one listed the
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
-            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
+            let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now, live_right_trigger);
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }

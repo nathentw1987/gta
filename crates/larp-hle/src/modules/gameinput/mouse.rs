@@ -24,6 +24,8 @@ use std::sync::atomic::{
 };
 use std::time::Instant;
 
+use crate::vehicle::Seat;
+
 use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
@@ -65,6 +67,27 @@ pub fn mnk_enabled() -> bool {
 static RAW_DX: AtomicI32 = AtomicI32::new(0);
 static RAW_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
+// A standard wheel detent is 120 delta units, so 1,200 units give ten steps.
+const WHEEL_THROTTLE_FULL: i32 = 1_200;
+static WHEEL_THROTTLE_LEVEL: AtomicI32 = AtomicI32::new(WHEEL_THROTTLE_FULL);
+static WHEEL_THROTTLE_MODE: OnceLock<WheelThrottleMode> = OnceLock::new();
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WheelThrottleMode {
+    Off,
+    WithIndicator,
+    WithoutIndicator,
+}
+
+impl WheelThrottleMode {
+    fn from_ini(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some("1") => Self::WithIndicator,
+            Some("2") => Self::WithoutIndicator,
+            _ => Self::Off,
+        }
+    }
+}
 static MOUSE_BUTTONS: AtomicU32 = AtomicU32::new(0);
 static CAPTURED: AtomicBool = AtomicBool::new(false);
 static RAW_INPUT_HWND: Mutex<usize> = Mutex::new(0);
@@ -1103,6 +1126,11 @@ fn store() -> &'static Mutex<LiveStore> {
             );
             loaded_path = Some(path);
         }
+        let throttle_mode = WheelThrottleMode::from_ini(custom.get("wheel_throttle").map(String::as_str));
+        WHEEL_THROTTLE_MODE.get_or_init(|| throttle_mode);
+        if throttle_mode != WheelThrottleMode::Off {
+            tracing::info!("wheel throttle enabled: scroll at the controls to select gas by 10% per detent");
+        }
         if loaded_path.is_none() {
             tracing::warn!(
                 searched = %tried.join("; "),
@@ -2045,6 +2073,10 @@ pub fn vehicle_auto_center() -> bool {
 pub fn keyboard_driving_wanted() -> bool {
     let _ = load_config();
     KEYBOARD_DRIVING.load(Ordering::Relaxed)
+}
+
+pub(crate) fn wheel_throttle_wanted() -> bool {
+    WHEEL_THROTTLE_MODE.get().is_some_and(|&mode| mode != WheelThrottleMode::Off)
 }
 
 /// Whether any pilot-seat flight key is bound (`flight_*` / `flight_gear`):
@@ -3027,6 +3059,7 @@ fn apply_driving_overrides(
     mb: u32,
     radial_wheel_active: bool,
     cinematic: bool,
+    throttle_scale: Option<f32>,
     buttons: &mut u32,
     left_trigger: &mut f32,
     right_trigger: &mut f32,
@@ -3046,21 +3079,26 @@ fn apply_driving_overrides(
             0.0
         }
     };
+    let move_up = on_any(&cfg.move_up);
+    let shift = on(0x10);
+    let full_gas = throttle_scale.is_some() && !cinematic && move_up != 0.0 && shift != 0.0;
+    let gas = if full_gas { 1.0 } else { move_up * throttle_scale.unwrap_or(1.0) };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
     // `SPEED 1 / 2 / 3 [RMB] [LMB]` prompts work directly alongside W / S.
     if cinematic {
         *left_trigger = (*left_trigger).max(on_any(&cfg.move_down));
-        *right_trigger = (*right_trigger).max(on_any(&cfg.move_up));
+        *right_trigger = (*right_trigger).max(gas);
     } else {
         *left_trigger = on(cfg.left_trigger_vk).max(on_any(&cfg.move_down));
-        *right_trigger = on(cfg.right_trigger_vk).max(on_any(&cfg.move_up));
+        *right_trigger = on(cfg.right_trigger_vk).max(gas);
         if !radial_wheel_active && (mb & MB_LEFT) != 0 {
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    *left_y = if full_gas { 0.0 } else { shift };
+    *left_y -= on(0x11);
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3227,8 +3265,30 @@ fn ijkl_right_stick(keys: &[KeyState], flying: bool, flight: &FlightBinds) -> (f
     normalize_unit_circle(axis(b'L') - axis(b'J'), axis(b'I') - axis(b'K'))
 }
 
-/// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
-pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
+/// Selects a level without applying either pedal.
+fn wheel_throttle(level: &AtomicI32, wheel: &mut i32, adjust: bool) -> f32 {
+    let previous = level.load(Ordering::Relaxed);
+    if !adjust || *wheel == 0 {
+        return previous as f32 / WHEEL_THROTTLE_FULL as f32;
+    }
+
+    let next = previous
+        .saturating_add(std::mem::take(wheel))
+        .clamp(0, WHEEL_THROTTLE_FULL);
+    level.store(next, Ordering::Relaxed);
+    if next != previous && WHEEL_THROTTLE_MODE.get() == Some(&WheelThrottleMode::WithIndicator) {
+        larp_gpu::overlay::show_throttle(((next * 100 + WHEEL_THROTTLE_FULL / 2) / WHEEL_THROTTLE_FULL) as u8);
+    }
+    next as f32 / WHEEL_THROTTLE_FULL as f32
+}
+
+/// The driving override owns pedal mapping; aircraft retain their normal stick and brake inputs.
+fn wheel_throttle_active(seat: Seat, driving: bool, cinematic: bool, enabled: bool) -> bool {
+    enabled && !cinematic && (driving || seat == Seat::AircraftPilot)
+}
+
+/// Returns the mapped pad and whether its right trigger must bypass digital tap replay.
+pub(super) fn mnk_pad(keys: &[KeyState]) -> (PadState, bool) {
     let cfg = load_config();
 
     let direct_active = crate::mousehook::active();
@@ -3253,13 +3313,14 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 
     // Where the player sits, read only when a seat feature is on.
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let wheel_enabled = wheel_throttle_wanted();
+    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any() || wheel_enabled) {
         crate::vehicle::seat()
     } else {
-        crate::vehicle::Seat::None
+        Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
-    let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
+    let driving = crate::vehicle::keyboard_driving() && seat == Seat::Driver;
+    let flying = cfg.flight.any() && seat == Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
     // Right-Stick mouse hold (default Alt) for carjacking / lockpicking / fishing
@@ -3290,7 +3351,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
     };
 
-    let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let mut wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
+    let wheel_active = wheel_throttle_active(seat, driving, cinematic, wheel_enabled);
+    let throttle_scale = if wheel_active {
+        // A menu-opening press takes priority even before its HUD becomes visible.
+        let adjust = wheel != 0 && captured && !map_open && !wheel_open
+            && buttons & (MENU | VIEW | UP | DOWN | LEFT | RIGHT | LEFT_SHOULDER) == 0
+            && !crate::vehicle::menu_uses_wheel();
+        wheel_throttle(&WHEEL_THROTTLE_LEVEL, &mut wheel, adjust)
+    } else {
+        1.0
+    };
     if wheel > 0 {
         buttons |= LEFT;
     } else if wheel < 0 {
@@ -3305,7 +3376,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
-    let mut left_y = on_any(&cfg.move_up) - on_any(&cfg.move_down);
+    let mut left_y = if driving { 0.0 } else { on_any(&cfg.move_up) - on_any(&cfg.move_down) };
     let mut left_x = on_any(&cfg.move_right) - on_any(&cfg.move_left);
     if driving {
         apply_driving_overrides(
@@ -3314,6 +3385,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             mb,
             wheel_open,
             cinematic,
+            wheel_active.then_some(throttle_scale),
             &mut buttons,
             &mut left_trigger,
             &mut right_trigger,
@@ -3330,6 +3402,9 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut left_x,
             &mut left_y,
         );
+    }
+    if wheel_active && seat == Seat::AircraftPilot {
+        right_trigger *= throttle_scale;
     }
 
     // The world map's clicks (`crate::mapmouse`): short presses of A, B, X,
@@ -3414,15 +3489,18 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         (left_x, left_y) = l;
     }
 
-    PadState {
-        buttons,
-        left_trigger,
-        right_trigger,
-        left_x,
-        left_y,
-        right_x: rx,
-        right_y: ry,
-    }
+    (
+        PadState {
+            buttons,
+            left_trigger,
+            right_trigger,
+            left_x,
+            left_y,
+            right_x: rx,
+            right_y: ry,
+        },
+        wheel_active,
+    )
 }
 
 #[cfg(test)]
@@ -3447,6 +3525,61 @@ mod tests {
             virtual_key: vk,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn wheel_throttle_consumes_scroll_and_clamps_the_remembered_level() {
+        let level = AtomicI32::new(WHEEL_THROTTLE_FULL);
+        let mut wheel = -360;
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 0.7);
+        assert_eq!(wheel, 0);
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 0.7);
+
+        wheel = -60;
+        assert_eq!(wheel_throttle(&level, &mut wheel, false), 0.7);
+        assert_eq!(wheel, -60);
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 0.65);
+        wheel = i32::MIN;
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 0.0);
+        wheel = 120;
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 0.1);
+        wheel = i32::MAX;
+        assert_eq!(wheel_throttle(&level, &mut wheel, true), 1.0);
+    }
+
+    #[test]
+    fn wheel_throttle_accepts_partial_detents_and_leaves_menu_scroll_untouched() {
+        let level = AtomicI32::new(0);
+        for delta in [30, 30, 60] {
+            let mut wheel = delta;
+            wheel_throttle(&level, &mut wheel, true);
+            assert_eq!(wheel, 0);
+        }
+        assert_eq!(level.load(Ordering::Relaxed), 120);
+        let mut wheel = -360;
+        assert_eq!(wheel_throttle(&level, &mut wheel, false), 0.1);
+        assert_eq!(wheel, -360);
+    }
+
+    #[test]
+    fn wheel_throttle_config_defaults_off_and_can_hide_the_indicator() {
+        use WheelThrottleMode::{Off, WithIndicator, WithoutIndicator};
+        assert!(WheelThrottleMode::from_ini(None) == Off);
+        assert!(WheelThrottleMode::from_ini(Some("0")) == Off);
+        assert!(WheelThrottleMode::from_ini(Some(" 1 ")) == WithIndicator);
+        assert!(WheelThrottleMode::from_ini(Some("2")) == WithoutIndicator);
+        assert!(WheelThrottleMode::from_ini(Some("invalid")) == Off);
+    }
+
+    #[test]
+    fn throttle_selection_is_available_to_the_driver_and_pilot() {
+        assert!(wheel_throttle_active(Seat::Driver, true, false, true));
+        assert!(wheel_throttle_active(Seat::AircraftPilot, false, false, true));
+        assert!(!wheel_throttle_active(Seat::Passenger, false, false, true));
+        assert!(!wheel_throttle_active(Seat::None, false, false, true));
+        assert!(!wheel_throttle_active(Seat::Driver, true, true, true));
+        assert!(!wheel_throttle_active(Seat::Driver, false, false, true));
+        assert!(!wheel_throttle_active(Seat::AircraftPilot, false, false, false));
     }
 
     #[test]
@@ -4017,15 +4150,15 @@ mod tests {
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
         let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, None, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
         assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, None, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
 
         let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, None, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
@@ -4034,7 +4167,7 @@ mod tests {
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, None, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
     }
 
@@ -4044,9 +4177,29 @@ mod tests {
         let keys = [ks(b'W'), ks(0xA0)];
         let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(&cfg, &keys, 0, false, false, None, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
         assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+    }
+
+    #[test]
+    fn shift_temporarily_gives_full_gas_and_only_leans_when_not_combined_with_gas() {
+        let cfg = default_bindings();
+        let output = |keys: &[KeyState], scale| {
+            let (mut buttons, mut lt, mut rt, mut ly) = (0, 0.0, 0.0, 0.0);
+            apply_driving_overrides(
+                &cfg, keys, 0, false, false, Some(scale), &mut buttons, &mut lt, &mut rt, &mut ly,
+            );
+            (rt, ly)
+        };
+        let gas = ks(b'W');
+        let left_shift = ks(0xA0);
+        let right_shift = ks(0xA1);
+        assert_eq!(output(&[gas], 0.4), (0.4, 0.0));
+        assert_eq!(output(&[gas, left_shift], 0.4), (1.0, 0.0));
+        assert_eq!(output(&[gas], 0.4), (0.4, 0.0));
+        assert_eq!(output(&[gas, right_shift], 0.0), (1.0, 0.0));
+        assert_eq!(output(&[left_shift], 0.4), (0.0, 1.0));
     }
 
     #[test]
