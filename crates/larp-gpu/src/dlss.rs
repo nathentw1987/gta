@@ -311,10 +311,17 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: native DLSS uses the output size; other modes round down to
+/// the nearest grid size when rounding up would exceed the output.
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
+    let config = taken();
+    scaled_render_size(width, height, f64::from(f32::from_bits(config as u32)), upscaler_of(config))
+}
+
+fn scaled_render_size(width: i32, height: i32, scale: f64, upscaler: u32) -> (i32, i32) {
+    if upscaler == DLSS && scale == 1.0 && width > 0 && height > 0 {
+        return (width, height);
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -1801,6 +1808,15 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_dlss_keeps_output_dimensions_without_changing_the_upscale_grid() {
+        use super::{DLSS, FSR, scaled_render_size};
+        assert_eq!(scaled_render_size(1920, 1080, 1.0, DLSS), (1920, 1080));
+        assert_eq!(scaled_render_size(1920, 1080, 0.77, DLSS), (1472, 832));
+        assert_eq!(scaled_render_size(1920, 1080, 0.667, DLSS), (1280, 720));
+        assert_eq!(scaled_render_size(1920, 1080, 1.0, FSR), (1920, 1072));
+    }
+
     use super::{History, parse_negate_jitter, parse_preset};
 
     const NGX_SUCCESS: u32 = 1;
