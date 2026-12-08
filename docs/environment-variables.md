@@ -14,6 +14,7 @@ Use the global `--lang <TAG>` option to choose the display language for a comman
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles the `*.log` files from `logs/` and `bin/logs/` (kept under those paths in the archive, so two `play.log` files stay apart), `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `larp-logs-<timestamp>.zip`. The zip goes to `Larp\logs\` when that folder exists, otherwise to the package root (`Larp\`). Common profile paths in text are masked. Review the archive before sharing. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe recommend --vram <MB> [--ram <GB>] [--vendor nvidia\|amd\|intel] [--gpu <name>] [--json]` | Offline: prints the recommended launcher, `options.ini`/`stream_budget`, card budget and `F10` settings for a card's VRAM (see [settings recommendations](settings-recommendations.md)). |
 
 `larp.exe config` also checks that the cache and data folders are outside the source tree. See [FAQ #12](faq.md#12-where-are-the-cache-and-data-folders-and-can-i-move-them) for moving them.
 
