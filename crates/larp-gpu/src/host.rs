@@ -11107,13 +11107,15 @@ impl Host {
             // allocator may have been reset since.
             if list.released() {
                 crate::allocators::skipped();
-            } else if crate::perf_flags::opt_skip_untouched_lists()
-                && !crate::pix::capturing()
-                && !own
-                && list.is_title()
-                && !had_deferred
-                && list.skippable_after_steps()
-            {
+            } else if allow_skip_untouched_list(
+                crate::perf_flags::opt_skip_untouched_lists(),
+                crate::pix::attached(),
+                crate::pix::forward_enabled(),
+                own,
+                list.is_title(),
+                had_deferred,
+                list.skippable_after_steps(),
+            ) {
                 // Only skip empty title-owned command lists (never internal layer
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
@@ -19413,6 +19415,58 @@ pub(crate) mod pix_test_support {
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
     }
+
+    #[test]
+    fn allow_skip_untouched_list_suppresses_skip_when_pix_attached_or_forwarding() {
+        use super::allow_skip_untouched_list;
+
+        // Normal gameplay with opt-in flag: untouched title list is skipped.
+        assert!(allow_skip_untouched_list(true, false, false, false, true, false, true));
+
+        // Directly attached under PIX (WinPixGpuCapturer / WinPixTimingCapturer)
+        // or via LARP_PIX=1, even if marker forwarding is explicitly disabled: do not skip.
+        assert!(!allow_skip_untouched_list(true, true, false, false, true, false, true));
+        assert!(!allow_skip_untouched_list(true, true, true, false, true, false, true));
+
+        // LARP_PIX_MARKERS=1 / all forwarding to host D3D12 (e.g. DRED / RenderDoc)
+        // without PIX attached: marker-only title lists must still be submitted.
+        assert!(!allow_skip_untouched_list(true, false, true, false, true, false, true));
+
+        // Existing safety guards remain intact.
+        assert!(!allow_skip_untouched_list(false, false, false, false, true, false, true));
+        assert!(!allow_skip_untouched_list(true, false, false, true, true, false, true));
+        assert!(!allow_skip_untouched_list(true, false, false, false, false, false, true));
+        assert!(!allow_skip_untouched_list(true, false, false, false, true, true, true));
+        assert!(!allow_skip_untouched_list(true, false, false, false, true, false, false));
+    }
+}
+
+/// Whether an empty title-owned command list may be elided from
+/// `ExecuteCommandLists` (#1230).
+///
+/// Must stay off whenever any PIX capture runtime is attached (either via
+/// `LARP_PIX=1` or launched directly under PIX with `WinPixGpuCapturer` /
+/// `WinPixTimingCapturer`) or whenever decoded PIX markers are being forwarded
+/// to host D3D12 (`LARP_PIX_MARKERS=1`/`all`), because marker calls write
+/// directly onto the host command list without adding deferred steps, barriers,
+/// queries, or named textures.
+#[inline]
+fn allow_skip_untouched_list(
+    opt_enabled: bool,
+    pix_attached: bool,
+    pix_forwarding: bool,
+    own: bool,
+    is_title: bool,
+    had_deferred: bool,
+    skippable_after_steps: bool,
+) -> bool {
+    opt_enabled
+        && !pix_attached
+        && !pix_forwarding
+        && !own
+        && is_title
+        && !had_deferred
+        && skippable_after_steps
 }
 
 #[cfg(test)]

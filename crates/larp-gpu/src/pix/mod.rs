@@ -122,8 +122,7 @@ fn compute_flags(mode: EnvMode, attached: bool) -> u8 {
 }
 
 fn refresh_flags() -> u8 {
-    let attached = CAPTURING.load(Ordering::Relaxed) || ATTACHED.load(Ordering::Relaxed);
-    let flags = compute_flags(env_mode(), attached);
+    let flags = compute_flags(env_mode(), attached());
     FLAGS.store(flags, Ordering::Relaxed);
     flags
 }
@@ -141,6 +140,13 @@ fn flags() -> u8 {
 /// Whether PIX's GPU capture library was loaded ([`load`]).
 pub(crate) fn capturing() -> bool {
     CAPTURING.load(Ordering::Relaxed)
+}
+
+/// Whether any PIX capture runtime (`WinPixGpuCapturer` or `WinPixTimingCapturer`)
+/// is attached in this process (via `LARP_PIX=1` or launched directly under PIX).
+#[inline]
+pub(crate) fn attached() -> bool {
+    CAPTURING.load(Ordering::Relaxed) || ATTACHED.load(Ordering::Relaxed)
 }
 
 /// Records that a PIX capture library is attached in the current process
