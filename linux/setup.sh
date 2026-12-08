@@ -67,6 +67,43 @@ done
 
 GPU_VENDOR="$(larp_detect_gpu)"
 PROTON_DIR="$(larp_find_proton || true)"
+RELEASE_DLSS_DIR="$REPO_ROOT/bin/dlss"
+
+# Prints <release> when the DLSS link $1 points to <release>/bin/dlss/<its own name> and <release> is a
+# larp release (it has linux/setup.sh), i.e. a link setup made to a release's copy. Fails otherwise.
+dlss_link_release() {
+  local link="$1" target
+  [[ -L "$link" ]] || return 1
+  target="$(readlink "$link")"
+  [[ "$target" == /*"/bin/dlss/${link##*/}" && -f "${target%/bin/dlss/*}/linux/setup.sh" ]] || return 1
+  printf '%s\n' "${target%/bin/dlss/*}"
+}
+
+# True when the DLSS link $1 is one setup made to a release's copy: dlss_link_release, or, when the
+# link no longer resolves, any <dir>/bin/dlss/<its own name> (that release deleted or moved since).
+# A link to elsewhere that does not resolve is the user's own (on a drive not mounted, say).
+dlss_link_to_release() {
+  if [[ -e "$1" ]]; then
+    dlss_link_release "$1" >/dev/null
+  else
+    [[ -L "$1" && "$(readlink "$1")" == /*"/bin/dlss/${1##*/}" ]]
+  fi
+}
+
+# Warns when the DLSS link $1 does not resolve, as setup keeps it.
+warn_unresolved_dlss() {
+  [[ -L "$1" && ! -e "$1" ]] || return 0
+  printf 'warning: %s links to %s, which does not exist; kept as your own (mount its drive, or delete the link and run setup again for this release'\''s copy)\n' "$1" "$(readlink "$1")" >&2
+}
+
+# Links this release's bin/dlss copy of DLL $1 unless the link already points to it.
+link_release_dlss() {
+  local src
+  src="$(larp_abspath "$RELEASE_DLSS_DIR/$1")"
+  [[ "$LARP_LINUX_DLSS_DIR/$1" -ef "$src" ]] && return 0
+  ln -sfn "$src" "$LARP_LINUX_DLSS_DIR/$1"
+  printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$1" "$src"
+}
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
   printf 'larp Linux setup check\n'
@@ -92,10 +129,21 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ -e "$LARP_LINUX_DLSS_DIR/$dll" ]]; then
-        printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-      else
+      link="$LARP_LINUX_DLSS_DIR/$dll"
+      if [[ -L "$link" && ! -e "$link" ]] && dlss_link_to_release "$link"; then
+        printf '  %s: link to a release that is gone (%s -> %s); running setup links this release'\''s copy\n' "$dll" "$link" "$(readlink "$link")"
+      elif [[ -L "$link" && ! -e "$link" ]]; then
+        printf '  %s: link to a missing file (%s -> %s); setup keeps it as your own\n' "$dll" "$link" "$(readlink "$link")"
+      elif [[ ! -e "$link" ]]; then
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
+      elif [[ -L "$link" ]]; then
+        printf '  %s: present (%s -> %s)\n' "$dll" "$link" "$(readlink "$link")"
+      else
+        printf '  %s: present (%s)\n' "$dll" "$link"
+      fi
+      release="$(dlss_link_release "$link" || true)"
+      if [[ -n "$release" && ! "$release" -ef "$REPO_ROOT" ]]; then
+        printf '  warning: %s comes from another release (%s); running setup links this release'\''s copy\n' "$dll" "$release"
       fi
     done
   fi
@@ -180,15 +228,26 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
 fi
 
 if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  # Frame generation and ray reconstruction: the release's own copies in bin/dlss when it has them,
+  # as they match its nvngx_dlss.dll (the driver's Wine copies can be older: 310.2.1 next to
+  # 310.9.16 failed every DLSS-G evaluation with 0xbad00005, invalid parameter). An earlier link
+  # to the driver's copy or to another release's bin/dlss (a new release unpacked beside the old
+  # one, or the old one deleted since) is replaced; one to elsewhere (the user's own) is kept, also
+  # when it does not resolve (a drive not mounted).
   nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
-  if [[ -n "$nv_wine_dir" ]]; then
-    for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
-      if [[ ! -e "$LARP_LINUX_DLSS_DIR/$dll" && -e "$nv_wine_dir/$dll" ]]; then
-        ln -s "$nv_wine_dir/$dll" "$LARP_LINUX_DLSS_DIR/$dll"
-        printf 'Linked %s -> %s\n' "$LARP_LINUX_DLSS_DIR/$dll" "$nv_wine_dir/$dll"
+  for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
+    link="$LARP_LINUX_DLSS_DIR/$dll"
+    if [[ -f "$RELEASE_DLSS_DIR/$dll" ]]; then
+      if [[ ! -e "$link" && ! -L "$link" ]] || dlss_link_to_release "$link" \
+        || { [[ -L "$link" && -n "$nv_wine_dir" ]] && [[ "$(readlink "$link")" == "$nv_wine_dir/"* ]]; }; then
+        link_release_dlss "$dll"
       fi
-    done
-  fi
+    elif [[ -n "$nv_wine_dir" && ! -e "$link" && ! -L "$link" && -e "$nv_wine_dir/$dll" ]]; then
+      ln -s "$nv_wine_dir/$dll" "$link"
+      printf 'Linked %s -> %s\n' "$link" "$nv_wine_dir/$dll"
+    fi
+    warn_unresolved_dlss "$link"
+  done
 
   dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
   if [[ -n "$dlss_src" ]]; then
@@ -198,9 +257,13 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     else
       printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
     fi
+  elif [[ -f "$RELEASE_DLSS_DIR/nvngx_dlss.dll" ]] && dlss_link_to_release "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"; then
+    # A link to another release's copy follows this release too, so it stays matched with dlssg/dlssd.
+    link_release_dlss nvngx_dlss.dll
   fi
+  warn_unresolved_dlss "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
 
-  if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
+  if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" && ! -L "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
     cat <<EOF
 note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
 NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).

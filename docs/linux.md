@@ -10,7 +10,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
-- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
+- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from the release's `bin/dlss` (they match its `nvngx_dlss.dll`), or from your installed NVIDIA driver's Wine directory when the folder has none, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy. After unpacking a new release, run its `linux/setup.sh`: links an earlier setup made into an older release's `bin/dlss` (`nvngx_dlss.dll` included, unless `--dlss-dir` names another folder) move to the new release's copies, and `--check` warns about any that still point into another release. Links to your own copies are kept.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
 
