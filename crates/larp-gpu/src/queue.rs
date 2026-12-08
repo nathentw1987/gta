@@ -1282,6 +1282,8 @@ extern "system" fn present(
         #[cfg(not(feature = "diagnostics"))]
         let _ = shown;
     }
+    // `LARP_SETTLE_AT_PRESENT` (#433): settle the frame's flights.
+    crate::host::settle_at_present();
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);

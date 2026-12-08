@@ -5905,6 +5905,8 @@ fn line() -> std::sync::MutexGuard<'static, Line> {
 
 /// Why flights were settled ([`LATE_STATS`]' places from 2 on).
 const WHY_SYNC: usize = 2;
+/// The end of a present, with `LARP_SETTLE_AT_PRESENT` ([`settle_at_present`]).
+const WHY_PRESENT: usize = 3;
 const WHY_VALUE: usize = 4;
 const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
@@ -5913,7 +5915,7 @@ const WHY_MOST: usize = 8;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 9 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -7079,6 +7081,34 @@ pub(crate) fn settle_for_suspend() {
     settle_now(WHY_SYNC);
 }
 
+/// `LARP_SETTLE_AT_PRESENT` (#433, black textures on Windows NVIDIA): when
+/// on, every flight in the air is settled at the end of each present, so
+/// the next frame is not prepared while the last frame's flights run.
+/// Within a frame late submission stays on. A temporary stopgap until the
+/// translator fix for #433 (#2811) lands; it may only reduce the flicker.
+/// Off, a present costs one `OnceLock` read and a branch. Called from the
+/// title's present after the host's present has returned, with no lock of
+/// ours held ([`settle_now`] takes the submission lock, which the thread
+/// that lands flights never takes). A removed host device is not waited
+/// on: its submissions fail elsewhere, and its fences may stay where they
+/// were (vkd3d-proton's fault report), which would keep a settle waiting.
+pub(crate) fn settle_at_present() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_SETTLE_AT_PRESENT");
+        if on {
+            tracing::info!("late submission: every flight is settled at each present (LARP_SETTLE_AT_PRESENT)");
+        }
+        on
+    }) {
+        // SAFETY: a plain query.
+        if host().is_some_and(|host| unsafe { host.device.GetDeviceRemovedReason() }.is_err()) {
+            return;
+        }
+        settle_now(WHY_PRESENT);
+    }
+}
+
 /// For tests: marks the line as being landed (a settle then waits), or
 /// done and tells the waiters, as the thread that lands flights does. The
 /// line is the process's: a settle in another test running meanwhile waits
@@ -7339,7 +7369,8 @@ fn late_line(frames: f64) {
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::debug!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
-         settled for: a synchronous submission or present {:.1}, a wait for a memory value {:.1}, \
+         settled for: a synchronous submission or present {:.1}, the end of a present (LARP_SETTLE_AT_PRESENT) {:.1}, \
+         a wait for a memory value {:.1}, \
          title memory changed under shader writes {:.1}, title memory read {:.1} (by a buffer copy {:.1}, a fill of upload memory {:.1}, \
          another copy {:.1}), a step of ours {:.1}, lists in the air {:.1}, \
          a blocking fence wait {:.1}; \
@@ -7348,6 +7379,7 @@ fn late_line(frames: f64) {
         s[1],
         s[12] / 1000.0,
         s[WHY_SYNC],
+        s[WHY_PRESENT],
         s[WHY_VALUE],
         s[WHY_STALE],
         s[WHY_READ],
@@ -7379,9 +7411,11 @@ fn late_line(frames: f64) {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
+             the end of a present (LARP_SETTLE_AT_PRESENT) {:.1}, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
              title memory read {:.1}, a step of ours {:.1}, lists in the air {:.1}, a blocking fence wait {:.1}",
             w[WHY_SYNC],
+            w[WHY_PRESENT],
             w[WHY_VALUE],
             w[WHY_STALE],
             w[WHY_READ],
