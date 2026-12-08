@@ -849,49 +849,36 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
+/// `Some([])` is explicitly unbound; `None` uses the built-in binding.
+fn configured_keys(custom: &HashMap<String, String>, names: &[&str]) -> Option<Vec<u8>> {
     for &name in names {
         if let Some(raw) = custom.get(name) {
             let trimmed = raw.trim();
             if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                return Vec::new();
+                return Some(Vec::new());
             }
-            let mut parsed = Vec::new();
-            for part in trimmed.split(',') {
-                if let Some(vk) = parse_vk(part.trim())
-                    && !parsed.contains(&vk)
-                {
-                    parsed.push(vk);
-                }
-            }
+            let parsed: Vec<u8> = trimmed
+                .split(',')
+                .filter_map(|part| parse_vk(part.trim()))
+                .collect();
             if !parsed.is_empty() {
-                return parsed;
+                return Some(parsed);
             }
         }
     }
-    vec![default]
+    None
+}
+
+fn key_list(custom: &HashMap<String, String>, names: &[&str], default: u8) -> Vec<u8> {
+    let mut keys = configured_keys(custom, names).unwrap_or_else(|| vec![default]);
+    let mut seen = [false; 256];
+    keys.retain(|&vk| !std::mem::replace(&mut seen[usize::from(vk)], true));
+    keys
 }
 
 fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return Vec::new();
-                }
-                let parsed: Vec<u8> = trimmed
-                    .split(',')
-                    .filter_map(|part| parse_vk(part.trim()))
-                    .collect();
-                if !parsed.is_empty() {
-                    return parsed;
-                }
-            }
-        }
-        vec![default]
+    let key_for = |names: &[&str], default: u8| {
+        configured_keys(custom, names).unwrap_or_else(|| vec![default])
     };
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
@@ -1438,15 +1425,55 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// The key text of a control as the F10 Controls tab has it now, for the
-/// settings export: key names joined by `, `, or `none` when unbound.
+/// Bindings that `controls.ini` supports without a row in F10.
+pub(crate) const INI_ONLY_BINDINGS: &[&str] = &["melee", "confirm", "cancel", "pause", "map"];
+
+/// The canonical name and aliases of a binding accepted by settings import.
+pub(crate) fn binding_spec(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    CONTROLS
+        .iter()
+        .find(|m| m.key == key)
+        .map(|m| (m.key, m.aliases))
+        .or_else(|| {
+            INI_ONLY_BINDINGS
+                .iter()
+                .copied()
+                .find(|&name| name == key)
+                .map(|name| (name, &[][..]))
+        })
+}
+
+/// The key text for settings export. For bindings without a menu row,
+/// keep `default` distinct from an explicit binding or `none`.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
+    if INI_ONLY_BINDINGS.contains(&control_key) {
+        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        return Some(ini_only_binding_text(&guard.entries, control_key));
+    }
     let shown = format_binding(control_key);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
         _ => Some(shown),
     }
+}
+
+fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String {
+    match configured_keys(entries, &[key]) {
+        None => "default".to_owned(),
+        Some(keys) if keys.is_empty() => "none".to_owned(),
+        Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auxiliary_binding_export_keeps_defaults_distinct_from_unbound_keys() {
+    let entries = parse_ini_text("map = none\nconfirm = F8\nmelee = Mouse3, B\n");
+    assert_eq!(ini_only_binding_text(&entries, "map"), "none");
+    assert_eq!(ini_only_binding_text(&entries, "confirm"), "F8");
+    assert_eq!(ini_only_binding_text(&entries, "melee"), "Mouse3, B");
+    assert_eq!(ini_only_binding_text(&entries, "cancel"), "default");
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -1471,8 +1498,8 @@ pub(crate) struct ControlsImport {
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
-    /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
-    pub(crate) binds: Vec<(&'static str, String)>,
+    /// Control key and its checked key text, or `None` to restore the default.
+    pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
 
 impl ControlsImport {
@@ -1544,12 +1571,18 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
         }
         for (key, value) in &c.binds {
-            let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
-            for &alias in meta.aliases {
+            let Some((key, aliases)) = binding_spec(key) else { continue };
+            for &alias in aliases {
                 s.entries.remove(alias);
             }
-            s.entries.insert(meta.key.to_owned(), value.clone());
-            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
+            if let Some(value) = value {
+                s.entries.insert(key.to_owned(), value.clone());
+                s.raw_text = upsert_ini_key(&s.raw_text, key, aliases, value);
+            } else {
+                s.entries.remove(key);
+                let names: Vec<_> = std::iter::once(key).chain(aliases.iter().copied()).collect();
+                s.raw_text = remove_ini_keys(&s.raw_text, &names);
+            }
         }
         if !c.binds.is_empty() {
             mark_custom(s);
@@ -1709,7 +1742,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend_from_slice(INI_ONLY_BINDINGS);
     names
 }
 
