@@ -73,6 +73,28 @@ With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_C
 $env:LARP_PROMPTS = 'keys'
 ```
 
+### Shared Controller Input
+
+To use, for example, a local wireless controller and a Moonlight controller
+together, add this alongside the other environment settings in
+`Larp\bin\launch.ps1`, **after** the loop that clears `LARP_*` variables:
+
+```powershell
+$env:LARP_SHARED_PAD_INPUT = '1'
+```
+
+Restart the game. Every connected controller keeps its own device identity and
+reading history, but supplies the same combined controls to the game: buttons
+are added, each trigger uses the larger pressure, and each stick uses the whole
+vector with the larger deflection. You can move on one controller and look on
+another. Equal stick deflections prefer the earlier host slot. An idle or released
+controller does not cancel a control another still holds.
+
+This setting defaults to off. F10 and trainer shortcuts still use the individual
+controllers, and rumble still goes to the device the game selects. Keep both
+controllers connected: this setting does not switch away from the game's selected
+device when it disconnects, or preserve the keyboard stand-in when a physical pad connects.
+
 ---
 
 ## 2. PlayStation DualSense / DualSense Edge / DualShock 4
