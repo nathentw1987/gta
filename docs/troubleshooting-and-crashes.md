@@ -177,3 +177,5 @@ If your issue isn't solved above, bundle your logs with the following steps. The
    - The `larp-logs-*.zip` file
    - Your **GPU model + VRAM**, **driver version**, **CPU**, and **RAM**
    - Whether you launched **`series-s.cmd`** or **`series-x.cmd`**
+
+> **Automated diagnosis:** maintainers may automatically analyze attachments on an issue and post the result as a comment. That report is generated automatically and can be incomplete or wrong; if it says data is missing, attach a fresh `larp-logs-*.zip` from `bin\larp.exe zip-logs`.
