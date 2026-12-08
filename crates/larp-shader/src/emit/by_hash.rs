@@ -543,6 +543,16 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
 pub(super) struct Feed(blake3::Hasher);
 
 impl Feed {
+    #[cfg(test)]
+    pub(super) fn new() -> Self {
+        Feed(blake3::Hasher::new())
+    }
+
+    #[cfg(test)]
+    pub(super) fn digest(&self) -> [u8; 32] {
+        *self.0.finalize().as_bytes()
+    }
+
     pub(super) fn u64(&mut self, v: u64) {
         self.0.update(&v.to_le_bytes());
     }

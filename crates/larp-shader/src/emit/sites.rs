@@ -430,6 +430,12 @@ fn first_ordinal(hash: u64) -> u32 {
 /// entries before it (a release build reads an ordinal only to find the site again). Whether the
 /// program is listed.
 pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
+    feed_with(hash, f, host_queries())
+}
+
+/// [`feed`] with whether the host runs ray queries: without them the program keeps its walks
+/// ([`substituted`]), which its key says; with them the key is as it always was.
+fn feed_with(hash: u64, f: &mut super::by_hash::Feed, queries: bool) -> bool {
     let Some(Entry { hash: _, sites }) = TABLE.iter().find(|e| e.hash == hash) else {
         return false;
     };
@@ -438,7 +444,24 @@ pub(super) fn feed(hash: u64, f: &mut super::by_hash::Feed) -> bool {
     if counted() {
         f.u32(first_ordinal(hash));
     }
+    if !queries {
+        f.u64(8);
+    }
     true
+}
+
+/// Whether the host runs ray queries: `larp-gpu` sets it when its device's ray-tracing tier is
+/// read (false below tier 1.1, where a host query's pipeline is refused); true until then and
+/// where no device is made (`translate`). While it is false no walk is substituted.
+static HOST_QUERIES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets [`HOST_QUERIES`].
+pub fn set_host_queries(on: bool) {
+    HOST_QUERIES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn host_queries() -> bool {
+    HOST_QUERIES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn feed_site(f: &mut super::by_hash::Feed, s: &Site) {
@@ -3057,6 +3080,12 @@ fn drop_unreachable(blocks: &mut Vec<Block>) {
 pub fn substituted(c: &crate::Container, native: &crate::NativeProgram, p: &Program) -> Option<Program> {
     let _zone = larp_tracy::zone!("shader: ray-query sites");
     let hash = super::by_hash::hash(c);
+    if !host_queries() {
+        if listed(hash) {
+            note(hash, "translated with its walks: the host has no ray queries (below ray-tracing tier 1.1)");
+        }
+        return None;
+    }
     match plan(hash, native, p)? {
         Err(why) => {
             note(hash, &format!("translated with its walks: {why}"));
@@ -3107,3 +3136,31 @@ pub(crate) fn note(hash: u64, what: &str) {
     eprintln!("RT-HOST {hash:016x}: {what}");
 }
 
+#[cfg(test)]
+mod host_query_tests {
+    use super::super::by_hash::Feed;
+    use super::{TABLE, feed_with};
+
+    fn digest(hash: u64, queries: bool) -> ([u8; 32], bool) {
+        let mut f = Feed::new();
+        let listed = feed_with(hash, &mut f, queries);
+        (f.digest(), listed)
+    }
+
+    #[test]
+    fn a_listed_program_is_keyed_apart_without_host_queries() {
+        let hash = TABLE[0].hash;
+        let (on, listed) = digest(hash, true);
+        let (off, _) = digest(hash, false);
+        assert!(listed);
+        assert_ne!(on, off);
+    }
+
+    #[test]
+    fn an_unlisted_program_is_keyed_alike_either_way() {
+        let (on, listed) = digest(1, true);
+        assert!(!listed);
+        assert_eq!(on, digest(1, false).0);
+        assert_eq!(on, Feed::new().digest());
+    }
+}
