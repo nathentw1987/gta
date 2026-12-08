@@ -201,6 +201,29 @@ pub fn display_width(text: &str) -> usize {
     text.chars().map(char_width).sum()
 }
 
+/// Whether `c` needs whole-string shaping (a joining script, or a
+/// right-to-left one): drawing it one character at a time can only ever
+/// give its isolated form, in left-to-right order. Only the order within a
+/// span is handled; the panel's own direction is not.
+pub fn needs_shaping(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0590..=0x05FF   // Hebrew (RTL; no joining, but needs bidi order)
+            | 0x0600..=0x06FF   // Arabic
+            | 0x0750..=0x077F   // Arabic Supplement
+            | 0x0870..=0x089F   // Arabic Extended-B
+            | 0x08A0..=0x08FF   // Arabic Extended-A
+            | 0xFB50..=0xFDFF   // Arabic Presentation Forms-A
+            | 0xFE70..=0xFEFF   // Arabic Presentation Forms-B
+    )
+}
+
+/// Whether `text` contains any character that needs whole-string shaping.
+pub fn needs_shaping_str(text: &str) -> bool {
+    text.chars().any(needs_shaping)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +289,37 @@ mod tests {
         assert_eq!(display_width("繁體中文"), 8);
     }
 
+    #[test]
+    fn needs_shaping_detects_arabic_hebrew_persian_and_presentation_forms() {
+        assert!(needs_shaping('ع')); // Arabic letter
+        assert!(needs_shaping('ا'));
+        assert!(needs_shaping('\u{06CC}')); // Farsi yeh (Persian)
+        assert!(needs_shaping('\u{06AF}')); // gaf (Persian/Urdu)
+        assert!(needs_shaping('\u{05D0}')); // Hebrew alef
+        assert!(needs_shaping('\u{FE8D}')); // Arabic presentation form
+        assert!(!needs_shaping('a'));
+        assert!(!needs_shaping('5'));
+        assert!(!needs_shaping(' '));
+        assert!(!needs_shaping('é')); // Latin, no joining
+        assert!(!needs_shaping('设')); // CJK stays per-character
+    }
+
+    #[test]
+    fn needs_shaping_str_fires_on_mixed_text_only() {
+        assert!(needs_shaping_str("السرعة 60"));
+        assert!(needs_shaping_str("{0} الآن، {1} في الانتظار"));
+        assert!(!needs_shaping_str("Settings"));
+        assert!(!needs_shaping_str("123"));
+        assert!(!needs_shaping_str(""));
+    }
+
+    #[test]
+    fn display_width_still_counts_characters_for_arabic() {
+        // Pinning the deliberate non-change: display_width keeps counting
+        // characters; span_columns (larp-gpu) is the one that measures.
+        assert_eq!(display_width("العربية"), 7);
+    }
+
     fn placeholders(text: &str) -> BTreeSet<&str> {
         let mut set = BTreeSet::new();
         let mut rest = text;
@@ -283,7 +337,7 @@ mod tests {
     #[test]
     fn every_catalog_is_sorted_unique_complete_and_keeps_english_placeholders() {
         let english = &CATALOGS[ENGLISH];
-        assert_eq!(CATALOGS.len(), 11, "expected 11 bundled languages");
+        assert_eq!(CATALOGS.len(), 12, "expected 12 bundled languages");
         let mut seen_names = Vec::<&str>::new();
         for locale in CATALOGS {
             for id in std::iter::once(locale.tag).chain(locale.aliases.iter().copied()) {

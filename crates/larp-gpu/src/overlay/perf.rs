@@ -217,7 +217,7 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, Panel, Row, Span, Tone, span_columns};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
@@ -335,7 +335,7 @@ mod sampler {
     /// A span that ends at the panel's right edge.
     fn right(text: impl Into<String>, tone: Tone) -> Span {
         let text = text.into();
-        span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+        span(COLUMNS.saturating_sub(span_columns(&text, 1) as u16), text, tone)
     }
 
     /// A row of a label at the left and its value at the right.

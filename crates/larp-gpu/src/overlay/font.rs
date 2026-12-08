@@ -194,11 +194,50 @@ pub(super) fn rasterize_unicode(
     }
 }
 
+/// Rasterises a whole string in one GDI call, so Uniscribe shapes joining
+/// scripts and orders bidirectional runs. Returns the greyscale coverage
+/// mask (row-major, `0..=255`) and its pixel width; the mask is
+/// `height_px` tall. `None` on non-Windows targets or if GDI setup fails.
+pub(super) fn rasterize_span(
+    text: &str,
+    height_px: u32,
+    traditional_cjk: bool,
+) -> Option<(std::sync::Arc<[u8]>, u32)> {
+    #[cfg(windows)]
+    {
+        windows_gdi::rasterize_span(text, height_px, traditional_cjk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, height_px, traditional_cjk);
+        None
+    }
+}
+
+/// The pixel width of `text` at the font size for a `height_px` cell, or
+/// `None` where there is no GDI to measure with. Used for column math
+/// without rasterising.
+pub(super) fn measure_span(
+    text: &str,
+    height_px: u32,
+    traditional_cjk: bool,
+) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        windows_gdi::measure_span(text, height_px, traditional_cjk)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, height_px, traditional_cjk);
+        None
+    }
+}
+
 #[cfg(windows)]
 mod windows_gdi {
     use std::collections::HashMap;
     use std::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     #[repr(C)]
     struct BitmapInfoHeader {
@@ -303,10 +342,11 @@ mod windows_gdi {
         wide(found.unwrap_or(families[0]))
     }
 
+    static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
+    static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
+    static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
+
     fn face_for(c: char, traditional_cjk: bool) -> &'static [u16] {
-        static LATIN: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_SC: OnceLock<Vec<u16>> = OnceLock::new();
-        static CJK_TC: OnceLock<Vec<u16>> = OnceLock::new();
         if larp_core::i18n::char_width(c) == 2 {
             if traditional_cjk {
                 CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
@@ -318,7 +358,38 @@ mod windows_gdi {
         }
     }
 
+    fn face_for_span(text: &str, traditional_cjk: bool) -> &'static [u16] {
+        // A span with any double-width character takes the CJK face, as the
+        // per-character path does; anything else takes the Latin face, and GDI
+        // font-linking supplies Arabic glyphs from Segoe UI / Tahoma.
+        if text.chars().any(|c| larp_core::i18n::char_width(c) == 2) {
+            if traditional_cjk {
+                CJK_TC.get_or_init(|| installed(&["Microsoft JhengHei UI", "Microsoft JhengHei", "Microsoft YaHei UI"]))
+            } else {
+                CJK_SC.get_or_init(|| installed(&["Microsoft YaHei UI", "Microsoft YaHei", "SimHei"]))
+            }
+        } else {
+            LATIN.get_or_init(|| installed(&["Consolas", "Segoe UI", "Tahoma"]))
+        }
+    }
+
     type CacheKey = (char, u32, u32, bool);
+    type SpanCacheKey = (String, u32, bool);
+
+    /// Span cache entries kept at most. Shaped spans include live counters
+    /// (the compile panel's "N now, M queued"), so otherwise a cold compile
+    /// adds a measured width and a full coverage mask for every new pair.
+    const SPAN_CACHE_MOST: usize = 512;
+
+    /// Inserts into a span cache, clearing it first once it holds
+    /// [`SPAN_CACHE_MOST`] entries: a few hundred entries is enough, and an
+    /// LRU would cost more than rebuilding the occasional shaped span.
+    fn insert_capped<K: Eq + std::hash::Hash, V>(cache: &mut HashMap<K, V>, key: K, value: V) {
+        if cache.len() >= SPAN_CACHE_MOST {
+            cache.clear();
+        }
+        cache.insert(key, value);
+    }
 
     pub(super) fn rasterize(
         c: char,
@@ -422,5 +493,181 @@ mod windows_gdi {
         }
         cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, alpha.clone());
         Some(alpha)
+    }
+
+    pub(super) fn measure_span(text: &str, height_px: u32, traditional_cjk: bool) -> Option<u32> {
+        if height_px == 0 || text.is_empty() {
+            return None;
+        }
+        static CACHE: OnceLock<Mutex<HashMap<SpanCacheKey, u32>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (text.to_owned(), height_px, traditional_cjk);
+        if let Some(&hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(hit);
+        }
+
+        let face = face_for_span(text, traditional_cjk);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        // Font height slightly below cell height so ascenders/descenders fit cleanly.
+        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
+
+        // SAFETY: DC and font are owned by this call and released before return.
+        let width = unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            if font.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, utf16.as_ptr(), utf16.len() as i32, &mut extent);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            DeleteDC(dc);
+            u32::try_from(extent.cx).ok()
+        };
+
+        let width = width?;
+        insert_capped(
+            &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            width,
+        );
+        Some(width)
+    }
+
+    pub(super) fn rasterize_span(text: &str, height_px: u32, traditional_cjk: bool) -> Option<(Arc<[u8]>, u32)> {
+        if height_px == 0 || text.is_empty() {
+            return None;
+        }
+        static CACHE: OnceLock<Mutex<HashMap<SpanCacheKey, (Arc<[u8]>, u32)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (text.to_owned(), height_px, traditional_cjk);
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some((hit.0.clone(), hit.1));
+        }
+
+        let width_px = measure_span(text, height_px, traditional_cjk)?;
+        if width_px == 0 {
+            return None;
+        }
+        // One blank pixel of padding each side, so a glyph's ink never clips
+        // at the mask's edge. The mask's row stride is the padded width.
+        let mask_w = width_px + 2;
+        let face = face_for_span(text, traditional_cjk);
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let count = utf16.len() as i32;
+        let font_px = ((height_px as f32 * 0.88).round() as i32).max(8);
+
+        let info = BitmapInfo {
+            header: BitmapInfoHeader {
+                size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                width: mask_w as i32,
+                height: -(height_px as i32),
+                planes: 1,
+                bit_count: 32,
+                compression: 0,
+                size_image: 0,
+                x_pels_per_meter: 0,
+                y_pels_per_meter: 0,
+                clr_used: 0,
+                clr_important: 0,
+            },
+            colors: [0],
+        };
+
+        let mut alpha = Vec::new();
+        // SAFETY: DC, DIB section, and font are owned by this call and released before return.
+        let ok = unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &info, 0, &mut bits_ptr, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits_ptr.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                DeleteDC(dc);
+                return None;
+            }
+            let old_bmp = SelectObject(dc, bmp);
+            let font = CreateFontW(-font_px, 0, 0, 0, FW_NORMAL, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, face.as_ptr());
+            if font.is_null() {
+                SelectObject(dc, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+
+            let total = (mask_w * height_px) as usize;
+            std::ptr::write_bytes(bits_ptr.cast::<u32>(), 0, total);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, 0x00FF_FFFF);
+
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, utf16.as_ptr(), count, &mut extent);
+            // Left-aligned at x = 1 so the mask's left edge is the span's
+            // left edge; vertically centred like the per-character path.
+            let y = ((height_px as i32 - extent.cy) / 2).max(0);
+            TextOutW(dc, 1, y, utf16.as_ptr(), count);
+            GdiFlush();
+
+            let raw = std::slice::from_raw_parts(bits_ptr.cast::<u32>(), total);
+            alpha.reserve(total);
+            for &pixel in raw {
+                let r = (pixel >> 16) & 0xFF;
+                let g = (pixel >> 8) & 0xFF;
+                let b = pixel & 0xFF;
+                let lum = ((r + 2 * g + b) / 4) as u8;
+                alpha.push(lum);
+            }
+
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            SelectObject(dc, old_bmp);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+            true
+        };
+
+        if !ok {
+            return None;
+        }
+        let mask: Arc<[u8]> = alpha.into();
+        insert_capped(
+            &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+            key,
+            (mask.clone(), mask_w),
+        );
+        Some((mask, mask_w))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn span_caches_stop_growing_at_the_cap() {
+            let mut widths: HashMap<SpanCacheKey, u32> = HashMap::new();
+            let mut masks: HashMap<SpanCacheKey, (Arc<[u8]>, u32)> = HashMap::new();
+            let mut peak = 0;
+            for n in 0..(SPAN_CACHE_MOST + 100) {
+                let text = format!("{n} الآن، {} في الانتظار", n + 1);
+                let key = (text.clone(), 18, false);
+                insert_capped(&mut widths, key.clone(), n as u32);
+                insert_capped(&mut masks, key, (Arc::from(vec![0u8; 8]), 8));
+                peak = peak.max(widths.len()).max(masks.len());
+            }
+            assert_eq!(peak, SPAN_CACHE_MOST);
+            assert!(widths.len() <= SPAN_CACHE_MOST);
+            assert!(masks.len() <= SPAN_CACHE_MOST);
+        }
     }
 }
