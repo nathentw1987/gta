@@ -64,4 +64,226 @@ mod tests {
         assert!(decode(1, &packed, &mut out, &tables).is_err());
         assert_eq!(out, [7; 8]);
     }
+
+    struct Case {
+        bc: u8,
+        name: &'static str,
+        size: usize,
+        hash: u64,
+        packed: &'static str,
+    }
+
+    /// Synthetic streams from Darner's BCPack regressions (GPL-3.0-or-later,
+    /// https://git.gtahub.st/TrustNo1/Darner, `docs/bcpack.md`), each with the
+    /// length and FNV-1a hash of GDK `BCPackDecompress` output.
+    const GDK_CASES: &[Case] = &[
+        Case {
+            bc: 3,
+            name: "bc3-ep1-ix92",
+            size: 16,
+            hash: 0x6959c6af874abaa5,
+            packed: concat!(
+                "101010101010101004040404040404040101011010101004000002080808080170e0000000000000",
+                "c0200309090909020000021111111105101010100404040410040101080102020000000009020303",
+                "11050202",
+            ),
+        },
+        Case {
+            bc: 3,
+            name: "bc3-gdk-roundtrip-4",
+            size: 4112,
+            hash: 0x6de54e5a044a2261,
+            packed: concat!(
+                "dbdbdedddddddddc0303030303030303010101010101010104044810101010080c0ceb8d8d8d8d26",
+                "2626a2e2e2e2e2aedddcdede0303030301010101100848488d26ebebe2aea2a2",
+            ),
+        },
+        Case {
+            bc: 3,
+            name: "bc3-request",
+            size: 1024,
+            hash: 0x5de0ab2efdefac25,
+            packed: concat!(
+                "1f1f1f1f1f1f1f1f03830303030303030101010101010101083fa622222222101dff2e0a0a0a0a7c",
+                "20f180c0c0c0c060131f1f1f1fe203030303010101012210a6a60a7c2e2ec060808013d213c213b2",
+                "13a2139213821372136213521342133213221312130212f212e212d212c212b212a2129212821272",
+                "126212521242123212221212120211f211e211d211c211b211a21192118211721162115211421132",
+                "11221112110210f210e210d210c210b210a210921082107210621052104210321022101210021001",
+            ),
+        },
+        Case {
+            bc: 5,
+            name: "bc5-ep1-ix92",
+            size: 16,
+            hash: 0x6d9df9ccaf4ea152,
+            packed: concat!(
+                "101010101010101004040404040404040101010110101010000002020808080870e0000000000000",
+                "c0200303090909090000020211111111101010100404040410101010080808080000000009090909",
+                "11111111",
+            ),
+        },
+        Case {
+            bc: 5,
+            name: "bc5-gdk-roundtrip-1",
+            size: 1024,
+            hash: 0x8dd45b4f75066d25,
+            packed: concat!(
+                "90dbdededddddddd03030303030303030401010101010101000110100404040480007c7c06060606",
+                "00826060a0a0a0a0ddddddddd003030303120101010180040404042d0606060601a0a0a0a0cfa1a1",
+                "a1a1a1a1a1a1a1a1a1a01ff31e",
+            ),
+        },
+        Case {
+            bc: 5,
+            name: "bc5-request",
+            size: 1024,
+            hash: 0x2d402e6ba5d6aea5,
+            packed: concat!(
+                "1f1f1f1f1f1f1f1f03830303030303030101010101010101083fa6a6222222221dff2e2e0a0a0a0a",
+                "20f18080c0c0c0c0131f1f1f1fe20303030301010101222222220a0a0a0ac0c0c0c013d213c213b2",
+                "13a2139213821372136213521342133213221312130212f212e212d212c212b212a2129212821272",
+                "126212521242123212221212120211f211e211d211c211b211a21192118211721162115211421132",
+                "11221112110210f210e210d210c210b210a210921082107210621052104210321022101210021001",
+            ),
+        },
+        Case {
+            bc: 6,
+            name: "bc6-ep1-ix92",
+            size: 16,
+            hash: 0x0ea79b2452348c89,
+            packed: concat!(
+                "101010101010101004040404040404040101010101040404000002020201010170e0000000000000",
+                "c0200303030202020000020202050505101010101010101004040404040404041010100101010104",
+                "0808080202020201000000000000000009090903030303021111110202020205",
+            ),
+        },
+        Case {
+            bc: 6,
+            name: "bc6-gdk-roundtrip-0",
+            size: 512,
+            hash: 0x5f48fa889a752ea5,
+            packed: concat!(
+                "1c11dedededcdcdc060303030303030344fe010101010101232e080808010101ffdb1d1d1d000000",
+                "f835404040444444ffdddddddede9fdeec030303030305030101010101010111020202080810082a",
+                "0101011d1dff1d165050504040ea40bb39187fb297276fd00a402c84237eaa2098847e5e8afad82f",
+                "7e0c355329f27a82e4d89df1ba68702b5da49f5025d596e92060acc67e6c6f231a",
+            ),
+        },
+        Case {
+            bc: 6,
+            name: "bc6-request",
+            size: 1024,
+            hash: 0x1f1924f92f74a325,
+            packed: concat!(
+                "1f1f1f1f1f1f1f1f03830303030303030101010101010101083fa6a6a61010101dff2e2e2e7c7c7c",
+                "20f1808080606060131f1f1f1f1f1f1fe203030303030303010101010101011f222222a6a6a6a603",
+                "0a0a0a2e2e2e2e01c0c0c080808080107c6013d213c213b213a21392138213721362135213421332",
+                "13221312130212f212e212d212c212b212a2129212821272126212521242123212221212120211f2",
+                "11e211d211c211b211a2119211821172116211521142113211221112110210f210e210d210c210b2",
+                "10a210921082107210621052104210321022101210021001",
+            ),
+        },
+        Case {
+            bc: 6,
+            name: "bc6-mode1-partition1",
+            size: 16,
+            hash: 0xdb8765aac1b58ce8,
+            packed: concat!(
+                "101010101010101004040404040404040101010101040404000002020201010102e0000000000000",
+                "01200303030202020200020202050505101010101010101004040404040404041010100101010104",
+                "0808080202020200000000000000000409090903030303091111110202020200",
+            ),
+        },
+        Case {
+            bc: 6,
+            name: "bc6-mode11-partition0",
+            size: 16,
+            hash: 0x7f13062333c576ce,
+            packed: concat!(
+                "1010101010101010040404040404040401010101010404040000020202010101c050000000000000",
+                "50100303030202020000020202050505101010101010101004040404040404041010100101010104",
+                "0808080202020200000000000000005409090903030303001111110202020205",
+            ),
+        },
+        Case {
+            bc: 7,
+            name: "bc7-ep1-ix92",
+            size: 16,
+            hash: 0x294124880dfc9244,
+            packed: concat!(
+                "101010101010101004040404040404040101010101010140000002020202024070e0000000000000",
+                "c0200303030303410000020202020241101010101010101004040404040404044004100101010104",
+                "4001080202020201000000000000000041020903030303024105110202020205",
+            ),
+        },
+        Case {
+            bc: 7,
+            name: "bc7-gdk-roundtrip-0",
+            size: 512,
+            hash: 0xf645543ef6cbd325,
+            packed: concat!(
+                "1c10dededededede060303030303030301100101010101010c00080808080804ffc01d1d1d1d1d06",
+                "f900404040404080fcdedcdddededede50d00303030303030a010101010101038004010208080801",
+                "590600011d1d1d08848044504040401d23405023010077a7a7277ea7a7a7a77ea7a7a7a77ea7a7a7",
+                "a77aa7a7a7a7baa7a7a7a79fa7a7a7a720a7a7a7a7a0a000",
+            ),
+        },
+        Case {
+            bc: 7,
+            name: "bc7-request",
+            size: 1024,
+            hash: 0x774fba5eb1b54b25,
+            packed: concat!(
+                "1e1e1e1e1e1e1e1e03830a0a0a0a0a040101101010101070083f67676767671e1dff222222222248",
+                "20f10e0e0e0e0ea2130202020202051ee2041e1e1e1e1e1e7003030a0a0a0a1e1e01021010101003",
+                "4810256767676701a27c0322222222100560840e0e0e0e7c020202026013d213c213b213a2e3e3e3",
+                "e3e3e3e313e3e3921382137213621352134213321322134d4d4d4d4d4d4d4d124d130212f212e212",
+                "d212c212b212a2129229292929292929122929821272126212521242123212221212121f1f1f1f1f",
+                "1f1f1f021f11f211e211d211c211b211a211921182a4a4a4a4a4a4a411a4a4721162115211421132",
+                "112211121102109d9d9d9d9d9d9d9df29d10e210d210c210b210a210921082107210621052104210",
+                "321022101210021001",
+            ),
+        },
+        Case {
+            bc: 7,
+            name: "bc7-control100",
+            size: 16,
+            hash: 0x4d52b523c970c4f6,
+            packed: concat!(
+                "1010101010101010040404040404040401010101010101400000020202020240e070000000000000",
+                "40900303030303410000020202020241101010101010101004040404040404044004100101010104",
+                "4001080202020200000000000000002041020903030303184105110202020200",
+            ),
+        },
+    ];
+
+    fn fnv(bytes: &[u8]) -> u64 {
+        bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn matches_gdk_output_for_bc3_bc5_bc6h_and_bc7() {
+        let tables = Tables::builtin().unwrap();
+        for case in GDK_CASES {
+            let packed = unhex(case.packed);
+            let mut out = vec![0; case.size];
+            decode(case.bc, &packed, &mut out, &tables).expect(case.name);
+            assert_eq!(fnv(&out), case.hash, "{}", case.name);
+            if !case.name.ends_with("-request") {
+                continue;
+            }
+            for cut in [1, packed.len() / 2] {
+                let truncated = decode(case.bc, &packed[..cut], &mut out, &tables);
+                assert!(truncated.is_err(), "{} cut at {cut}", case.name);
+            }
+            let mut padded = [&packed[..], &[0; 8]].concat();
+            decode(case.bc, &padded, &mut out, &tables).expect(case.name);
+            assert_eq!(fnv(&out), case.hash, "{} padded with zeros", case.name);
+            padded.push(1);
+            let tail = decode(case.bc, &padded, &mut out, &tables);
+            assert!(tail.is_err(), "{} with a nonzero tail", case.name);
+        }
+    }
 }
