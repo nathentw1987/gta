@@ -87,6 +87,27 @@ pub(super) struct Triggers {
     pub right: Trigger,
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentOutput {
+    rumble: (u16, u16),
+    triggers: Triggers,
+    lightbar: Option<[u8; 3]>,
+}
+
+#[cfg(any(windows, test))]
+impl SentOutput {
+    fn needs_write(self, wanted: Self) -> bool {
+        self.rumble != wanted.rumble
+            || self.triggers != wanted.triggers
+            || (wanted.lightbar.is_some() && self.lightbar != wanted.lightbar)
+    }
+
+    fn after_write(self, wanted: Self, written: bool) -> Self {
+        if written { wanted } else { self }
+    }
+}
+
 /// Real adaptive-trigger & lightbar presets as the title's PlayStation version sets them
 /// (its control settings), for the 1.0.2.1 build.
 pub(super) mod title_presets {
@@ -1191,7 +1212,8 @@ mod host {
     use windows_sys::Win32::System::Threading::CreateEventW;
 
     use super::{
-        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, Sony, Triggers, apply_split_click,
+        CONNECTED_NOW, DONGLE, PadState, RELEASING, SONY, SentOutput, Sony, Triggers,
+        apply_split_click,
         clear_effects, dongle_empty, effect_off, enabled, lightbar, mac, parse, raw_clicks,
         release_report, resolve_trigger_transition, rumble_report_with_lightbar, serial_mac,
         sync_active_hooks, triggers,
@@ -1710,16 +1732,20 @@ mod host {
         };
         // The speeds and effects the pad was sent last (a new connection's
         // motors are still) and the ones the title wants.
-        let (mut sent, mut wanted) = ((0, 0), (0, 0));
+        let mut wanted = (0, 0);
         // A pad keeps the last trigger effect it was sent (a run that ended,
         // or crashed, with one set leaves it stiff); as if one were set, so
         // the first report releases both triggers.
-        let mut sent_triggers = Triggers {
-            left: [0xFF; 11],
-            right: [0xFF; 11],
+        let mut sent = SentOutput {
+            rumble: (0, 0),
+            triggers: Triggers {
+                left: [0xFF; 11],
+                right: [0xFF; 11],
+            },
+            lightbar: None,
         };
-        let mut sent_lightbar: Option<[u8; 3]> = None;
         let mut write_failed = false;
+        let mut next_write_retry = None;
         // Clear any leftover adaptive-trigger resistance from a previous
         // session before the title sets new effects (#1285).
         release_adaptive_triggers(handle, wrote, kind, bluetooth, reports.output);
@@ -1730,17 +1756,18 @@ mod host {
             if event.is_null() {
                 break 'pad "no event";
             }
-            let wanted_triggers = triggers();
-            let lightbar = lightbar();
-            let need_lightbar = lightbar.is_some() && lightbar != sent_lightbar;
-            if (wanted != sent || wanted_triggers != sent_triggers || need_lightbar)
+            let requested = SentOutput {
+                rumble: wanted,
+                triggers: triggers(),
+                lightbar: lightbar(),
+            };
+            if sent.needs_write(requested)
                 && reports.output > 0
                 && !wrote.is_null()
+                && next_write_retry.is_none_or(|retry_at| Instant::now() >= retry_at)
             {
-                let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = lightbar;
+                let outgoing_triggers =
+                    resolve_trigger_transition(sent.triggers, requested.triggers);
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1748,10 +1775,14 @@ mod host {
                     wanted.0,
                     wanted.1,
                     outgoing_triggers,
-                    lightbar,
+                    requested.lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed && !RELEASING.load(Ordering::Acquire)
-                {
+                let written = write(handle, wrote, &report);
+                sent = sent.after_write(requested, written);
+                next_write_retry = (!written).then(|| Instant::now() + Duration::from_millis(100));
+                if written {
+                    write_failed = false;
+                } else if !write_failed && !RELEASING.load(Ordering::Acquire) {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
@@ -1882,7 +1913,7 @@ mod host {
             }
             if reports.output > 0 && !wrote.is_null() {
                 let report =
-                    release_report(kind, bluetooth, reports.output, sent_lightbar.is_some());
+                    release_report(kind, bluetooth, reports.output, sent.lightbar.is_some());
                 let _ = write(handle, wrote, &report);
             }
         }
@@ -2046,6 +2077,37 @@ mod host {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_output_write_preserves_pending_trigger_release_and_other_state() {
+        use super::{SentOutput, Triggers, effect_off, resolve_trigger_transition};
+
+        let sent = SentOutput {
+            rumble: (100, 200),
+            triggers: Triggers {
+                left: [0x21; 11],
+                right: [0; 11],
+            },
+            lightbar: Some([1, 2, 3]),
+        };
+        let wanted = SentOutput {
+            rumble: (0, 0),
+            triggers: Triggers::default(),
+            lightbar: Some([4, 5, 6]),
+        };
+
+        let failed = sent.after_write(wanted, false);
+        assert_eq!(failed, sent);
+        assert!(failed.needs_write(wanted));
+        assert_eq!(
+            resolve_trigger_transition(failed.triggers, wanted.triggers).left,
+            effect_off()
+        );
+
+        let succeeded = failed.after_write(wanted, true);
+        assert_eq!(succeeded, wanted);
+        assert!(!succeeded.needs_write(wanted));
+    }
+
     /// An effect the title keeps on one trigger leaves the other trigger
     /// to `SetRumble`'s level; a trigger with an effect of its own keeps it.
     #[test]
