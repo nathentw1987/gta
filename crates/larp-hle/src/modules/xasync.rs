@@ -204,8 +204,13 @@ impl Drop for WorkGuard {
         let dispatch = {
             let mut term = lock(&self.0.term);
             term.outstanding -= 1;
-            if term.outstanding == 0 {
+            // A terminate waiting from inside a task of the queue waits for
+            // `outstanding` to fall to its own count, not to 0: once the
+            // queue is terminated, every decrement wakes it.
+            if term.outstanding == 0 || term.terminated {
                 self.0.term_cv.notify_all();
+            }
+            if term.outstanding == 0 {
                 self.0.take_ready_termination_callbacks(&mut term)
             } else {
                 None
@@ -681,6 +686,13 @@ pub fn XTaskQueueSubmitDelayedCallback(
 /// completed and `callback` (plus any previously registered termination
 /// callbacks) has returned. With `wait == false`, returns promptly and runs
 /// cancellation/termination callbacks asynchronously.
+///
+/// One exception to "all outstanding work": called with `wait == true` from
+/// inside a task of this queue, the call does not wait for the tasks of the
+/// queue the calling thread is inside (they cannot end while it waits). It
+/// still waits for every other task of the queue, then runs the termination
+/// callbacks and returns while the calling task is still running. So a
+/// termination callback does not mean the calling task has returned.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
     wait: bool,
@@ -1486,24 +1498,173 @@ mod tests {
         static QUEUE: AtomicUsize = AtomicUsize::new(0);
         extern "system" fn terminates(context: *mut c_void, _canceled: bool) {
             let queue = QUEUE.load(Ordering::SeqCst) as *const Queue;
-            assert_eq!(XTaskQueueTerminate(queue, true, context, Some(terminated)), S_OK);
+            assert_eq!(
+                XTaskQueueTerminate(queue, true, context, Some(terminated)),
+                S_OK
+            );
             // SAFETY: as in `terminated`.
             let counts = unsafe { &*context.cast::<Counts>() };
-            assert_eq!(counts.terminated.load(Ordering::SeqCst), 1, "reported before returning");
+            assert_eq!(
+                counts.terminated.load(Ordering::SeqCst),
+                1,
+                "reported before returning"
+            );
             counts.ran.fetch_add(1, Ordering::SeqCst);
         }
         let counts = Box::leak(Box::new(Counts::default()));
         let queue = manual_queue();
         QUEUE.store(queue as usize, Ordering::SeqCst);
-        assert_eq!(XTaskQueueSubmitDelayedCallback(queue, WORK, 0, ctx(counts), Some(terminates)), S_OK);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(queue, WORK, 0, ctx(counts), Some(terminates)),
+            S_OK
+        );
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let at = queue as usize;
         std::thread::spawn(move || {
             let _ = done_tx.send(XTaskQueueDispatch(at as *const Queue, WORK, 0));
         });
-        let dispatched = done_rx.recv_timeout(Duration::from_secs(5)).expect("the task waited for itself");
+        let dispatched = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the task waited for itself");
         assert!(dispatched);
         assert_eq!(counts.ran.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(queue);
+    }
+
+    /// A task that terminates its own queue and waits still waits for the
+    /// queue's other work: another task of the queue, already running on
+    /// another thread, holds the call until it returns. The termination
+    /// callback runs after that task and before the call returns.
+    #[test]
+    fn terminate_with_wait_from_a_task_still_waits_for_another_running_task() {
+        static QUEUE: AtomicUsize = AtomicUsize::new(0);
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+        static HELD_DONE: AtomicBool = AtomicBool::new(false);
+        extern "system" fn held(_context: *mut c_void, _canceled: bool) {
+            STARTED.store(true, Ordering::SeqCst);
+            while !RELEASE.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            HELD_DONE.store(true, Ordering::SeqCst);
+        }
+        extern "system" fn terminates(context: *mut c_void, _canceled: bool) {
+            let queue = QUEUE.load(Ordering::SeqCst) as *const Queue;
+            assert_eq!(
+                XTaskQueueTerminate(queue, true, context, Some(terminated)),
+                S_OK
+            );
+            assert!(
+                HELD_DONE.load(Ordering::SeqCst),
+                "returned before the other task ended"
+            );
+            // SAFETY: as in `terminated`.
+            let counts = unsafe { &*context.cast::<Counts>() };
+            assert_eq!(
+                counts.terminated.load(Ordering::SeqCst),
+                1,
+                "reported before returning"
+            );
+            counts.ran.fetch_add(1, Ordering::SeqCst);
+        }
+        let counts = Box::leak(Box::new(Counts::default()));
+        let queue = manual_queue();
+        QUEUE.store(queue as usize, Ordering::SeqCst);
+        let at = queue as usize;
+
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(queue, WORK, 0, std::ptr::null_mut(), Some(held)),
+            S_OK
+        );
+        let holder = std::thread::spawn(move || XTaskQueueDispatch(at as *const Queue, WORK, 0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !STARTED.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the held task never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(queue, WORK, 0, ctx(counts), Some(terminates)),
+            S_OK
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done_tx.send(XTaskQueueDispatch(at as *const Queue, WORK, 0));
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "terminate returned while another task of the queue was running"
+        );
+        assert_eq!(
+            counts.terminated.load(Ordering::SeqCst),
+            0,
+            "reported while work was outstanding"
+        );
+
+        RELEASE.store(true, Ordering::SeqCst);
+        assert!(holder.join().unwrap());
+        let dispatched = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("terminate never returned");
+        assert!(dispatched);
+        assert_eq!(counts.ran.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.terminated.load(Ordering::SeqCst), 1);
+        XTaskQueueCloseHandle(queue);
+    }
+
+    /// A task that dispatches a task of its own queue, which terminates the
+    /// queue and waits, returns: the thread is inside both, and neither can
+    /// end while it waits.
+    #[test]
+    fn terminate_with_wait_from_a_nested_task_of_the_queue_returns() {
+        static QUEUE: AtomicUsize = AtomicUsize::new(0);
+        extern "system" fn inner(context: *mut c_void, _canceled: bool) {
+            let queue = QUEUE.load(Ordering::SeqCst) as *const Queue;
+            assert_eq!(
+                XTaskQueueTerminate(queue, true, context, Some(terminated)),
+                S_OK
+            );
+            // SAFETY: as in `terminated`.
+            let counts = unsafe { &*context.cast::<Counts>() };
+            assert_eq!(
+                counts.terminated.load(Ordering::SeqCst),
+                1,
+                "reported before returning"
+            );
+            counts.ran.fetch_add(1, Ordering::SeqCst);
+        }
+        extern "system" fn outer(context: *mut c_void, _canceled: bool) {
+            let queue = QUEUE.load(Ordering::SeqCst) as *const Queue;
+            assert_eq!(
+                XTaskQueueSubmitDelayedCallback(queue, WORK, 0, context, Some(inner)),
+                S_OK
+            );
+            assert!(
+                XTaskQueueDispatch(queue, WORK, 0),
+                "the nested task was not dispatched"
+            );
+            // SAFETY: as in `terminated`.
+            let counts = unsafe { &*context.cast::<Counts>() };
+            counts.ran.fetch_add(1, Ordering::SeqCst);
+        }
+        let counts = Box::leak(Box::new(Counts::default()));
+        let queue = manual_queue();
+        QUEUE.store(queue as usize, Ordering::SeqCst);
+        assert_eq!(
+            XTaskQueueSubmitDelayedCallback(queue, WORK, 0, ctx(counts), Some(outer)),
+            S_OK
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let at = queue as usize;
+        std::thread::spawn(move || {
+            let _ = done_tx.send(XTaskQueueDispatch(at as *const Queue, WORK, 0));
+        });
+        let dispatched = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the nested task waited for its thread");
+        assert!(dispatched);
+        assert_eq!(counts.ran.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.terminated.load(Ordering::SeqCst), 1);
         XTaskQueueCloseHandle(queue);
     }
 
