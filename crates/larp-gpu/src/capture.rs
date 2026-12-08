@@ -1,7 +1,7 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `LARP_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. The target dumps, the operations, cells and bytes are in builds
+//! size (`LARP_CAPTURE_FULL=1`: at full size). The target dumps, the operations, cells and bytes are in builds
 //! with diagnostics only: for the frames `LARP_CAPTURE_FRAMES` lists with
 //! `LARP_DUMP_TARGETS` on, and for a frame asked for on demand
 //! ([`key`], F7; or a file named `now` in the folder).
@@ -261,20 +261,46 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
+/// Whether `LARP_CAPTURE_FULL` is on: pictures at full size. Half size
+/// keeps every other pixel of every other row, so a fault on one row in
+/// two or one pixel wide (a sawtooth, a checkerboard) does not show.
+fn full_size() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_CAPTURE_FULL"))
+}
+
+/// The size a `width` x `height` picture is saved at and the step between
+/// the pixels and rows kept: every one at full size, every other at half.
+fn saved_size(width: u32, height: u32, full: bool) -> (u32, u32, usize) {
+    match full {
+        true => (width.max(1), height.max(1), 1),
+        false => ((width / 2).max(1), (height / 2).max(1), 2),
+    }
+}
+
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size (full with
+/// [`full_size`]). The rows are taken here; the picture is compressed and written by a thread of
 /// its own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
-fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+/// The PNG scanlines of a read-back picture `width`x`height` whose rows
+/// start every `pitch` bytes in `rows` (4 bytes a pixel, BGRA or RGBA): a
+/// filter byte 0 per row, then the RGB of every `step`th pixel of every
+/// `step`th row ([`saved_size`]). The saved size and the scanlines.
+fn png_rows(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    bgra: bool,
+    rows: &[u8],
+    full: bool,
+) -> (u32, u32, Vec<u8>) {
+    let (w, h, step) = saved_size(width, height, full);
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -282,6 +308,12 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
+    (w, h, raw)
+}
+
+fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let Some(folder) = folder() else { return };
+    let (w, h, raw) = png_rows(width, height, pitch, bgra, rows, full_size());
     let path = folder.join(format!("{name}.png"));
     let write = move || {
         let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
@@ -1643,6 +1675,61 @@ static LEVELS: std::sync::Mutex<std::collections::VecDeque<u8>> =
 pub(crate) fn recent_levels() -> Vec<u8> {
     let levels = LEVELS.lock().unwrap_or_else(|e| e.into_inner());
     levels.iter().copied().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{png_rows, saved_size};
+
+    /// A picture `width`x`height` read back with `pitch`-byte rows (the
+    /// padding 0xee): pixel (x, y) is B = 10y + x, G = 100 + 10y + x,
+    /// R = 200 + 10y + x, A = 255.
+    fn picture(width: usize, height: usize, pitch: usize) -> Vec<u8> {
+        let mut rows = vec![0xee; pitch * height];
+        for y in 0..height {
+            for x in 0..width {
+                let v = (10 * y + x) as u8;
+                rows[y * pitch + x * 4..][..4].copy_from_slice(&[v, 100 + v, 200 + v, 255]);
+            }
+        }
+        rows
+    }
+
+    #[test]
+    fn full_size_saves_every_source_pixel_in_place() {
+        // Non-square, rows padded past the pixels: no resampling, no flip,
+        // no row cut short, and the padding never read as a pixel.
+        let (w, h, raw) = png_rows(3, 2, 16, true, &picture(3, 2, 16), true);
+        assert_eq!((w, h), (3, 2));
+        #[rustfmt::skip]
+        assert_eq!(raw, [
+            0, 200, 100, 0, 201, 101, 1, 202, 102, 2,
+            0, 210, 110, 10, 211, 111, 11, 212, 112, 12,
+        ]);
+        // RGBA rows are taken as they are.
+        let (_, _, raw) = png_rows(3, 2, 16, false, &picture(3, 2, 16), true);
+        assert_eq!(&raw[..4], &[0, 0, 100, 200]);
+    }
+
+    #[test]
+    fn half_size_saves_the_even_pixels_of_the_even_rows() {
+        let (w, h, raw) = png_rows(4, 4, 20, true, &picture(4, 4, 20), false);
+        assert_eq!((w, h), (2, 2));
+        #[rustfmt::skip]
+        assert_eq!(raw, [
+            0, 200, 100, 0, 202, 102, 2,
+            0, 220, 120, 20, 222, 122, 22,
+        ]);
+    }
+
+    #[test]
+    fn half_size_keeps_every_other_row_and_full_size_every_row() {
+        assert_eq!(saved_size(2560, 1440, false), (1280, 720, 2));
+        assert_eq!(saved_size(2560, 1440, true), (2560, 1440, 1));
+        // An odd size and a one-pixel picture never save as zero.
+        assert_eq!(saved_size(1, 1, false), (1, 1, 2));
+        assert_eq!(saved_size(2561, 1441, false), (1280, 720, 2));
+    }
 }
 
 #[cfg(all(test, feature = "diagnostics"))]
