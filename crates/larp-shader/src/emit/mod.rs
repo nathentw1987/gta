@@ -1137,10 +1137,24 @@ fn psv_interps(
 fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
+    if count > crate::native::MAX_SEMANTICS as usize {
+        return Err(ShaderError::Malformed(
+            "implausible signature element count",
+        ));
+    }
     let base = u32_at(part, 4)? as usize;
+    let entries_len = count
+        .checked_mul(32)
+        .ok_or(ShaderError::Malformed("signature element range overflow"))?;
+    let end = base
+        .checked_add(entries_len)
+        .filter(|&end| end <= part.len())
+        .ok_or(ShaderError::Malformed("signature elements out of bounds"))?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
+        // The checked range above makes this multiplication and addition safe.
         let at = base + 32 * i;
+        debug_assert!(at + 32 <= end);
         let name_at = u32_at(part, at + 4)? as usize;
         let name = part
             .get(name_at..)
@@ -1223,4 +1237,56 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::signature;
+    use crate::ShaderError;
+
+    #[test]
+    fn rejects_implausible_signature_count_before_allocating() {
+        let mut part = [0u8; 8];
+        part[0..4].copy_from_slice(&(crate::native::MAX_SEMANTICS + 1).to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+
+        assert!(matches!(
+            signature(&part),
+            Err(ShaderError::Malformed(
+                "implausible signature element count"
+            ))
+        ));
+    }
+
+    #[test]
+    fn rejects_signature_entries_outside_the_part() {
+        let mut part = [0u8; 8];
+        part[0..4].copy_from_slice(&1u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+
+        assert!(matches!(
+            signature(&part),
+            Err(ShaderError::Malformed(
+                "signature elements out of bounds"
+            ))
+        ));
+    }
+
+    #[test]
+    fn parses_a_well_formed_signature_element() {
+        let mut part = [0u8; 49];
+        part[0..4].copy_from_slice(&1u32.to_le_bytes());
+        part[4..8].copy_from_slice(&8u32.to_le_bytes());
+        part[12..16].copy_from_slice(&40u32.to_le_bytes());
+        part[16..20].copy_from_slice(&0u32.to_le_bytes());
+        part[20..24].copy_from_slice(&0u32.to_le_bytes());
+        part[24..28].copy_from_slice(&1u32.to_le_bytes());
+        part[32] = 1;
+        part[40..49].copy_from_slice(b"TEXCOORD\0");
+
+        let parsed = signature(&part).expect("valid signature");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "TEXCOORD");
+        assert_eq!(parsed[0].cols, 1);
+    }
 }
