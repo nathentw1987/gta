@@ -264,10 +264,12 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style (the way to the new look) and
-    // the export and import of the settings.
+    // The picture page ends with the MFG Unlocker start option — kept in the
+    // menu's own file, not among the options of `s.opts`, so it needs a row
+    // of its own to be seen and set here (#3405) — and the menu's style
+    // (the way to the new look) and the export and import of the settings.
     if page == TAB_PICTURE {
-        list.extend([STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
+        list.extend([MFG_ROW, STYLE_ROW, EXPORT_ROW, IMPORT_ROW]);
     }
     list
 }
@@ -277,10 +279,19 @@ const STYLE_ROW: usize = usize::MAX;
 /// The settings export and import, rows of the classic panel after the style.
 const EXPORT_ROW: usize = usize::MAX - 1;
 const IMPORT_ROW: usize = usize::MAX - 2;
+/// The MFG Unlocker start option, a row of the classic picture page (#3405):
+/// it is kept in the menu's own file, not among the options of `s.opts`, so
+/// it does not appear in the classic panel without a row of its own.
+const MFG_ROW: usize = usize::MAX - 3;
 
 /// Whether a row of a page is one of these and no option.
 fn special(o: usize) -> bool {
-    o >= IMPORT_ROW
+    o >= MFG_ROW
+}
+
+/// The index of the MFG Unlocker's start option, the value of its row.
+fn mfg_start() -> usize {
+    super::extra::start("mfg_unlocker").expect("mfg_unlocker is a start option")
 }
 
 /// Where `pick` stands in an option's picks: the default first.
@@ -592,6 +603,38 @@ fn act_on(s: &mut State, act: u32) {
     if o == IMPORT_ROW && act & CONFIRM != 0 {
         s.menu.note = Some(share::start_import(s));
         return;
+    }
+    if o == MFG_ROW {
+        // A start option, edited by cycling its own values (#3405).
+        let i = mfg_start();
+        let n = super::extra::STARTS[i].values.len();
+        // A value left over from editing another row, out of this one's range:
+        // it does not stand as this row's, so the row shows its own value.
+        if let Some(e) = s.menu.edit.filter(|e| *e < n) {
+            if act & (UP | LEFT) != 0 {
+                s.menu.edit = Some((e + n - 1) % n);
+            } else if act & (DOWN | RIGHT) != 0 {
+                s.menu.edit = Some((e + 1) % n);
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                super::extra::set(s, i, e);
+            } else if act & BACK != 0 {
+                s.menu.edit = None;
+            }
+            return;
+        }
+        if act & CONFIRM != 0 {
+            if super::extra::fixed(i) {
+                let first = super::extra::STARTS[i].first.unwrap_or_default();
+                s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&first]));
+            } else {
+                s.menu.edit = Some(super::extra::current(s, i));
+            }
+            keep_cursor_in_view(s);
+            return;
+        }
+        // Not editing: cursor and page navigation fall through to the
+        // generic block below.
     }
     if let Some(e) = s.menu.edit.filter(|_| !special(o)) {
         let n = s.opts[o].def.choices.len() + 1;
@@ -1268,6 +1311,41 @@ fn show_classic(s: &State) {
             continue;
         };
         let selected = top + slot == at;
+        if o == MFG_ROW {
+            // A start option, not a chrome row: its value is in the menu's own
+            // file (#3405), read and named as the new look does.
+            let i = mfg_start();
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let mut spans = vec![span(
+                LABEL_AT,
+                larp_core::i18n::text("look.start.mfg_unlocker.label"),
+                tone,
+            )];
+            let editing = s.menu.edit.filter(|_| selected);
+            let at = editing.unwrap_or_else(|| super::extra::current(s, i));
+            let name = super::extra::name(super::extra::STARTS[i].values[at].1).to_owned();
+            if super::extra::fixed(i) {
+                // The environment or the command line names the value; the row
+                // shows it but does not change it.
+                spans.push(span(VALUE_AT, name, Tone::Fixed));
+                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.env"), Tone::Fixed));
+            } else if editing.is_some() {
+                spans.push(span(VALUE_AT, format!("< {name} >"), Tone::Value));
+                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.start"), Tone::Later));
+            } else {
+                spans.push(span(VALUE_AT, name, Tone::Value));
+                spans.push(span(WHEN_AT, larp_core::i18n::text("menu.when.start"), Tone::Later));
+            }
+            // A value longer than its column: the when-column gives way to it.
+            if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
+                spans.retain(|sp| sp.column != WHEN_AT);
+            }
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                spans,
+            ));
+            continue;
+        }
         if special(o) {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             let (label, value, when) = match o {
@@ -1332,6 +1410,10 @@ fn show_classic(s: &State) {
         (Some(o), _) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
         (None, Some(STYLE_ROW)) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         (None, Some(EXPORT_ROW)) => wrap(&larp_core::i18n::format("look.share.export.about", &[&share::FILE_NAME]), (COLUMNS - 2) as usize),
+        (None, Some(MFG_ROW)) => wrap(
+            larp_core::i18n::text("look.start.mfg_unlocker.about"),
+            (COLUMNS - 2) as usize,
+        ),
         (None, Some(_)) => wrap(larp_core::i18n::text("look.share.import.about"), (COLUMNS - 2) as usize),
         (None, None) => Vec::new(),
     };
@@ -1518,6 +1600,37 @@ mod dialog_cap_tests {
         let s = super::super::state().take().expect("the installed state");
         super::super::set_menu_open(false);
         s
+    }
+
+    /// The MFG Unlocker is a start option kept in the menu's own file, not an
+    /// option of `s.opts`, so it is not in a picture page's list of options;
+    /// it reaches the classic panel as a row of its own (#3405).
+    #[test]
+    fn the_mfg_row_is_on_the_picture_page_and_is_special() {
+        let s = super::super::State {
+            path: std::path::PathBuf::new(),
+            file: super::super::file::File::parse(""),
+            opts: vec![],
+            menu: Menu::default(),
+            manager: None,
+            live: false,
+            applied: false,
+        };
+        let picture = on_page(&s, TAB_PICTURE);
+        assert!(
+            picture.contains(&MFG_ROW),
+            "the picture page carries the MFG Unlocker row"
+        );
+        // The MFG row sits before the chrome rows (style, export, import).
+        assert_eq!(
+            picture.iter().position(|&o| o == MFG_ROW),
+            Some(picture.len() - 4),
+            "the MFG row precedes the style, export and import rows"
+        );
+        // It is a special row, not an index into `s.opts`.
+        assert!(special(MFG_ROW));
+        // It is not on the other classic pages.
+        assert!(!on_page(&s, TAB_UNTESTED).contains(&MFG_ROW));
     }
 
     /// The wait after the dialog ends at its cap while a key is still down:
