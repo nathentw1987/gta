@@ -156,7 +156,7 @@ pub fn loop_limit() -> u32 {
 }
 
 /// Whether a lane stopped by the iteration limit ([`loop_limit`]) says so:
-/// with the `diagnostics` feature and `LARP_LOOP_REPORT` set (not `0`),
+/// with the `diagnostics` feature and `LARP_LOOP_REPORT` on,
 /// the back edge that stops it stores the program's hash and the loop
 /// header's console offset into the host's report buffer
 /// ([`loop_report_slot`], `shader::Shader::report_loop`), and the host says
@@ -169,9 +169,7 @@ pub fn loop_limit() -> u32 {
 /// card may run without early depth tests.
 pub fn loop_report() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("LARP_LOOP_REPORT").is_some_and(|v| v != "0")
-    })
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && larp_core::switch::on("LARP_LOOP_REPORT"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -1223,4 +1221,64 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+/// `LARP_LOOP_REPORT`'s words, in a build with the `diagnostics` feature
+/// (without it the report is always off): `cargo test -p larp-shader
+/// --features diagnostics`.
+#[cfg(all(test, feature = "diagnostics"))]
+mod loop_report_tests {
+    /// Set in the process [`child`] starts, to what that process expects
+    /// [`super::loop_report`] to say: `on` or `off`.
+    const EXPECT: &str = "LARP_LOOP_REPORT_TEST_EXPECT";
+
+    /// Starts this test binary again for this test, with `LARP_LOOP_REPORT`
+    /// set to `value` (the switch is read once per process, so each value is
+    /// tried in a process of its own), and returns what it printed if it
+    /// did not pass.
+    fn child(value: &str, expect: &str) -> Result<(), String> {
+        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "emit::loop_report_tests::loop_report_reads_its_words",
+                "--test-threads=1",
+            ])
+            .env(EXPECT, expect)
+            .env("LARP_LOOP_REPORT", value)
+            .output()
+            .expect("the test binary started again");
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // One test run: a name that matches none passes with 0.
+        if out.status.success() && said.contains("1 passed;") {
+            Ok(())
+        } else {
+            Err(said)
+        }
+    }
+
+    /// `off`, `false`, `no`, an empty value and a `0` with whitespace
+    /// around it leave the report off, as `0` does; they were read as on,
+    /// as any value but the exact text `0` was. `1` and `on` turn it on.
+    #[test]
+    fn loop_report_reads_its_words() {
+        match std::env::var(EXPECT).as_deref() {
+            Ok("on") => assert!(super::loop_report()),
+            Ok("off") => assert!(!super::loop_report()),
+            Ok(other) => panic!("{EXPECT} is {other:?}"),
+            Err(_) => {
+                for value in ["0", " 0 ", "off", "false", "no", ""] {
+                    child(value, "off")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as off:\n{said}"));
+                }
+                for value in ["1", "on"] {
+                    child(value, "on")
+                        .unwrap_or_else(|said| panic!("{value:?} did not read as on:\n{said}"));
+                }
+            }
+        }
+    }
 }
