@@ -13,7 +13,8 @@
 //! call, times the sensitivity and the title's own zoom scale (`[block +
 //! 0x30]`, `[block + 0x34]`), is added to the deltas `[block + 0x00]`
 //! (heading) and `[block + 0x04]` (pitch): no stick, no dead zone, no
-//! smoothing, no acceleration. While the weapon / radio wheel is open, or
+//! smoothing, no acceleration. Through a scope the zoom scale is no more than
+//! the magnification asks for (`mouse::scoped_zoom_scale`). While the weapon / radio wheel is open, or
 //! the title has not asked for the camera lately (menus, the map), the mouse
 //! goes to the right stick as before. Nothing is hooked unless the hook's
 //! prologue matches that build's bytes.
@@ -229,6 +230,8 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
             let zoom_y = (block as *const u8).add(0x34).cast::<f32>().read_unaligned();
             let sx = if zoom_x.is_finite() && (0.02..=2.0).contains(&zoom_x) { zoom_x } else { 1.0 };
             let sy = if zoom_y.is_finite() && (0.02..=2.0).contains(&zoom_y) { zoom_y } else { 1.0 };
+            // Through a scope, slower the more it magnifies.
+            let (sx, sy) = (mouse::scoped_zoom_scale(sx), mouse::scoped_zoom_scale(sy));
             // Z up, right handed: the mouse right (+dx) turns clockwise
             // (-heading), the mouse up (-dy) raises the pitch.
             let dh = -(dx as f32) * sens * sx;
